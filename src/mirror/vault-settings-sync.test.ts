@@ -4,7 +4,10 @@ import { isIgnored, setSyncVaultSettings, setConfigDir } from './tree-mirror';
 // In Obsidian, the plugin reads this folder from Vault#configDir on load.
 setConfigDir('.obsidian');
 
-afterEach(() => setSyncVaultSettings(false)); // default state
+afterEach(() => {
+  setSyncVaultSettings(false);
+  setConfigDir('.obsidian');
+});
 
 describe('isIgnored — "sync vault settings" option DISABLED (default)', () => {
   it('ignores all of .obsidian (historical behavior preserved)', () => {
@@ -16,6 +19,14 @@ describe('isIgnored — "sync vault settings" option DISABLED (default)', () => 
   it('does not touch regular notes', () => {
     expect(isIgnored('notes/a.md')).toBe(false);
     expect(isIgnored('.leplan')).toBe(false); // legitimate dotfile outside .obsidian
+  });
+
+  it.each([
+    '.obsidian\\app.json',
+    'notes\\.obsidian\\app.json',
+    '.OBSIDIAN/app.json',
+  ])('ignores configuration path aliases: %s', (path) => {
+    expect(isIgnored(path)).toBe(true);
   });
 });
 
@@ -59,5 +70,40 @@ describe('isIgnored — option ENABLED', () => {
     setSyncVaultSettings(true);
     expect(isIgnored('.obsidian/../../etc/passwd')).toBe(true);
     expect(isIgnored('notes/../../x')).toBe(true);
+  });
+
+  it.each([
+    '.obsidian/plugins\\drive-on-demand/data.json',
+    '.obsidian\\plugins\\drive-on-demand\\main.js',
+    '.obsidian/plugins\\google-drive-fod/data.json',
+    '.OBSIDIAN/PLUGINS/DRIVE-ON-DEMAND/data.json',
+    '.obsidian\\workspace.json',
+    '.obsidian\\workspace-mobile.json',
+    '.obsidian/WORKSPACE.json',
+  ])('keeps protected configuration aliases excluded: %s', (path) => {
+    setSyncVaultSettings(true);
+    expect(isIgnored(path)).toBe(true);
+  });
+
+  it.each([
+    '..\\outside.md',
+    'notes\\..\\outside.md',
+    'notes\\.\\a.md',
+    'notes\\\\a.md',
+    '\\absolute.md',
+    'notes/a.md/',
+  ])('rejects unsafe segments before normalization: %s', (path) => {
+    setSyncVaultSettings(true);
+    expect(isIgnored(path)).toBe(true);
+  });
+
+  it('normalizes custom configuration paths without excluding unrelated files', () => {
+    setConfigDir('.réglages');
+    setSyncVaultSettings(true);
+    expect(isIgnored('.re\u0301glages\\plugins\\drive-on-demand\\data.json')).toBe(true);
+    expect(isIgnored('.RÉGLAGES\\workspace.json')).toBe(true);
+    expect(isIgnored('.réglages\\app.json')).toBe(false);
+    expect(isIgnored('.réglages/plugins/drive-on-demand-extra/data.json')).toBe(false);
+    expect(isIgnored('notes\\plan.md')).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { VaultSettingsSync, type VsDrive, type VsVault } from './vault-settings';
 import { setSyncVaultSettings, setConfigDir } from './tree-mirror';
+import { ObsidianVaultOps } from './vault-ops';
 
 // In Obsidian, the plugin reads this folder from Vault#configDir on load.
 setConfigDir('.obsidian');
@@ -129,6 +130,36 @@ describe('VaultSettingsSync.pull (Drive → local)', () => {
     ]);
     await new VaultSettingsSync(vault, drive).pull('ROOT');
     expect(vault.files['.obsidian/plugins/drive-on-demand/data.json']).toBe('MON_TOKEN');
+  });
+
+  it.each(['drive-on-demand', 'google-drive-fod'])('does not read or overwrite %s through a remote backslash alias', async (pluginId) => {
+    const files: Record<string, string> = {
+      [`.obsidian/plugins/${pluginId}/data.json`]: 'LOCAL_CREDENTIAL_MARKER',
+      [`.obsidian/plugins/${pluginId}/main.js`]: 'LOCAL_CODE_MARKER',
+    };
+    const adapter = {
+      exists: async (p: string) => p in files,
+      mkdir: async (_p: string) => {},
+      write: vi.fn(async (p: string, content: string) => { files[p] = content; }),
+    };
+    // Use the production disk adapter so normalization happens after exclusions,
+    // just as it does in Obsidian. The fixture strings are not real credentials.
+    const vault = new ObsidianVaultOps({ adapter } as never, async () => {});
+    const { drive } = fakeDrive([
+      { id: 'D', name: '.obsidian', parent: 'ROOT', folder: true },
+      { id: 'P', name: `plugins\\${pluginId}`, parent: 'D', folder: true },
+      { id: 'T', name: 'data.json', parent: 'P', content: 'REMOTE_CREDENTIAL_MARKER' },
+      { id: 'J', name: 'main.js', parent: 'P', content: 'REMOTE_CODE_MARKER' },
+      { id: 'A', name: 'app.json', parent: 'D', content: 'REMOTE_SETTINGS' },
+    ]);
+    const read = vi.spyOn(drive, 'readText');
+    expect(await new VaultSettingsSync(vault, drive).pull('ROOT')).toEqual({ pulled: 1 });
+    expect(files[`.obsidian/plugins/${pluginId}/data.json`]).toBe('LOCAL_CREDENTIAL_MARKER');
+    expect(files[`.obsidian/plugins/${pluginId}/main.js`]).toBe('LOCAL_CODE_MARKER');
+    expect(adapter.write).toHaveBeenCalledTimes(1);
+    expect(adapter.write).toHaveBeenCalledWith('.obsidian/app.json', 'REMOTE_SETTINGS');
+    expect(read).not.toHaveBeenCalledWith('T');
+    expect(read).not.toHaveBeenCalledWith('J');
   });
 
   it('restores the option state afterwards (no leak of the global flag)', async () => {

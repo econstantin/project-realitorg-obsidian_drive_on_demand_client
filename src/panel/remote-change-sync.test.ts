@@ -48,6 +48,53 @@ async function setup(
 }
 
 describe('RemoteChangeSync', () => {
+  it('rejects an untracked local destination before reindexing or renaming', async () => {
+    const vault = {
+      exists: vi.fn(async () => true),
+      rename: vi.fn(async () => {}),
+      trashToVault: vi.fn(async () => {}),
+    };
+    const { rcs, index, state } = await setup(
+      [{ fileId: 'A', removed: false, name: 'personal.md', parents: ['REALROOT'] }],
+      async (i, s) => { await i.set('a.md', fileEntry('A')); await s.setFileSynced('a.md', true); },
+      'CUR', { vault },
+    );
+    await expect(rcs.scan()).rejects.toThrow(/destination/i);
+    expect(index.get('a.md')?.driveId).toBe('A');
+    expect(index.has('personal.md')).toBe(false);
+    expect(state.allSynced()).toEqual(['a.md']);
+    expect(vault.rename).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps both items tracked when a remote rename collides (folder=%s)', async (folder) => {
+    const from = folder ? 'source' : 'a.md';
+    const to = folder ? 'destination' : 'b.md';
+    const { rcs, index, state, vault } = await setup(
+      [{ fileId: 'A', removed: false, name: to, parents: ['REALROOT'] }],
+      async (i, s) => {
+        await i.set(from, folder ? folderEntry('A') : fileEntry('A'));
+        await i.set(to, folder ? folderEntry('B') : fileEntry('B'));
+        if (folder) {
+          await i.set(`${from}/a.md`, fileEntry('CHILD_A'));
+          await i.set(`${to}/b.md`, fileEntry('CHILD_B'));
+          await s.setFolderFull(from, [`${from}/a.md`], [], true);
+          await s.setFolderFull(to, [`${to}/b.md`], [], true);
+        } else {
+          await s.setFileSynced(from, true); await s.setFileSynced(to, true);
+        }
+      },
+    );
+    const entries = index.paths().map((p) => [p, index.get(p)]);
+    const synced = state.allSynced();
+    const full = state.allFullFolders();
+    vault.rename.mockRejectedValue(new Error('destination already exists'));
+    await expect(rcs.scan()).rejects.toThrow(/destination/i);
+    expect(index.paths().map((p) => [p, index.get(p)])).toEqual(entries);
+    expect(state.allSynced()).toEqual(synced);
+    expect(state.allFullFolders()).toEqual(full);
+    expect(vault.rename).not.toHaveBeenCalled();
+  });
+
   it('reconcileOrphans: gone → .trash; moved into an unsynced folder → moved locally; out of the root → .trash; still there → intact', async () => {
     const { rcs, vault, index, state, drive, onRemoteChanges } = await setup([], async (i, s) => {
       await i.set('dir', folderEntry('DIR'));

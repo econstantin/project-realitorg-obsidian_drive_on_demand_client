@@ -12,7 +12,9 @@ export class TFolder {
 }
 export class Vault {}
 export function normalizePath(p: string): string {
-  return p;
+  // Match the path aliases accepted by Obsidian's disk-facing API.
+  return p.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '')
+    .replace(/\u00a0/g, ' ').normalize('NFC');
 }
 export function setIcon(_el: unknown, _icon: string): void {
   // no-op in tests

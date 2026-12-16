@@ -1,3 +1,4 @@
+import { normalizePath } from 'obsidian';
 import type { DriveNode } from '../drive/drive-client';
 import type { MirrorIndex, MirrorEntry } from './mirror-index';
 
@@ -18,12 +19,13 @@ export interface VaultOps {
   listChildren(path: string): { name: string; isFolder: boolean }[];
 }
 
-/** True if a path segment is a directory traversal ('.', '..') or empty.
+/** True if a path segment is a directory traversal ('.', '..') or empty,
+ *  using either separator accepted by Obsidian's normalizePath.
  *  A Drive name (controlled by the connected account or any collaborator sharing
  *  a file there) may contain '..' or '/' without restriction — unfiltered, such a path
  *  could cause a file OUTSIDE the vault to be written/read/deleted. */
 export function hasUnsafeSegment(path: string): boolean {
-  return path.split('/').some((seg) => seg === '.' || seg === '..' || seg === '');
+  return path.split(/[\\/]/).some((seg) => seg === '.' || seg === '..' || seg === '');
 }
 
 /** The vault's configuration folder (`Vault#configDir`): `.obsidian` by default, but
@@ -32,7 +34,7 @@ export function hasUnsafeSegment(path: string): boolean {
 let configDir = '';
 
 export function setConfigDir(dir: string): void {
-  configDir = dir;
+  configDir = normalizePath(dir);
 }
 
 export function getConfigDir(): string {
@@ -60,11 +62,15 @@ const ownPluginDirs = () => [
 const deviceLocalFiles = () => [`${configDir}/workspace.json`, `${configDir}/workspace-mobile.json`];
 
 export function isIgnored(path: string): boolean {
-  if (hasUnsafeSegment(path)) return true; // security first, whatever the option
-  if (!configDir || !path.split('/').includes(configDir)) return false;
+  // Validate BEFORE normalization can remove leading/trailing or repeated separators.
+  if (hasUnsafeSegment(path)) return true;
+  // Compare the paths the disk will see, including aliases on case-insensitive
+  // filesystems. Keep the original case for actual reads and writes.
+  const p = normalizePath(path).toLowerCase();
+  if (!configDir || !p.split('/').includes(configDir.toLowerCase())) return false;
   if (!syncVaultSettings) return true; // option OFF → whole configuration folder excluded
-  if (ownPluginDirs().some((d) => path === d || path.startsWith(`${d}/`))) return true;
-  if (deviceLocalFiles().includes(path)) return true;
+  if (ownPluginDirs().some((d) => p === d.toLowerCase() || p.startsWith(`${d.toLowerCase()}/`))) return true;
+  if (deviceLocalFiles().some((f) => p === f.toLowerCase())) return true;
   return false;
 }
 

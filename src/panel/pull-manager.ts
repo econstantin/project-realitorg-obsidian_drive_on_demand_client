@@ -56,6 +56,8 @@ export class PullManager {
           await this.opts.index.setRevision(path, remote.headRevisionId); // only the metadata changed
           return 'up-to-date';
         }
+        // Download first: the user may edit while the network request is pending.
+        const buffer = await this.opts.drive.readBinary(entry.driveId);
         const local = await this.opts.vault.readBinary(path);
         const lm = md5(local);
         if (remote.md5Checksum && lm === remote.md5Checksum) {
@@ -63,7 +65,6 @@ export class PullManager {
           await this.opts.index.setMd5(path, lm);
           return 'up-to-date';
         }
-        const buffer = await this.opts.drive.readBinary(entry.driveId);
         if (!base || lm === base) {
           // no local modification → take the drive version
           await this.opts.vault.writeBinary(path, buffer);
@@ -81,9 +82,10 @@ export class PullManager {
         return 'conflict';
       }
 
+      const rc = await this.opts.drive.readText(entry.driveId);
+      // Compare against the latest local content, not a snapshot from before the download.
       const local = await this.opts.vault.readText(path);
       const lh = hashContent(local);
-      const rc = await this.opts.drive.readText(entry.driveId);
       const rh = hashContent(rc);
       if (rh === lh || rh === entry.syncedHash) {
         // Same content on both sides, or remote unchanged (only the revision moved):

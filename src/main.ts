@@ -844,10 +844,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
     return this.activateDriveView();
   }
 
-  /** Automatic upload of files created in a folder present on the drive (enabled by default). */
+  /** Uploads outside selected sync locations require explicit opt-in. */
   isAutoUpload(): boolean {
     const prefs = this.data.get().prefs as { autoUpload?: boolean } | undefined;
-    return prefs?.autoUpload !== false;
+    return prefs?.autoUpload === true;
   }
 
   async setAutoUpload(on: boolean): Promise<void> {

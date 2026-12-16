@@ -14,7 +14,7 @@ Browse your whole Drive from a side panel, keep only what you need on the device
 4. **Use it**:
    - Tap a file to open it. If it is only on the drive, it downloads first.
    - Long-press (mobile) or right-click (desktop) a file or folder to keep it offline or free up space.
-   - Notes you create in a folder that exists on the drive are uploaded automatically.
+   - Notes you create inside synced folders are uploaded automatically. Uploads outside those folders, including the vault root, require enabling **Upload outside synced folders** in settings (off by default).
 
 The banner at the top of the panel always tells you where things stand: up to date, changes waiting to be sent, offline, or what to do if something fails.
 

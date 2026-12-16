@@ -27,6 +27,7 @@ export class Component {
   registerEvent(): void {}
   register(): void {}
 }
+export class Plugin extends Component {}
 export class ItemView extends Component {
   constructor(_leaf?: unknown) { super(); }
 }

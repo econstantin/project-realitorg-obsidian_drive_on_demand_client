@@ -47,7 +47,7 @@ async function setup(
   return { rcs, index, state, vault, pull, drive, raw, resyncFullFolder, onRemoteChanges };
 }
 
-describe('RemoteChangeSync', () => {
+describe('RemoteChangeSync rename collisions', () => {
   it('rejects an untracked local destination before reindexing or renaming', async () => {
     const vault = {
       exists: vi.fn(async () => true),
@@ -94,7 +94,9 @@ describe('RemoteChangeSync', () => {
     expect(state.allFullFolders()).toEqual(full);
     expect(vault.rename).not.toHaveBeenCalled();
   });
+});
 
+describe('RemoteChangeSync', () => {
   it('reconcileOrphans: gone → .trash; moved into an unsynced folder → moved locally; out of the root → .trash; still there → intact', async () => {
     const { rcs, vault, index, state, drive, onRemoteChanges } = await setup([], async (i, s) => {
       await i.set('dir', folderEntry('DIR'));

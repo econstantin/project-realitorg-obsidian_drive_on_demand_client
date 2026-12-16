@@ -493,6 +493,7 @@ export class RemoteChangeSync {
   /** Mirrors a drive move locally. Reindexed BEFORE the vault rename: the rename event then
    *  finds the item already tracked at its new path and does not send it back to the drive. */
   private async moveLocal(from: string, to: string): Promise<void> {
+    if (await this.opts.vault.exists?.(to)) throw new Error(`Rename destination already exists locally: ${to}`);
     await reindexPaths(this.opts.index, this.opts.state, from, to);
     this.opts.beforeLocalMove?.(to);
     try {

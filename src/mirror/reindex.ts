@@ -1,5 +1,6 @@
 import type { MirrorIndex } from './mirror-index';
 import type { SelectiveSyncState } from '../panel/selective-sync-state';
+import { toNfc } from '../util/nfc';
 
 /** Moves the index AND sync-state keys of `oldPath` (and its whole
  *  subtree) to `newPath`. Used when a synced file/folder is renamed
@@ -10,8 +11,18 @@ export async function reindexPaths(
   oldPath: string,
   newPath: string,
 ): Promise<void> {
+  oldPath = toNfc(oldPath);
+  newPath = toNfc(newPath);
   if (oldPath === newPath) return;
-  const affected = index.paths().filter((p) => p === oldPath || p.startsWith(oldPath + '/'));
+  const paths = index.paths();
+  const affected = paths.filter((p) => p === oldPath || p.startsWith(oldPath + '/'));
+  if (affected.length === 0) return;
+  // Validate the entire destination before any persisted entry or sync state changes.
+  // A reverse reindex cannot restore entries overwritten by a collision.
+  if (newPath.startsWith(oldPath + '/') || oldPath.startsWith(newPath + '/')
+    || paths.some((p) => p === newPath || p.startsWith(newPath + '/'))) {
+    throw new Error(`Rename destination already tracked or overlaps source: ${newPath}`);
+  }
   for (const p of affected) {
     const entry = index.get(p);
     if (!entry) continue;

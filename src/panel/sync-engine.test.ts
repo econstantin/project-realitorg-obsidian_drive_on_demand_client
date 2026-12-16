@@ -56,6 +56,59 @@ const node = (path: string, isFolder = false, id = `id:${path}`): TreeNode => ({
 });
 
 describe('SyncEngine', () => {
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])('retries an incomplete download before marking it synced (folder=%s, binary=%s)', async (folder, binary) => {
+    const { vault, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const buffer = new Uint8Array([1, 2, 3]).buffer;
+    const textRead = vi.spyOn(drive, 'readText').mockRejectedValueOnce(new Error('offline')).mockResolvedValue('remote');
+    const binaryRead = vi.spyOn(drive, 'readBinary').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(buffer);
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    const file = node(binary ? 'dir/file.png' : 'dir/file.md');
+    if (binary) file.meta!.mimeType = 'image/png';
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const run = () => folder
+      ? engine.applyFolderSync(node('dir', true), [{ ...file.meta!, path: file.path, isFolder: false }])
+      : engine.syncFile(file);
+    if (folder) expect(await run()).toEqual({ failed: [file.path] });
+    else await expect(run()).rejects.toThrow('offline');
+    expect(state.isSynced(file.path)).toBe(false);
+    await run();
+    expect(index.get(file.path)?.hydrated).toBe(true);
+    expect(state.isSynced(file.path)).toBe(true);
+    if (binary) {
+      expect(binaryRead).toHaveBeenCalledTimes(2);
+      expect(binaryWrite).toHaveBeenCalledWith(file.path, buffer);
+    } else {
+      expect(textRead).toHaveBeenCalledTimes(2);
+      expect(written[file.path]).toBe('remote');
+    }
+  });
+
+  it.each([false, true])('does not overwrite local edits in an incomplete stub on retry (binary=%s)', async (binary) => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    vi.spyOn(drive, 'readText').mockRejectedValue(new Error('offline'));
+    vi.spyOn(drive, 'readBinary').mockRejectedValue(new Error('offline'));
+    const file = node(binary ? 'file.png' : 'file.md');
+    if (binary) file.meta!.mimeType = 'image/png';
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(engine.syncFile(file)).rejects.toThrow('offline');
+    vi.spyOn(vault, 'readText').mockResolvedValue('local edit');
+    vi.spyOn(vault, 'readBinary').mockResolvedValue(new Uint8Array([7]).buffer);
+    const textWrite = vi.spyOn(vault, 'writeText');
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    await expect(engine.syncFile(file)).rejects.toThrow('local content');
+    expect(textWrite).not.toHaveBeenCalled();
+    expect(binaryWrite).not.toHaveBeenCalled();
+    expect(state.isSynced(file.path)).toBe(false);
+  });
+
   it('syncFile materializes + hydrates + marks as synchronized', async () => {
     const { vault, folders, written } = fakeVault();
     const index = new MirrorIndex(adapters()); await index.load();

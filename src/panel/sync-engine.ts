@@ -1,7 +1,7 @@
 // src/panel/sync-engine.ts
 import { isIgnored, type VaultOps } from '../mirror/tree-mirror';
 import type { MirrorIndex, MirrorEntry } from '../mirror/mirror-index';
-import type { Hydrator } from '../mirror/hydrator';
+import { isText, type Hydrator } from '../mirror/hydrator';
 import { DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
 import type { TreeNode } from './tree-model';
@@ -59,7 +59,18 @@ export class SyncEngine {
   /** Materialize + hydrate a file, never overwriting a pre-existing file. */
   private async materialize(path: string, meta: DriveMeta): Promise<void> {
     if (isIgnored(path)) return;
-    if (await this.vault.exists(path)) return; // do not overwrite
+    if (await this.vault.exists(path)) {
+      const existing = this.index.get(path);
+      // Only resume a known incomplete download of this same Drive file.
+      if (existing && !existing.hydrated && !existing.isFolder && existing.driveId === meta.id) {
+        const empty = isText(existing.mimeType, path)
+          ? (await this.vault.readText(path)).length === 0
+          : (await this.vault.readBinary(path)).byteLength === 0;
+        if (!empty) throw new Error(`Cannot retry download over local content: ${path}`);
+        await this.hydrator.hydrate(path);
+      }
+      return; // never overwrite an unrelated pre-existing file
+    }
     await this.ensureParents(path);
     await this.vault.createStub(path);
     const entry: MirrorEntry = {

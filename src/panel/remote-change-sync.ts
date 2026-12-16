@@ -113,7 +113,7 @@ export interface RemoteChangeSyncOptions {
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
   private token: string | null = null;
-  private rootMappingId?: string;
+  private rootMappingId?: { root: string; id: string };
   /** Drive folders met while walking up parents, for one pass (scan, reconcile, repair). */
   private folders = new Map<string, { name?: string; parents: string[] } | null>();
   private pendingRemovals: string[] = [];
@@ -132,13 +132,14 @@ export class RemoteChangeSync {
     await this.opts.adapter.save({ ...d });
   }
 
-  /** The "root" alias does not match the API's `parents`: the real id is resolved once. */
+  /** Cache the real id for the current working root, invalidating it on a root change. */
   private async rootMapping(): Promise<string> {
-    if (this.rootMappingId === undefined) {
-      const rid = this.opts.rootId();
-      this.rootMappingId = rid === 'root' ? await this.opts.drive.getRootFolderId() : rid;
+    const root = this.opts.rootId();
+    if (this.rootMappingId?.root !== root) {
+      const id = root === 'root' ? await this.opts.drive.getRootFolderId() : root;
+      this.rootMappingId = { root, id };
     }
-    return this.rootMappingId;
+    return this.rootMappingId.id;
   }
 
   async scan(): Promise<void> {

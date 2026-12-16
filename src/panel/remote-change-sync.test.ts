@@ -48,6 +48,25 @@ async function setup(
 }
 
 describe('RemoteChangeSync', () => {
+  it.each([
+    ['root', 'WORK'],
+    ['WORK', 'OTHER'],
+    ['WORK', 'root'],
+  ])('repair uses the current working root after switching from %s to %s', async (first, second) => {
+    let root = first;
+    const { rcs, drive, index, state, vault } = await setup([], async () => {}, 'CUR', { rootId: () => root });
+    await rcs.repair(); // Populate the mapping for the original root.
+    root = second;
+    await index.set('note.md', fileEntry('FILE'));
+    await state.setFileSynced('note.md', true);
+    drive.fileStatus.mockResolvedValue({ gone: false, parents: [second === 'root' ? 'REALROOT' : second] });
+    await rcs.repair();
+    expect(vault.trashToVault).not.toHaveBeenCalled();
+    expect(vault.rename).not.toHaveBeenCalled();
+    expect(index.get('note.md')?.driveId).toBe('FILE');
+    expect(state.isSynced('note.md')).toBe(true);
+  });
+
   it('reconcileOrphans: gone → .trash; moved into an unsynced folder → moved locally; out of the root → .trash; still there → intact', async () => {
     const { rcs, vault, index, state, drive, onRemoteChanges } = await setup([], async (i, s) => {
       await i.set('dir', folderEntry('DIR'));

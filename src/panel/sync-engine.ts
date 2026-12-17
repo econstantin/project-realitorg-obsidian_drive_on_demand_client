@@ -25,6 +25,8 @@ export function googleNativeLabel(mimeType: string): string {
   return 'Google Drive';
 }
 
+export interface SyncEngineOptions { isPendingDelete?: (driveId: string) => boolean }
+
 export class SyncEngine {
   constructor(
     private vault: VaultOps,
@@ -32,6 +34,7 @@ export class SyncEngine {
     private hydrator: Hydrator,
     private drive: DriveClient,
     private state: SelectiveSyncState,
+    private options: SyncEngineOptions = {},
   ) {}
 
   private async pruneEmptyParents(path: string): Promise<void> {
@@ -112,6 +115,7 @@ export class SyncEngine {
   async syncFile(node: TreeNode, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
     const meta = node.meta;
+    if (meta && this.options.isPendingDelete?.(meta.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (!meta) return; // "local-only" node: uploaded via CreateManager.uploadLocal, not here
     let localPath = node.path;
     if (isGoogleNative(meta.mimeType)) {
@@ -139,10 +143,11 @@ export class SyncEngine {
     token?: CancelToken,
     onFileDone?: (path: string) => void,
   ): Promise<{ failed: string[] }> {
+    if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
     // folders first (shallowest to deepest), then files
     const folders = nodes
-      .filter((n) => n.isFolder && !isIgnored(n.path))
+      .filter((n) => n.isFolder && !isIgnored(n.path) && !this.options.isPendingDelete?.(n.id))
       .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
     token?.throwIfCancelled();
     await this.vault.createFolder(node.path);
@@ -170,6 +175,7 @@ export class SyncEngine {
         const localPath = isNative ? SyncEngine.googleNativeLocalPath(f.path) : f.path;
         const alreadyPresent = await this.vault.exists(localPath);
         try {
+          if (this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
           if (isNative) await this.materializeGoogleNativeLink(f.path, f);
           else await this.materialize(f.path, f);
           await this.state.setFileSynced(localPath, true);

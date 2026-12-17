@@ -142,7 +142,18 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await syncState.load();
     const workingRoot = new WorkingRootStore(keyedAdapter(this.data, 'workingRoot'));
     await workingRoot.load();
-    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState);
+    const outbox = new OutboxStore(keyedAdapter(this.data, 'outbox'));
+    await outbox.load();
+    const deleteRelay = new LocalDeleteRelay({
+      index: this.index, state: syncState, drive: this.drive, outbox,
+      adapter: keyedAdapter(this.data, 'pendingDeletes'), rootId: () => workingRoot.rootId(),
+      isPluginRemoval: (p) => pluginRemoved.covers(p),
+      confirmMass: (count) => confirmModal(this.app, t('delete.confirmDrive', { count }), t('delete.confirmButton')),
+      onError: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
+      onDone: () => refreshPanels(),
+    });
+    await deleteRelay.load();
+    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, { isPendingDelete: (id) => deleteRelay.isPending(id) });
     this.vaultSettings = new VaultSettingsSync(vaultOps, this.drive);
     this.workingRootId = () => workingRoot.rootId();
 
@@ -152,6 +163,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const applyWorkingRoot = async (picked: WorkingRoot | null): Promise<void> => {
       const current = workingRoot.get();
       if ((picked?.id ?? 'root') === (current?.id ?? 'root')) return; // aucun changement
+      try { await deleteRelay.flush(); } catch (e) { new Notice(t('panel.errorSync', { error: errorText(e) })); return; }
       const syncedCount = syncState.allSynced().length;
       if (syncedCount > 0) {
         // changing root removes from the vault what came from the old one (kept on Drive)
@@ -241,8 +253,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       }, 5000),
     );
 
-    const outbox = new OutboxStore(keyedAdapter(this.data, 'outbox'));
-    await outbox.load();
+
 
     const locks = new PathLocks();
     const push = new PushManager({
@@ -259,10 +270,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
       onConflict: conflictNotice,
       onStatus: setStatus,
     });
-    pendingCount = () => push.pendingCount();
+    pendingCount = () => push.pendingCount() + deleteRelay.pendingCount();
     this.registerEvent(this.app.vault.on('modify', (file) => {
       push.onModify(toNfc(file.path));
-      statusStore.update({ pending: push.pendingCount() });
+      statusStore.update({ pending: pendingCount() });
     }));
     this.register(() => push.dispose());
 
@@ -285,6 +296,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // Re-syncs ONE full-sync folder: materializes files/subfolders that appeared on
     // Drive since last time (idempotent: never touches a file already present locally).
     const resyncFolder = async (folderPath: string): Promise<string[]> => {
+      await deleteRelay.flush();
       const entry = this.index.get(folderPath);
       if (!entry?.driveId) return [];
       const name = folderPath.split('/').pop() ?? folderPath;
@@ -332,7 +344,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await remoteSync.load();
 
     const scheduler = new SyncScheduler({
-      pull, push,
+      pull, push, flushDeletes: () => deleteRelay.flush(),
       getOpenPaths,
       isSynced: (p) => syncState.isSynced(p),
       isOnline: () => online,
@@ -341,7 +353,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScanEvery: 12, // ~60 s
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTick: (err) => {
-        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: undefined, authNeeded: false, pending: push.pendingCount() });
+        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: undefined, authNeeded: false, pending: pendingCount() });
         else reportFailure(err);
       },
     });
@@ -424,13 +436,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     );
 
     // Local deletion of a tracked item → Drive trash (never the plugin's own).
-    const deleteRelay = new LocalDeleteRelay({
-      index: this.index, state: syncState, drive: this.drive, outbox,
-      isPluginRemoval: (p) => pluginRemoved.covers(p),
-      confirmMass: (count) => confirmModal(this.app, t('delete.confirmDrive', { count }), t('delete.confirmButton')),
-      onError: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
-      onDone: refreshPanels,
-    });
+
 
     const create = new CreateManager({
       index: this.index, drive: this.drive, vault: vaultOps, state: syncState,
@@ -444,7 +450,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
           void create.handleCreate(toNfc(file.path), file instanceof TFolder).catch((e) => new Notice(t('main.createError', { error: errorText(e) })));
         }),
       );
-      this.registerEvent(this.app.vault.on('delete', (file) => deleteRelay.onDelete(toNfc(file.path))));
+      this.registerEvent(this.app.vault.on('delete', (file) => {
+        deleteRelay.onDelete(toNfc(file.path));
+        statusStore.update({ pending: pendingCount() });
+      }));
       // Local move / rename (dragging a file into a synced folder, etc.)
       this.registerEvent(
         this.app.vault.on('rename', (file, oldPath) => {
@@ -610,6 +619,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       setStatus('busy');
       try {
         await resumable(async () => {
+          await deleteRelay.flush();
           await push.flushDebounced();
           await push.pushDirty(); // local changes never sent
           await push.flushPending();

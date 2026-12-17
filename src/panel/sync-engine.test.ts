@@ -56,6 +56,18 @@ const node = (path: string, isFolder = false, id = `id:${path}`): TreeNode => ({
 });
 
 describe('SyncEngine', () => {
+  it('does not recreate an item whose Drive deletion is still pending', async () => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { isPendingDelete: () => true });
+    await expect(eng.syncFile(node('deleted.md'))).rejects.toThrow('Deletion is pending');
+    expect(files.has('deleted.md')).toBe(false);
+    expect(state.isSynced('deleted.md')).toBe(false);
+  });
+
   it('syncFile materializes + hydrates + marks as synchronized', async () => {
     const { vault, folders, written } = fakeVault();
     const index = new MirrorIndex(adapters()); await index.load();

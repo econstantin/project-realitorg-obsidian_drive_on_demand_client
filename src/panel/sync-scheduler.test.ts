@@ -107,3 +107,47 @@ describe('SyncScheduler', () => {
     expect(fullScan).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('working-folder transitions', () => {
+  it('waits for an already-running full scan while new ticks are paused', async () => {
+    let release!: () => void; let started!: () => void; let paused = false;
+    const begun = new Promise<void>(resolve => { started = resolve; });
+    const fullScan = vi.fn(async () => { started(); await new Promise<void>(resolve => { release = resolve; }); });
+    const { scheduler } = make({ fullScan, isOnline: () => !paused });
+    const tick = scheduler.tick(); await begun; paused = true;
+    let idle = false; const drain = scheduler.whenIdle().then(() => { idle = true; });
+    await scheduler.tick(true); await Promise.resolve();
+    expect(idle).toBe(false); expect(fullScan).toHaveBeenCalledTimes(1);
+    release(); await Promise.all([tick, drain]); expect(idle).toBe(true);
+  });
+});
+
+describe('configurable Drive polling', () => {
+  it('discovers Drive changes every 15 seconds by default while local work still runs every 5 seconds', async () => {
+    vi.useFakeTimers();
+    const fullScan = vi.fn(async () => {});
+    const { scheduler, push } = make({ fullScan });
+    try {
+      scheduler.start(); await scheduler.whenIdle(); expect(fullScan).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(fullScan).toHaveBeenCalledTimes(1); expect(push.flushPending).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1); expect(fullScan).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(15_000); expect(fullScan).toHaveBeenCalledTimes(3);
+    } finally { scheduler.dispose(); vi.useRealTimers(); }
+  });
+  it('uses changed intervals on the running scheduler without recreating its timer', async () => {
+    vi.useFakeTimers(); let seconds = 15;
+    const fullScan = vi.fn(async () => {});
+    const { scheduler } = make({ fullScan, fullScanEvery: () => seconds / 5 });
+    try {
+      scheduler.start(); await scheduler.whenIdle();
+      await vi.advanceTimersByTimeAsync(15_000); expect(fullScan).toHaveBeenCalledTimes(2);
+      seconds = 30;
+      await vi.advanceTimersByTimeAsync(29_999); expect(fullScan).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1); expect(fullScan).toHaveBeenCalledTimes(3);
+      seconds = 10;
+      await vi.advanceTimersByTimeAsync(9_999); expect(fullScan).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1); expect(fullScan).toHaveBeenCalledTimes(4);
+    } finally { scheduler.dispose(); vi.useRealTimers(); }
+  });
+});

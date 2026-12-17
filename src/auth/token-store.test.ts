@@ -38,3 +38,22 @@ describe('TokenStore', () => {
     expect(await store.getRefresh()).toBeNull();
   });
 });
+
+describe('cancelled token persistence', () => {
+  it('does not write a refresh token when cancelled while loading its adapter', async () => {
+    let current = true; let data: Record<string, unknown> = {};
+    const store = new TokenStore({ load: async () => { current = false; return data; }, save: async next => { data = next; } });
+    await expect(store.setRefresh('fixture-new', 'device', 'fixture-scope', () => current)).rejects.toThrow('cancelled');
+    expect(data.rt).toBeUndefined();
+  });
+  it('restores the previous token when cancelled while the replacement save is pending', async () => {
+    let data: Record<string, unknown> = {}; let current = true; let cancelOnSave = false;
+    const store = new TokenStore({ load: async () => data, save: async next => {
+      data = structuredClone(next); if (cancelOnSave) { current = false; cancelOnSave = false; }
+    } });
+    await store.setRefresh('fixture-old', 'device', 'fixture-scope');
+    cancelOnSave = true;
+    await expect(store.setRefresh('fixture-new', 'device', 'fixture-scope', () => current)).rejects.toThrow('cancelled');
+    expect(await store.getRefresh()).toBe('fixture-old');
+  });
+});

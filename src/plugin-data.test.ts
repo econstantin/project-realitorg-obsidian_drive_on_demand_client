@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState } from './plugin-data';
+import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions } from './plugin-data';
 
 function backing() {
   const disk: { blob: Record<string, unknown> | null } = { blob: null };
@@ -69,4 +69,44 @@ describe('PluginDataStore + keyedAdapter', () => {
     expect(keyedAdapter(store, 'rt')).toBeDefined();
     expect(await keyedAdapter(store, 'rt').load()).toEqual({ value: 'v' });
   });
+});
+
+describe('folder authorization migration', () => {
+  it('quarantines old sync state before load while preserving the account owner and local recovery metadata', async () => {
+    const b = backing(); b.disk.blob = { accountBinding: { accountId: 'SAME_ACCOUNT' }, rt: { rt: 'fixture-old' },
+      mirror: { entries: { 'note.md': { driveId: 'OLD' } } }, pendingDeletes: { deletions: [{ driveId: 'OLD' }] },
+      outbox: { pending: ['note.md'] }, treeCache: { folders: { root: ['old'] } }, prefs: { autoUpload: true, lastAutoCheckAt: 123 } };
+    const store = new PluginDataStore(b.load, b.save); await store.init();
+    expect(await migrateFolderSyncPermissions(store)).toBe(true);
+    expect(store.get().accountBinding).toEqual({ accountId: 'SAME_ACCOUNT' });
+    expect(store.get().rt).toBeUndefined(); expect(store.get().pendingDeletes).toBeUndefined(); expect(store.get().mirror).toBeUndefined();
+    expect(store.get().prefs).toEqual({ autoUpload: false });
+    expect(store.get().legacyDrivePermissionSnapshots).toHaveProperty([0, 'outbox', 'pending'], ['note.md']);
+    expect(await migrateFolderSyncPermissions(store)).toBe(false);
+  });
+  it('preserves a verified narrow connection and its state', async () => {
+    const b = backing(); b.disk.blob = { rt: { rt: 'fixture', scope: 'https://www.googleapis.com/auth/drive' }, mirror: { entries: { note: 'ID' } } };
+    const store = new PluginDataStore(b.load, b.save); await store.init();
+    expect(await migrateFolderSyncPermissions(store)).toBe(false); expect(store.get().mirror).toEqual({ entries: { note: 'ID' } });
+  });
+  it('preserves folder-sync state across disconnect and restart, without repeated quarantine', async () => {
+    const b = backing(); const store = new PluginDataStore(b.load, b.save); await store.init();
+    expect(await migrateFolderSyncPermissions(store)).toBe(false);
+    store.get().rt = {}; store.get().mirror = { entries: { note: 'NARROW_ID' } };
+    await store.persist();
+    const restarted = new PluginDataStore(b.load, b.save); await restarted.init();
+    expect(await migrateFolderSyncPermissions(restarted)).toBe(false);
+    expect(restarted.get().mirror).toEqual({ entries: { note: 'NARROW_ID' } });
+  });
+});
+
+
+it('archives the per-file experiment instead of reusing its virtual-root metadata', async () => {
+  const b = backing(); b.disk.blob = { drivePermissionModel: 'selected-files-v1',
+    accountBinding: { accountId: 'SAME' }, rt: { rt: 'fixture', scope: 'https://www.googleapis.com/auth/drive.file' },
+    mirror: { entries: { note: 'ID' } } };
+  const store = new PluginDataStore(b.load, b.save); await store.init();
+  expect(await migrateFolderSyncPermissions(store)).toBe(true);
+  expect(store.get().rt).toBeUndefined(); expect(store.get().mirror).toBeUndefined();
+  expect(store.get().accountBinding).toEqual({ accountId: 'SAME' });
 });

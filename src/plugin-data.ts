@@ -1,3 +1,4 @@
+import { DRIVE_SCOPE, hasOnlyScope } from './auth/drive-permissions';
 import type { PersistAdapter } from './auth/token-store';
 
 export class PluginDataStore {
@@ -49,6 +50,35 @@ export async function quarantineUnboundSyncState(store: PluginDataStore): Promis
   }
   await store.persist();
   return hasState;
+}
+
+/** Retire incompatible permission models, retaining local recovery metadata.
+ * Must run before any manager loads its namespace. Never accesses vault files. */
+export async function migrateFolderSyncPermissions(store: PluginDataStore): Promise<boolean> {
+  const blob = store.get();
+  const token = blob.rt as Record<string, unknown> | undefined;
+  const currentModel = blob.drivePermissionModel === 'folder-sync-v1';
+  if (hasOnlyScope(token?.scope, DRIVE_SCOPE) || (currentModel && (!token || Object.keys(token).length === 0))) {
+    if (!currentModel) { blob.drivePermissionModel = 'folder-sync-v1'; await store.persist(); }
+    return false;
+  }
+  const keys = ['mirror', 'sync', 'outbox', 'workingRoot', 'scheduler', 'treeCache', 'checkProgress', 'pendingDeletes'];
+  const archived: Record<string, unknown> = {};
+  for (const key of keys) if (key in blob) archived[key] = blob[key];
+  const needsReconnect = Boolean(token && Object.keys(token).length > 0) || Object.keys(archived).length > 0;
+  blob.drivePermissionModel = 'folder-sync-v1';
+  if (!needsReconnect) { await store.persist(); return false; }
+  if (Object.keys(archived).length > 0) {
+    const snapshots: unknown[] = Array.isArray(blob.legacyDrivePermissionSnapshots) ? blob.legacyDrivePermissionSnapshots : [];
+    blob.legacyDrivePermissionSnapshots = [...snapshots, archived];
+  }
+  for (const key of keys) delete blob[key];
+  delete blob.rt;
+  delete blob.pendingAuth;
+  const prefs = blob.prefs as Record<string, unknown> | undefined;
+  if (prefs) { prefs.autoUpload = false; delete prefs.lastAutoCheckAt; }
+  await store.persist();
+  return true;
 }
 
 /** PersistAdapter targeting a `key` sub-object of the shared blob. */

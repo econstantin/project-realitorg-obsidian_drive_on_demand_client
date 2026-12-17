@@ -88,3 +88,5 @@ export class PluginSettingTab {
   };
   constructor(public app: unknown, _plugin?: unknown) {}
 }
+
+export const Platform = { isDesktop: true, isMobile: false };

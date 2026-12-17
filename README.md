@@ -1,22 +1,40 @@
 # Drive on Demand
 
-**Your Google Drive inside Obsidian, on every device, iPhone and iPad included.**
+**Automatic two-way sync between an Obsidian vault and one Google Drive folder.**
 
-Browse your whole Drive from a side panel, keep only what you need on the device, and edit it: changes go both ways automatically.
-
-**Free for now.** No payment, no account other than Google.
+Choose a working folder once. New files and subfolders added through Drive appear
+in Obsidian, and new vault files are uploaded at the corresponding relative path.
+The vault's configuration and plugin credentials remain excluded from normal sync.
 
 ## Get started
 
-1. **Install**: Settings → Community plugins → Browse → search **Drive on Demand** → Install → Enable.
-2. **Connect**: Settings → Drive on Demand → **Connect my account**, sign in with Google, then copy the address of the page Google sends you to (it starts with `http://127.0.0.1` and does not load) and paste it in the plugin.
-3. **Open the panel**: tap the cloud icon in the ribbon.
-4. **Use it**:
-   - Tap a file to open it. If it is only on the drive, it downloads first.
-   - Long-press (mobile) or right-click (desktop) a file or folder to keep it offline or free up space.
-   - Notes you create inside synced folders are uploaded automatically. Uploads outside those folders, including the vault root, require enabling **Upload outside synced folders** in settings (off by default).
+1. Install and enable the custom build in a test vault.
+2. In **Settings → Drive on Demand → Connect my account**, sign in with Google
+   and approve Drive access. The desktop callback returns automatically; no link
+   copying or per-file approval is needed.
+3. Choose a **working folder** in the plugin's folder picker. Use a disposable
+   folder for the first trial. No content transfers occur until a folder is chosen.
+4. Open the Drive panel. Discovery of the chosen folder is recursive, runs on
+   startup/reconnect and periodically (every 15 seconds by default). Change **Drive polling interval**
+   in settings to choose 10, 15, 30, 60, 120 or 300 seconds without reloading. **Sync now** also
+   discovers remote additions and local files whose creation events were missed.
 
-The banner at the top of the panel always tells you where things stand: up to date, changes waiting to be sent, offline, or what to do if something fails.
+The entire vault maps to that working folder, so new local notes (including notes
+at the vault root) upload automatically after it is chosen. Do not use a vault
+containing unrelated private notes. Existing local path collisions are preserved
+and reported instead of being silently adopted or overwritten.
+
+**Permission boundary:** Google grants the `drive` OAuth scope, which is broader
+than one folder. Google does not offer a recursive chosen-folder scope. The plugin
+checks current ancestry before content transfers and mutations, and refuses
+operations outside the chosen root or mutations of the root itself. The picker
+and change tracking read metadata outside that folder as needed. Google cannot
+atomically combine an ancestry check with a later file operation, so another
+client moving an item between those requests remains an API-level race.
+
+No individual authorization is required for new files created through Drive or
+other applications inside the chosen folder. The earlier per-file experiment is
+not used by this build. New sign-in currently requires Obsidian desktop.
 
 ## Status marks
 
@@ -34,14 +52,14 @@ The banner at the top of the panel always tells you where things stand: up to da
 - **Never loses data**: deletions go to a trash (Drive's or the vault's). If a file changed on both sides, the drive version is kept aside, and you choose which to keep from the conflicts screen.
 - **Repair**: one tap checks every synced item against the drive and sets everything straight.
 - **Google Docs, Sheets and Slides**: synced as link notes that open the native editor.
-- **Working folder**: use any Drive sub-folder as the root of your vault.
+- **Working folder**: use one chosen Drive folder as the root of your vault, with recursive automatic discovery.
 - **English and French**, following your Obsidian language.
 
 ## Network use and privacy
 
 The plugin talks to Google only:
 
-- **Google sign-in** (`accounts.google.com`, `oauth2.googleapis.com`), to connect your account and renew your access. Sign-in happens on your device: after allowing access, Google sends your browser to a local address (`http://127.0.0.1…`) that does not load; you paste that address back into the plugin. The settings show these steps, and **Learn more** explains why.
+- **Google sign-in** (`accounts.google.com`, `oauth2.googleapis.com`), to connect your account and renew your access. Sign-in happens on your device: Google returns to a temporary listener bound to `127.0.0.1` on a system-assigned port. The listener verifies the request and closes after the callback, cancellation, or timeout.
 - **Google Drive API** (`googleapis.com`), to list, download and upload the files you choose.
 
 No server of ours is involved: your files, tokens and notes stay between your device and Google. No telemetry, no ads. Details: [Privacy policy](PRIVACY.md).
@@ -53,9 +71,17 @@ Connections made before 1.11.0 used a sign-in server that is now shut down: reco
 Each vault is linked to one Google account. Disconnecting does not change that owner;
 use the original account to reconnect, or a separate vault for another account.
 When upgrading from a version that did not record the account owner, local notes are
-kept and the old sync metadata is backed up locally. Reselect files and folders to sync.
+kept and the old sync metadata is backed up locally. Reconnect and choose the working folder to sync.
 
-**Advanced**: connect your own Google Cloud project (no 100-user cap): [docs/setup-byo.md](docs/setup-byo.md).
+**Upgrading from the per-file experiment:** incompatible tokens and virtual-root
+sync metadata are retired before sync starts; recovery metadata and local notes
+are preserved. Reconnect and choose a working folder. The vault remains tied to
+its original Google account.
+
+A Google block can persist even with the correct callback. See
+[connection troubleshooting](docs/setup-byo.md#troubleshoot-a-google-block).
+
+**Advanced**: connect your own Google Cloud project: [docs/setup-byo.md](docs/setup-byo.md).
 
 ## Build from source
 

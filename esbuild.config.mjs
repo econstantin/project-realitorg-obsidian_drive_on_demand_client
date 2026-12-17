@@ -9,7 +9,7 @@ const ctx = await esbuild.context({
   format: 'cjs',
   target: 'es2022',
   platform: 'browser',
-  external: ['obsidian', 'electron', ...builtinModules],
+  external: ['obsidian', 'electron', ...builtinModules, 'node:*'],
   outfile: 'main.js',
   sourcemap: production ? false : 'inline',
   minify: production,

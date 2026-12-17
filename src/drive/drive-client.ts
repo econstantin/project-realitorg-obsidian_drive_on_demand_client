@@ -1,4 +1,5 @@
-import type { HttpFn } from '../http';
+import { FolderScope, type FolderGuard, type ScopeMetadata } from './folder-scope';
+import type { HttpFn, HttpRequest } from '../http';
 import type { CancelToken } from '../util/cancel-token';
 
 const API = 'https://www.googleapis.com/drive/v3';
@@ -13,6 +14,7 @@ export interface DriveMeta {
   md5Checksum?: string;
   headRevisionId?: string;
   size?: string;
+  parents?: string[];
 }
 
 export interface DriveNode extends DriveMeta {
@@ -38,27 +40,56 @@ function q(query: string): string {
   return encodeURIComponent(query).replace(/'/g, '%27');
 }
 
+export interface DriveClientOptions {
+  syncRoot: () => string | null;
+  /** Stable working-root object or epoch, to detect a switch away and back. */
+  scopeIdentity?: () => unknown;
+}
+
 export class DriveClient {
+  private scope?: FolderScope;
   constructor(
     private http: HttpFn,
     private token: () => Promise<string>,
     private rootId = 'root',
-  ) {}
+    options?: DriveClientOptions,
+  ) { this.scope = options ? new FolderScope(options.syncRoot, options.scopeIdentity) : undefined; }
 
-  private async headers(): Promise<Record<string, string>> {
-    return { Authorization: `Bearer ${await this.token()}` };
+  private async request(req: HttpRequest, guard?: FolderGuard) {
+    const accessToken = await this.token();
+    guard?.assertCurrent();
+    const response = await this.http({ ...req, headers: { Authorization: `Bearer ${accessToken}`, ...req.headers } });
+    guard?.assertCurrent();
+    return response;
   }
 
+  private async rawMetadata(id: string, guard: FolderGuard): Promise<ScopeMetadata | undefined> {
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(id)}?fields=parents,mimeType,trashed` }, guard);
+    if (res.status === 404) return undefined;
+    if (res.status !== 200) throw new Error(`Drive ancestry ${res.status}`);
+    return res.json<ScopeMetadata>();
+  }
+
+  private async authorize(id: string, options: { edit?: boolean; folder?: boolean; allowGone?: boolean } = {}, guard = this.scope?.capture()) {
+    if (guard) await this.scope!.authorize(guard, id, item => this.rawMetadata(item, guard), options);
+    return guard;
+  }
+
+  /** Validate native link targets before local materialization, which otherwise has no content request. */
+  async verifySyncTarget(fileId: string): Promise<void> { await this.authorize(fileId); }
+
   async children(folderId: string): Promise<DriveMeta[]> {
-    const fields = 'nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size)';
+    const guard = await this.authorize(folderId, { folder: true });
+    const fields = 'nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size,parents)';
     const out: DriveMeta[] = [];
     let pageToken: string | undefined;
     do {
+      if (pageToken) await this.authorize(folderId, { folder: true }, guard);
       const url =
-        `${API}/files?q=${q(`'${folderId}' in parents and trashed=false`)}` +
+        `${API}/files?q=${q(`'${folderId.replace(/'/g, "\\'")}' in parents and trashed=false`)}` +
         `&fields=${encodeURIComponent(fields)}&pageSize=1000` +
         (pageToken ? `&pageToken=${pageToken}` : '');
-      const res = await this.http({ url, headers: await this.headers() });
+      const res = await this.request({ url }, guard);
       if (res.status !== 200) throw new Error(`Drive children ${res.status}: ${res.text}`);
       const j = res.json<{ nextPageToken?: string; files?: DriveMeta[] }>();
       out.push(...(j.files ?? []));
@@ -73,9 +104,8 @@ export class DriveClient {
 
   /** Connected Google account (email shown in the panel). */
   async aboutUser(): Promise<{ email?: string; name?: string }> {
-    const res = await this.http({
+    const res = await this.request({
       url: `${API}/about?fields=${encodeURIComponent('user(emailAddress,displayName)')}`,
-      headers: await this.headers(),
     });
     if (res.status !== 200) throw new Error(`Drive about ${res.status}: ${res.text}`);
     const j = res.json<{ user?: { emailAddress?: string; displayName?: string } }>();
@@ -87,21 +117,22 @@ export class DriveClient {
   /** REAL id of the Drive root folder (the "root" alias does not match the `parents`
    *  returned by the API, which give the real id) — needed to map a parent = root. */
   async getRootFolderId(): Promise<string> {
-    const res = await this.http({ url: `${API}/files/root?fields=id`, headers: await this.headers() });
+    const res = await this.request({ url: `${API}/files/root?fields=id` });
     if (res.status !== 200) throw new Error(`Drive root id ${res.status}: ${res.text}`);
     return res.json<{ id: string }>().id;
   }
 
   async getStartPageToken(): Promise<string> {
-    const res = await this.http({ url: `${API}/changes/startPageToken`, headers: await this.headers() });
+    const res = await this.request({ url: `${API}/changes/startPageToken` });
     if (res.status !== 200) throw new Error(`Drive startPageToken ${res.status}: ${res.text}`);
     return res.json<{ startPageToken: string }>().startPageToken;
   }
 
   /** Lists Drive changes since `pageToken` (efficient: one call = everything that has
    *  changed). Paginate via `nextPageToken`; when `newStartPageToken` appears, it is the
-   *  token to keep. Each change carries fileId + (if not removed) the name and the
-   *  CURRENT parents of the file → allows detecting renames/moves. */
+   *  token to keep. Each change carries fileId + (if not removed) the name and
+   *  current parents of the file, allowing detection of renames/moves.
+   *  Account-wide metadata only; callers must filter to the working folder. */
   async listChanges(pageToken: string): Promise<{
     changes: { fileId: string; removed: boolean; name?: string; parents?: string[]; mimeType?: string }[];
     newStartPageToken?: string;
@@ -111,7 +142,7 @@ export class DriveClient {
     const url =
       `${API}/changes?pageToken=${encodeURIComponent(pageToken)}` +
       `&pageSize=200&fields=${encodeURIComponent(fields)}`;
-    const res = await this.http({ url, headers: await this.headers() });
+    const res = await this.request({ url });
     if (res.status !== 200) throw new Error(`Drive changes ${res.status}: ${res.text}`);
     const j = res.json<{
       changes?: {
@@ -133,22 +164,30 @@ export class DriveClient {
   }
 
   async readText(fileId: string): Promise<string> {
-    const res = await this.http({ url: `${API}/files/${fileId}?alt=media`, headers: await this.headers() });
+    const guard = await this.authorize(fileId);
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?alt=media` }, guard);
     if (res.status !== 200) throw new Error(`Drive readText ${res.status}`);
     return res.text;
   }
 
   async readBinary(fileId: string): Promise<ArrayBuffer> {
-    const res = await this.http({ url: `${API}/files/${fileId}?alt=media`, headers: await this.headers() });
+    const guard = await this.authorize(fileId);
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?alt=media` }, guard);
     if (res.status !== 200 || !res.arrayBuffer) throw new Error(`Drive readBinary ${res.status}`);
     return res.arrayBuffer;
   }
 
   async subtree(folderId: string, parentPath = '', token?: CancelToken): Promise<DriveNode[]> {
+    const guard = this.scope?.capture();
+    const seen = new Set<string>();
     const nodes: DriveNode[] = [];
     const walk = async (fid: string, prefix: string): Promise<void> => {
+      guard?.assertCurrent();
+      if (seen.has(fid)) throw new Error('Drive folder cycle');
+      seen.add(fid);
       token?.throwIfCancelled();
       for (const it of await this.children(fid)) {
+        guard?.assertCurrent();
         token?.throwIfCancelled();
         const path = prefix ? `${prefix}/${it.name}` : it.name;
         const folder = isFolder(it.mimeType);
@@ -161,53 +200,56 @@ export class DriveClient {
   }
 
   async listTree(): Promise<DriveNode[]> {
-    return this.subtree(this.rootId, '');
+    return this.subtree(this.scope?.capture().root ?? this.rootId, '');
   }
 
   async updateText(fileId: string, content: string): Promise<string | undefined> {
-    const res = await this.http({
-      url: `${UPLOAD}/files/${fileId}?uploadType=media&fields=headRevisionId`,
+    const guard = await this.authorize(fileId, { edit: true });
+    const res = await this.request({
+      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=headRevisionId`,
       method: 'PATCH',
-      headers: { ...(await this.headers()), 'Content-Type': 'text/plain; charset=UTF-8' },
+      headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
       body: content,
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive updateText ${res.status}: ${res.text}`);
     return res.json<{ headRevisionId?: string }>().headRevisionId;
   }
 
   /** Replaces the content of a binary file, byte for byte. */
   async updateBinary(fileId: string, data: ArrayBuffer, mimeType: string): Promise<{ headRevisionId?: string; md5Checksum?: string }> {
-    const res = await this.http({
-      url: `${UPLOAD}/files/${fileId}?uploadType=media&fields=headRevisionId,md5Checksum`,
+    const guard = await this.authorize(fileId, { edit: true });
+    const res = await this.request({
+      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=headRevisionId,md5Checksum`,
       method: 'PATCH',
-      headers: { ...(await this.headers()), 'Content-Type': mimeType || 'application/octet-stream' },
+      headers: { 'Content-Type': mimeType || 'application/octet-stream' },
       body: data,
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive updateBinary ${res.status}: ${res.text}`);
     return res.json<{ headRevisionId?: string; md5Checksum?: string }>();
   }
 
   async getRevision(fileId: string): Promise<{ headRevisionId?: string; modifiedTime?: string; md5Checksum?: string }> {
-    const res = await this.http({
-      url: `${API}/files/${fileId}?fields=headRevisionId,modifiedTime,md5Checksum`,
-      headers: await this.headers(),
-    });
+    const guard = await this.authorize(fileId);
+    const res = await this.request({
+      url: `${API}/files/${encodeURIComponent(fileId)}?fields=headRevisionId,modifiedTime,md5Checksum`,
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive getRevision ${res.status}`);
     return res.json<{ headRevisionId?: string; modifiedTime?: string; md5Checksum?: string }>();
   }
 
   async createFile(parentId: string, name: string, content: string): Promise<{ id: string; headRevisionId?: string }> {
+    const guard = await this.authorize(parentId, { folder: true });
     const boundary = 'gdrive-fod-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     const meta = JSON.stringify({ name, parents: [parentId] });
     const body =
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
       `--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${content}\r\n--${boundary}--`;
-    const res = await this.http({
+    const res = await this.request({
       url: `${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId`,
       method: 'POST',
-      headers: { ...(await this.headers()), 'Content-Type': `multipart/related; boundary=${boundary}` },
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive createFile ${res.status}: ${res.text}`);
     const j = res.json<{ id: string; headRevisionId?: string }>();
     return { id: j.id, headRevisionId: j.headRevisionId };
@@ -219,6 +261,7 @@ export class DriveClient {
     data: ArrayBuffer,
     mimeType: string,
   ): Promise<{ id: string; headRevisionId?: string; md5Checksum?: string }> {
+    const guard = await this.authorize(parentId, { folder: true });
     const boundary = 'gdrive-fod-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     const meta = JSON.stringify({ name, parents: [parentId] });
     const encoder = new TextEncoder();
@@ -231,31 +274,39 @@ export class DriveClient {
     body.set(preamble, 0);
     body.set(new Uint8Array(data), preamble.length);
     body.set(epilogue, preamble.length + data.byteLength);
-    const res = await this.http({
+    const res = await this.request({
       url: `${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId,md5Checksum`,
       method: 'POST',
-      headers: { ...(await this.headers()), 'Content-Type': `multipart/related; boundary=${boundary}` },
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body: body.buffer,
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive createBinaryFile ${res.status}: ${res.text}`);
     const j = res.json<{ id: string; headRevisionId?: string; md5Checksum?: string }>();
     return { id: j.id, headRevisionId: j.headRevisionId, md5Checksum: j.md5Checksum };
   }
 
   async createDriveFolder(parentId: string, name: string): Promise<{ id: string }> {
-    const res = await this.http({
+    const guard = await this.authorize(parentId, { folder: true });
+    const res = await this.request({
       url: `${API}/files?fields=id`,
       method: 'POST',
-      headers: { ...(await this.headers()), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, parents: [parentId], mimeType: 'application/vnd.google-apps.folder' }),
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive createDriveFolder ${res.status}: ${res.text}`);
     return { id: res.json<{ id: string }>().id };
   }
 
-  /** Files (not folders, not trashed) named one of `names`, anywhere in the drive, by
-   *  batches of 30 names per query. */
+  /** Scoped clients enumerate their working subtree. Unscoped clients search
+   *  Drive metadata in batches of 30 names per query. */
   async findByNames(names: string[]): Promise<Array<DriveMeta & { parents: string[] }>> {
+    if (this.scope) {
+      const guard = this.scope.capture();
+      const wanted = new Set(names);
+      const nodes = await this.subtree(guard.root);
+      guard.assertCurrent();
+      return nodes.filter(node => !node.isFolder && wanted.has(node.name)).map(node => ({ ...node, parents: node.parents ?? [] }));
+    }
     const fields = 'nextPageToken,files(id,name,mimeType,parents,md5Checksum,headRevisionId,modifiedTime,size)';
     const esc = (n: string) => n.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const out: Array<DriveMeta & { parents: string[] }> = [];
@@ -267,7 +318,7 @@ export class DriveClient {
           `${API}/files?q=${q(`(${ors}) and trashed=false and mimeType != '${FOLDER_MIME}'`)}` +
           `&fields=${encodeURIComponent(fields)}&pageSize=1000` +
           (pageToken ? `&pageToken=${pageToken}` : '');
-        const res = await this.http({ url, headers: await this.headers() });
+        const res = await this.request({ url });
         if (res.status !== 200) throw new Error(`Drive findByNames ${res.status}: ${res.text}`);
         const j = res.json<{ files?: Array<DriveMeta & { parents?: string[] }>; nextPageToken?: string }>();
         for (const f of j.files ?? []) out.push({ ...f, parents: f.parents ?? [] });
@@ -280,7 +331,7 @@ export class DriveClient {
   /** Current state of an item: absent (permanently deleted or inaccessible), in the
    *  trash, or present with its parents. */
   async fileStatus(fileId: string): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string }> {
-    const res = await this.http({ url: `${API}/files/${fileId}?fields=trashed,parents,name`, headers: await this.headers() });
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=trashed,parents,name` });
     if (res.status === 404) return { gone: true };
     if (res.status !== 200) throw new Error(`Drive fileStatus ${res.status}: ${res.text}`);
     const j = res.json<{ trashed?: boolean; parents?: string[]; name?: string }>();
@@ -290,12 +341,14 @@ export class DriveClient {
   /** Moves a file or folder to the Drive trash (recoverable for 30 days), never a
    *  permanent deletion. Already gone (404): nothing to do. */
   async trashFile(fileId: string): Promise<void> {
-    const res = await this.http({
-      url: `${API}/files/${fileId}?fields=id`,
+    const guard = this.scope?.capture();
+    if (guard && await this.scope!.authorize(guard, fileId, id => this.rawMetadata(id, guard), { edit: true, allowGone: true }) === 'gone') return;
+    const res = await this.request({
+      url: `${API}/files/${encodeURIComponent(fileId)}?fields=id`,
       method: 'PATCH',
-      headers: { ...(await this.headers()), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trashed: true }),
-    });
+    }, guard);
     if (res.status !== 200 && res.status !== 404) throw new Error(`Drive trashFile ${res.status}: ${res.text}`);
   }
 
@@ -303,18 +356,20 @@ export class DriveClient {
    *  (removing its current parents) and updates its name. On Drive, moving a
    *  folder moves all its content (the children keep this folder as their parent). */
   async moveFile(fileId: string, opts: { name?: string; addParentId: string }): Promise<void> {
-    const cur = await this.http({ url: `${API}/files/${fileId}?fields=parents`, headers: await this.headers() });
+    const guard = await this.authorize(fileId, { edit: true });
+    await this.authorize(opts.addParentId, { folder: true }, guard);
+    const cur = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=parents` }, guard);
     if (cur.status !== 200) throw new Error(`Drive moveFile(get parents) ${cur.status}: ${cur.text}`);
     const parents = cur.json<{ parents?: string[] }>().parents ?? [];
     const removeParents = parents.filter((p) => p !== opts.addParentId);
-    let url = `${API}/files/${fileId}?addParents=${encodeURIComponent(opts.addParentId)}&fields=id`;
+    let url = `${API}/files/${encodeURIComponent(fileId)}?addParents=${encodeURIComponent(opts.addParentId)}&fields=id`;
     if (removeParents.length) url += `&removeParents=${encodeURIComponent(removeParents.join(','))}`;
-    const res = await this.http({
+    const res = await this.request({
       url,
       method: 'PATCH',
-      headers: { ...(await this.headers()), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts.name ? { name: opts.name } : {}),
-    });
+    }, guard);
     if (res.status !== 200) throw new Error(`Drive moveFile ${res.status}: ${res.text}`);
   }
 }

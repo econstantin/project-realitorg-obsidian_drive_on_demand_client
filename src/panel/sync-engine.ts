@@ -1,6 +1,7 @@
 // src/panel/sync-engine.ts
 import { isIgnored, type VaultOps } from '../mirror/tree-mirror';
 import type { MirrorIndex, MirrorEntry } from '../mirror/mirror-index';
+import { LocalSyncError } from '../util/local-sync-error';
 import { hashContent } from '../util/content-hash';
 import { md5 } from '../util/md5';
 import { untrackPaths } from '../mirror/reindex';
@@ -29,12 +30,17 @@ export function googleNativeLabel(mimeType: string): string {
 }
 
 export interface SyncEngineOptions {
+  /** Admit new panel operations only while the current root is stable. */
+  canRun?: () => boolean;
+  /** Native link notes do not download content, so verify their remote membership explicitly. */
+  verifyNativeTarget?: (driveId: string) => Promise<void>;
   isPendingDelete?: (driveId: string) => boolean;
   /** Active transfers and pending uploads must finish before freeing local content. */
   hasPending?: (path: string) => boolean;
 }
 
 export class SyncEngine {
+  private active = new Set<Promise<unknown>>();
   constructor(
     private vault: VaultOps,
     private index: MirrorIndex,
@@ -43,6 +49,35 @@ export class SyncEngine {
     private state: SelectiveSyncState,
     private options: SyncEngineOptions = {},
   ) {}
+
+  /** Wait for admitted work, without serializing nested engine operations. */
+  async whenIdle(): Promise<void> {
+    while (this.active.size) await Promise.allSettled([...this.active]);
+  }
+
+  private run<T>(work: () => Promise<T>): Promise<T> {
+    if (this.options.canRun?.() === false) return Promise.reject(new LocalSyncError('Working folder is changing. Try again after it finishes.'));
+    const pending = Promise.resolve().then(work);
+    this.active.add(pending);
+    void pending.then(() => this.active.delete(pending), () => this.active.delete(pending));
+    return pending;
+  }
+
+  syncFile(node: TreeNode, token?: CancelToken): Promise<void> {
+    return this.run(() => this.doSyncFile(node, token));
+  }
+  unsyncFile(path: string, token?: CancelToken): Promise<void> {
+    return this.run(() => this.doUnsyncFile(path, token));
+  }
+  planFolderSync(node: TreeNode, token?: CancelToken): Promise<DriveNode[]> {
+    return this.run(() => this.doPlanFolderSync(node, token));
+  }
+  applyFolderSync(node: TreeNode, nodes: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[] }> {
+    return this.run(() => this.doApplyFolderSync(node, nodes, token, onFileDone));
+  }
+  unsyncFolder(node: TreeNode, token?: CancelToken): Promise<void> {
+    return this.run(() => this.doUnsyncFolder(node, token));
+  }
 
   /** Check the complete batch before removing any file, then recheck each deletion. */
   private async assertSafeToEvict(paths: string[], token?: CancelToken): Promise<void> {
@@ -134,6 +169,7 @@ export class SyncEngine {
    *  Returns the local path actually written (path.md), the single source of truth for
    *  the caller: state/index/checkbox must all point to THAT path, not `path`. */
   private async materializeGoogleNativeLink(path: string, meta: DriveMeta): Promise<string> {
+    await this.options.verifyNativeTarget?.(meta.id);
     const localPath = SyncEngine.googleNativeLocalPath(path);
     if (isIgnored(localPath)) return localPath;
     if (await this.vault.exists(localPath)) {
@@ -162,7 +198,7 @@ export class SyncEngine {
     return localPath;
   }
 
-  async syncFile(node: TreeNode, token?: CancelToken): Promise<void> {
+  private async doSyncFile(node: TreeNode, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
     const meta = node.meta;
     if (meta && this.options.isPendingDelete?.(meta.id)) throw new Error(`Deletion is pending: ${node.path}`);
@@ -176,7 +212,7 @@ export class SyncEngine {
     await this.state.setFileSynced(localPath, true);
   }
 
-  async unsyncFile(path: string, token?: CancelToken): Promise<void> {
+  private async doUnsyncFile(path: string, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
     await this.assertSafeToEvict([path], token);
     await this.vault.remove(path);
@@ -185,11 +221,11 @@ export class SyncEngine {
     await this.pruneEmptyParents(path);
   }
 
-  async planFolderSync(node: TreeNode, token?: CancelToken): Promise<DriveNode[]> {
+  private async doPlanFolderSync(node: TreeNode, token?: CancelToken): Promise<DriveNode[]> {
     return this.drive.subtree(node.id, node.path, token);
   }
 
-  async applyFolderSync(
+  private async doApplyFolderSync(
     node: TreeNode,
     nodes: DriveNode[],
     token?: CancelToken,
@@ -301,7 +337,7 @@ export class SyncEngine {
     await this.index.clear();
   }
 
-  async unsyncFolder(node: TreeNode, token?: CancelToken): Promise<void> {
+  private async doUnsyncFolder(node: TreeNode, token?: CancelToken): Promise<void> {
     const files = this.state.syncedUnder(node.path);
     await this.assertSafeToEvict(files, token);
     for (const p of files) {

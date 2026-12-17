@@ -13,6 +13,7 @@ import { md5 } from '../util/md5';
 import { hashContent } from '../util/content-hash';
 import { isText } from '../mirror/hydrator';
 import { isConflictCopy } from './conflicts';
+import { LocalSyncError } from '../util/local-sync-error';
 
 interface RemoteDrive {
   getStartPageToken(): Promise<string>;
@@ -113,6 +114,7 @@ export interface RemoteChangeSyncOptions {
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
   private token: string | null = null;
+  private pendingChanges = new Map<string, string>();
   private rootMappingId?: string;
   /** Drive folders met while walking up parents, for one pass (scan, reconcile, repair). */
   private folders = new Map<string, { name?: string; parents: string[] } | null>();
@@ -123,6 +125,14 @@ export class RemoteChangeSync {
   async load(): Promise<void> {
     const d = await this.opts.adapter.load();
     this.token = typeof d.changesToken === 'string' ? d.changesToken : null;
+    this.pendingChanges.clear();
+    if (Array.isArray(d.pendingChanges)) {
+      for (const pending of d.pendingChanges as unknown[]) {
+        if (!pending || typeof pending !== 'object') continue;
+        const { fileId, reason } = pending as Record<string, unknown>;
+        if (typeof fileId === 'string' && typeof reason === 'string') this.pendingChanges.set(fileId, reason);
+      }
+    }
   }
 
   private async saveToken(tok: string): Promise<void> {
@@ -130,6 +140,34 @@ export class RemoteChangeSync {
     const d = await this.opts.adapter.load();
     d.changesToken = tok;
     await this.opts.adapter.save({ ...d });
+  }
+
+  /** Remains visible between full scans until every deferred item is resolved. */
+  pendingIssue(): string | undefined {
+    if (this.pendingChanges.size === 0) return undefined;
+    const reason = this.pendingChanges.values().next().value ?? 'Local sync operation failed';
+    return `${this.pendingChanges.size} sync item(s) need attention: ${reason}`;
+  }
+
+  private async savePendingChanges(): Promise<void> {
+    const d = await this.opts.adapter.load();
+    d.pendingChanges = [...this.pendingChanges].map(([fileId, reason]) => ({ fileId, reason }));
+    await this.opts.adapter.save({ ...d });
+  }
+
+  /** Retry IDs using fresh metadata: a later remote edit may have resolved or changed a collision. */
+  private async retryPendingChanges(rootMappingId: string): Promise<void> {
+    const changes: { fileId: string; removed: boolean; name?: string; parents?: string[] }[] = [];
+    for (const fileId of this.pendingChanges.keys()) {
+      try {
+        const status = await this.opts.drive.fileStatus(fileId);
+        changes.push(status.gone ? { fileId, removed: true } : { fileId, removed: false, name: status.name, parents: status.parents });
+      } catch (error) {
+        if (isNetworkError(error)) throw error;
+        this.pendingChanges.set(fileId, errorText(error));
+      }
+    }
+    await this.applyChanges(changes, rootMappingId);
   }
 
   /** The "root" alias does not match the API's `parents`: the real id is resolved once. */
@@ -149,11 +187,13 @@ export class RemoteChangeSync {
       return;
     }
     const rootMappingId = await this.rootMapping();
+    const retrying = this.pendingChanges.size > 0;
+    if (retrying) await this.retryPendingChanges(rootMappingId);
 
-    // Page by page, token saved after each page: a change that fails is
-    // logged and skipped, it no longer blocks all following sweeps.
+    // Persist per-item failures before advancing each page. Unrelated changes
+    // continue while blocked items remain retryable after restart.
     let pageToken: string | undefined = this.token;
-    let any = false;
+    let any = retrying;
     while (pageToken) {
       const r = await this.opts.drive.listChanges(pageToken);
       if (r.changes.length > 0) any = true;
@@ -163,6 +203,8 @@ export class RemoteChangeSync {
       pageToken = r.nextPageToken;
     }
     if (any) this.opts.onRemoteChanges?.();
+    const issue = this.pendingIssue();
+    if (issue) throw new LocalSyncError(issue);
   }
 
   private async applyChanges(
@@ -177,24 +219,49 @@ export class RemoteChangeSync {
 
     const resyncFolders = new Set<string>(); // full-sync folders that received a new file
     const removed: string[] = [];
+    const failed = new Set<string>();
     for (const c of changes) {
       try {
         await this.applyChange(c, rootMappingId, byId, resyncFolders, removed);
       } catch (e) {
         // connection lost: page redone on the next sweep (token not advanced)
-        if (isNetworkError(e) && !String(e).includes('timed out')) throw e;
-        console.error('[gdrive-fod] remote change ignored', c.fileId, e);
+        if (isNetworkError(e)) throw e;
+        failed.add(c.fileId);
+        this.pendingChanges.set(c.fileId, errorText(e));
+        console.error('[gdrive-fod] remote change deferred', c.fileId, e);
       }
     }
 
     try {
       await this.applyRemovals(topLevel(removed));
     } catch (e) {
-      console.error('[gdrive-fod] remote deletions', e);
+      if (isNetworkError(e)) throw e;
+      for (const c of changes) {
+        const path = byId.get(c.fileId);
+        if (path && removed.includes(path)) {
+          failed.add(c.fileId);
+          this.pendingChanges.set(c.fileId, errorText(e));
+        }
+      }
+      console.error('[gdrive-fod] remote deletions deferred', e);
     }
 
     // Materializes the new files of the touched full-sync folders (idempotent).
-    for (const folderPath of resyncFolders) await this.opts.resyncFullFolder?.(folderPath);
+    for (const folderPath of resyncFolders) {
+      try {
+        await this.opts.resyncFullFolder?.(folderPath);
+      } catch (e) {
+        if (isNetworkError(e)) throw e;
+        for (const c of changes) {
+          if (this.resolveParentPath(c, rootMappingId, byId) === folderPath) {
+            failed.add(c.fileId);
+            this.pendingChanges.set(c.fileId, errorText(e));
+          }
+        }
+      }
+    }
+    for (const c of changes) if (!failed.has(c.fileId)) this.pendingChanges.delete(c.fileId);
+    await this.savePendingChanges();
   }
 
   private async applyChange(
@@ -493,7 +560,7 @@ export class RemoteChangeSync {
   /** Mirrors a drive move locally. Reindexed BEFORE the vault rename: the rename event then
    *  finds the item already tracked at its new path and does not send it back to the drive. */
   private async moveLocal(from: string, to: string): Promise<void> {
-    if (await this.opts.vault.exists?.(to)) throw new Error(`Rename destination already exists locally: ${to}`);
+    if (await this.opts.vault.exists?.(to)) throw new LocalSyncError(`Rename destination already exists locally: ${to}`);
     await reindexPaths(this.opts.index, this.opts.state, from, to);
     this.opts.beforeLocalMove?.(to);
     try {

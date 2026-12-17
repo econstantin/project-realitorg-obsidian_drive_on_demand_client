@@ -30,6 +30,7 @@ import { RemoteChangeSync } from './panel/remote-change-sync';
 import { LocalDeleteRelay, RecentRemovals } from './panel/delete-relay';
 import { PathLocks } from './util/path-locks';
 import { isNetworkError } from './util/network-error';
+import { LocalSyncError } from './util/local-sync-error';
 import { toNfc } from './util/nfc';
 import { SyncEngine } from './panel/sync-engine';
 import { PushManager } from './panel/push-manager';
@@ -319,8 +320,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
       adapter: keyedAdapter(this.data, 'scheduler'),
       onRename: (o, n) => console.debug('[gdrive-fod] remote rename', o, '→', n),
       resyncFullFolder: async (folderPath) => {
-        try { await resyncFolder(folderPath); }
-        catch (e) { console.error('[gdrive-fod] folder re-sync (new file)', folderPath, e); }
+        const failed = await resyncFolder(folderPath);
+        if (failed.length > 0) throw new LocalSyncError(`${t('activity.downloadFailed')}: ${failed.join(', ')}`);
       },
       onRemoteChanges: refreshPanels,
       hasPendingPush: (p) => outbox.all().some((q) => q === p || q.startsWith(p + '/')),
@@ -341,7 +342,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScanEvery: 12, // ~60 s
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTick: (err) => {
-        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: undefined, authNeeded: false, pending: push.pendingCount() });
+        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: push.pendingCount() });
         else reportFailure(err);
       },
     });

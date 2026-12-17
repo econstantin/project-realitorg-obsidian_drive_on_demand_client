@@ -33,7 +33,7 @@ async function setup(
   const index = new MirrorIndex(ad().a); await index.load();
   const state = new SelectiveSyncState(ad().a); await state.load();
   await seed(index, state);
-  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async () => {}) };
+  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async (_path: string) => {}) };
   const pull = { refreshFile: vi.fn(async () => 'pulled') };
   const resyncFullFolder = vi.fn(async () => {});
   const onRemoteChanges = vi.fn();
@@ -49,6 +49,27 @@ async function setup(
 }
 
 describe('RemoteChangeSync local failure isolation', () => {
+  it('does not let one failed local removal block unrelated removals or retry successes', async () => {
+    const { rcs, vault, index, raw, drive } = await setup([
+      { fileId: 'A', removed: true }, { fileId: 'B', removed: true },
+    ], async (i, s) => {
+      await i.set('a.md', fileEntry('A')); await i.set('b.md', fileEntry('B'));
+      await s.setFileSynced('a.md', true); await s.setFileSynced('b.md', true);
+    });
+    vault.trashToVault.mockImplementation(async (path) => {
+      if (path === 'a.md') throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+    await expect(rcs.scan()).rejects.toThrow('permission denied');
+    expect(vault.trashToVault.mock.calls.map(([p]) => p)).toEqual(['a.md', 'b.md']);
+    expect(index.has('a.md')).toBe(true); expect(index.has('b.md')).toBe(false);
+    expect(raw.pendingChanges).toEqual([{ fileId: 'A', reason: 'permission denied' }]);
+    expect(raw.changesToken).toBe('NEXT');
+    drive.fileStatus.mockResolvedValue({ gone: true });
+    drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'AFTER' });
+    await expect(rcs.scan()).rejects.toThrow('permission denied');
+    expect(vault.trashToVault.mock.calls.map(([p]) => p)).toEqual(['a.md', 'b.md', 'a.md']);
+  });
+
   it('persists a failed new-file folder resync until a later retry succeeds', async () => {
     const { rcs, drive, raw, resyncFullFolder } = await setup([
       { fileId: 'NEW', removed: false, name: 'new.md', parents: ['DIR'] },

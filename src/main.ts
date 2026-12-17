@@ -149,7 +149,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await syncState.load();
     const workingRoot = new WorkingRootStore(keyedAdapter(this.data, 'workingRoot'));
     await workingRoot.load();
-    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState);
+    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, {
+      hasPending: (path) => push.hasPending(path),
+    });
     this.vaultSettings = new VaultSettingsSync(vaultOps, this.drive);
     this.workingRootId = () => workingRoot.rootId();
 

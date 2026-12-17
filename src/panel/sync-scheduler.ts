@@ -9,6 +9,7 @@ interface SchedulerPush {
 }
 
 export interface SyncSchedulerOptions {
+  flushDeletes?: () => Promise<void>;
   pull: SchedulerPull;
   push: SchedulerPush;
   /** Paths of the notes currently OPEN in the workspace (already NFC-normalized). */
@@ -51,6 +52,7 @@ export class SyncScheduler {
     let failure: unknown;
     try {
       this.ticks++;
+      await this.opts.flushDeletes?.();
       await this.opts.push.flushPending(); // local → Drive (offline catch-up)
       for (const path of this.opts.getOpenPaths()) {
         if (!this.opts.isSynced(path)) continue;

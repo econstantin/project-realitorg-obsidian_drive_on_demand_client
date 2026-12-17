@@ -1,6 +1,6 @@
+import type { PersistAdapter } from '../auth/token-store';
 import type { MirrorIndex } from '../mirror/mirror-index';
 import type { SelectiveSyncState } from './selective-sync-state';
-import { untrackPaths } from '../mirror/reindex';
 import { toNfc } from '../util/nfc';
 
 /** Beyond this, a deletion is only propagated to the other side after confirmation:
@@ -39,6 +39,8 @@ export class RecentRemovals {
 }
 
 export interface LocalDeleteRelayOptions {
+  adapter?: PersistAdapter;
+  rootId?: () => string;
   index: MirrorIndex;
   state: SelectiveSyncState;
   drive: { trashFile(fileId: string): Promise<void> };
@@ -55,27 +57,55 @@ export interface LocalDeleteRelayOptions {
  *  goes to the Drive trash (recoverable for 30 days), never a permanent deletion.
  *  Events are batched (`delayMs`): deleting a folder emits one per file, and the
  *  confirmation threshold applies to the whole batch. */
+interface PendingDelete { path: string; driveId: string; root: string; approved: boolean; items: { path: string; driveId: string }[] }
+
 export class LocalDeleteRelay {
-  private pending = new Set<string>();
+  private records = new Map<string, PendingDelete>();
   private timer?: number;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(private opts: LocalDeleteRelayOptions) {}
 
+  async load(): Promise<void> {
+    const data = await this.opts.adapter?.load();
+    if (Array.isArray(data?.deletions)) {
+      for (const value of data.deletions as PendingDelete[]) {
+        if (value && typeof value === 'object' && typeof value.path === 'string' && typeof value.driveId === 'string' && typeof value.root === 'string'
+          && Array.isArray(value.items) && value.items.every(i => i && typeof i === 'object' && typeof i.path === 'string' && typeof i.driveId === 'string')) {
+          this.records.set(value.driveId, value);
+        }
+      }
+    }
+  }
+
+  private async persist(): Promise<void> {
+    await this.opts.adapter?.save({ deletions: [...this.records.values()] });
+  }
+
+  pendingCount(): number { return this.records.size; }
+  isPending(id: string): boolean { return [...this.records.values()].some(r => r.items.some(i => i.driveId === id)); }
+
   onDelete(path: string): void {
     const np = toNfc(path);
     // checked right away, at emission: the mark of a plugin deletion expires
     if (this.opts.isPluginRemoval(np) || !this.isTracked(np)) return;
-    this.pending.add(np);
+    for (const target of this.targets([np])) {
+      const entry = this.opts.index.get(target);
+      if (!entry || this.records.has(entry.driveId)) continue;
+      const items = this.opts.index.paths().filter(p => p === target || p.startsWith(target + '/'))
+        .map(p => ({ path: p, driveId: this.opts.index.get(p)!.driveId }));
+      this.records.set(entry.driveId, { path: target, driveId: entry.driveId, root: this.opts.rootId?.() ?? 'root', approved: false, items });
+    }
+    // Record the event immediately, rather than waiting for the debounce/network attempt.
+    const saved = this.queue.then(() => this.persist());
+    this.queue = saved.catch(e => this.opts.onError?.(np, e));
     window.clearTimeout(this.timer);
-    this.timer = window.setTimeout(() => void this.flush(), this.opts.delayMs ?? 1000);
+    this.timer = window.setTimeout(() => { void this.flush().catch(() => undefined); }, this.opts.delayMs ?? 1000);
   }
 
   flush(): Promise<void> {
     window.clearTimeout(this.timer);
-    const paths = [...this.pending];
-    this.pending.clear();
-    const run = this.queue.then(() => this.apply(paths));
+    const run = this.queue.then(() => this.apply());
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -91,24 +121,41 @@ export class LocalDeleteRelay {
     return topLevel(paths.flatMap((p) => (this.opts.index.has(p) ? [p] : all.filter((q) => q.startsWith(p + '/')))));
   }
 
-  private async apply(paths: string[]): Promise<void> {
-    const targets = this.targets(paths);
-    if (targets.length === 0) return;
-    const propagate = targets.length <= MASS_DELETE_THRESHOLD || (await this.opts.confirmMass(targets.length));
-    for (const p of targets) {
-      const entry = this.opts.index.get(p);
-      if (propagate && entry) {
-        try {
-          await this.opts.drive.trashFile(entry.driveId);
-        } catch (e) {
-          this.opts.onError?.(p, e); // the file stays on Drive: nothing is lost
-        }
+  private async forget(record: PendingDelete): Promise<void> {
+    for (const item of record.items) {
+      if (this.opts.index.get(item.path)?.driveId !== item.driveId) continue;
+      await this.opts.outbox?.remove(item.path);
+      await this.opts.index.delete(item.path);
+      await this.opts.state.forgetEntry(item.path);
+    }
+  }
+
+  private async apply(): Promise<void> {
+    const roots = topLevel([...this.records.values()].map(r => r.path));
+    const records = [...this.records.values()].filter(r => roots.includes(r.path));
+    if (!records.length) return;
+    const unapproved = records.filter(r => !r.approved);
+    const allowed = unapproved.length <= MASS_DELETE_THRESHOLD || await this.opts.confirmMass(unapproved.length);
+    if (!allowed) {
+      for (const r of unapproved) {
+        await this.forget(r);
+        for (const item of r.items) this.records.delete(item.driveId);
       }
-      for (const q of this.opts.outbox?.all() ?? []) {
-        if (q === p || q.startsWith(p + '/')) await this.opts.outbox?.remove(q);
-      }
-      await untrackPaths(this.opts.index, this.opts.state, p);
+      await this.persist(); return;
+    }
+    for (const r of records) r.approved = true;
+    await this.persist(); // Approval and IDs must be durable before any remote operation.
+    let failure: Error | undefined;
+    for (const r of records) {
+      try {
+        if (r.root !== (this.opts.rootId?.() ?? 'root')) throw new Error('Pending deletions belong to another working folder.');
+        await this.opts.drive.trashFile(r.driveId);
+        await this.forget(r);
+        for (const item of r.items) this.records.delete(item.driveId);
+        await this.persist();
+      } catch (e) { failure = e instanceof Error ? e : new Error('Drive deletion failed; pending deletions retained.'); this.opts.onError?.(r.path, e); }
     }
     this.opts.onDone?.();
+    if (failure) throw failure;
   }
 }

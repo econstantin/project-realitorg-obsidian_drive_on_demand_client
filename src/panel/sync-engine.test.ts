@@ -314,6 +314,43 @@ describe('SyncEngine', () => {
     expect(state.isSynced(file.path)).toBe(false);
   });
 
+  it('does not recreate a tombstoned folder through fresh remote descendants in an ancestor sync', async () => {
+    const { vault, folders, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { isPendingDelete: id => id === 'DELETED_FOLDER' });
+    const nodes = [
+      { ...node('root/deleted', true, 'DELETED_FOLDER').meta!, path: 'root/deleted', isFolder: true },
+      { ...node('root/deleted/new', true, 'FRESH_FOLDER').meta!, path: 'root/deleted/new', isFolder: true },
+      { ...node('root/deleted/new/new.md', false, 'FRESH_FILE').meta!, path: 'root/deleted/new/new.md', isFolder: false },
+      { ...node('root/safe.md', false, 'SAFE').meta!, path: 'root/safe.md', isFolder: false },
+    ];
+    const result = await eng.applyFolderSync(node('root', true), nodes);
+    expect(folders.has('root/deleted')).toBe(false);
+    expect(folders.has('root/deleted/new')).toBe(false);
+    expect(files.has('root/deleted/new/new.md')).toBe(false);
+    expect(index.has('root/deleted/new')).toBe(false);
+    expect(index.has('root/deleted/new/new.md')).toBe(false);
+    expect(state.isSynced('root/deleted/new/new.md')).toBe(false);
+    expect(state.folderState('root')).not.toBe('checked');
+    expect(result.failed).toContain('root/deleted');
+    expect(files.has('root/safe.md')).toBe(true);
+  });
+
+  it('does not recreate an item whose Drive deletion is still pending', async () => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { isPendingDelete: () => true });
+    await expect(eng.syncFile(node('deleted.md'))).rejects.toThrow('Deletion is pending');
+    expect(files.has('deleted.md')).toBe(false);
+    expect(state.isSynced('deleted.md')).toBe(false);
+  });
+
   it('syncFile materializes + hydrates + marks as synchronized', async () => {
     const { vault, folders, written } = fakeVault();
     const index = new MirrorIndex(adapters()); await index.load();

@@ -3,6 +3,7 @@ import { WorkingRootStore, changeWorkingRoot } from './working-root';
 import { MirrorIndex } from '../mirror/mirror-index';
 import { SelectiveSyncState } from './selective-sync-state';
 import { SyncEngine } from './sync-engine';
+import { LocalDeleteRelay } from './delete-relay';
 import type { PersistAdapter } from '../auth/token-store';
 
 function ad() {
@@ -70,6 +71,30 @@ describe('WorkingRootStore', () => {
 
 
 describe('working-root transition', () => {
+  it('drains pending deletes under the old root even with no selected files', async () => {
+    const store = new WorkingRootStore(ad().a); await store.load(); await store.set('OLD', 'old');
+    const index = new MirrorIndex(ad().a); await index.load();
+    const state = new SelectiveSyncState(ad().a); await state.load();
+    await index.set('deleted', { driveId: 'OLD_FOLDER', mimeType: 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true });
+    let online = false;
+    const trashFile = vi.fn(async (id: string) => {
+      expect(id).toBe('OLD_FOLDER'); expect(store.rootId()).toBe('OLD');
+      if (!online) throw new Error('offline');
+    });
+    const relay = new LocalDeleteRelay({ index, state, drive: { trashFile }, adapter: ad().a,
+      rootId: () => store.rootId(), isPluginRemoval: () => false, confirmMass: async () => true });
+    relay.onDelete('deleted');
+    const engine = new SyncEngine({} as never, index, {} as never, {} as never, state);
+    const options = { syncedCount: state.allSynced().length, confirm: vi.fn(async () => true),
+      cleanup: async () => { await relay.flush(); await engine.unsyncAll(); } };
+    await expect(changeWorkingRoot(store, { id: 'NEW', name: 'new' }, options)).rejects.toThrow('offline');
+    expect(store.rootId()).toBe('OLD'); expect(relay.isPending('OLD_FOLDER')).toBe(true);
+    online = true;
+    expect(await changeWorkingRoot(store, { id: 'NEW', name: 'new' }, options)).toBe(true);
+    expect(store.rootId()).toBe('NEW'); expect(relay.pendingCount()).toBe(0);
+    expect(index.paths()).toEqual([]); expect(options.confirm).not.toHaveBeenCalled();
+  });
+
   it('cleans empty-folder metadata before switching even without selected files', async () => {
     const store = new WorkingRootStore(ad().a); await store.load();
     await store.set('OLD', 'old');

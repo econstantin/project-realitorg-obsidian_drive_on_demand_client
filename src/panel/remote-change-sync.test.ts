@@ -3,6 +3,7 @@ import { RemoteChangeSync, type RemoteChangeSyncOptions } from './remote-change-
 import { MirrorIndex, type MirrorEntry } from '../mirror/mirror-index';
 import { SelectiveSyncState } from './selective-sync-state';
 import type { PersistAdapter } from '../auth/token-store';
+import { LocalSyncError } from '../util/local-sync-error';
 
 function ad() {
   const raw: Record<string, unknown> = {};
@@ -32,7 +33,7 @@ async function setup(
   const index = new MirrorIndex(ad().a); await index.load();
   const state = new SelectiveSyncState(ad().a); await state.load();
   await seed(index, state);
-  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async () => {}) };
+  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async (_path: string) => {}) };
   const pull = { refreshFile: vi.fn(async () => 'pulled') };
   const resyncFullFolder = vi.fn(async () => {});
   const onRemoteChanges = vi.fn();
@@ -44,8 +45,101 @@ async function setup(
   };
   const rcs = new RemoteChangeSync(opts);
   await rcs.load();
-  return { rcs, index, state, vault, pull, drive, raw, resyncFullFolder, onRemoteChanges };
+  return { rcs, index, state, vault, pull, drive, raw, opts, resyncFullFolder, onRemoteChanges };
 }
+
+describe('RemoteChangeSync local failure isolation', () => {
+  it('does not let one failed local removal block unrelated removals or retry successes', async () => {
+    const { rcs, vault, index, raw, drive } = await setup([
+      { fileId: 'A', removed: true }, { fileId: 'B', removed: true },
+    ], async (i, s) => {
+      await i.set('a.md', fileEntry('A')); await i.set('b.md', fileEntry('B'));
+      await s.setFileSynced('a.md', true); await s.setFileSynced('b.md', true);
+    });
+    vault.trashToVault.mockImplementation(async (path) => {
+      if (path === 'a.md') throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+    await expect(rcs.scan()).rejects.toThrow('permission denied');
+    expect(vault.trashToVault.mock.calls.map(([p]) => p)).toEqual(['a.md', 'b.md']);
+    expect(index.has('a.md')).toBe(true); expect(index.has('b.md')).toBe(false);
+    expect(raw.pendingChanges).toEqual([{ fileId: 'A', reason: 'permission denied' }]);
+    expect(raw.changesToken).toBe('NEXT');
+    drive.fileStatus.mockResolvedValue({ gone: true });
+    drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'AFTER' });
+    await expect(rcs.scan()).rejects.toThrow('permission denied');
+    expect(vault.trashToVault.mock.calls.map(([p]) => p)).toEqual(['a.md', 'b.md', 'a.md']);
+  });
+
+  it('persists a failed new-file folder resync until a later retry succeeds', async () => {
+    const { rcs, drive, raw, resyncFullFolder } = await setup([
+      { fileId: 'NEW', removed: false, name: 'new.md', parents: ['DIR'] },
+    ], async (i, s) => {
+      await i.set('dir', folderEntry('DIR'));
+      await s.setFolderFull('dir', [], [], true);
+    });
+    resyncFullFolder.mockRejectedValueOnce(new LocalSyncError('download blocked by local content'));
+    await expect(rcs.scan()).rejects.toThrow('download blocked');
+    expect(raw.changesToken).toBe('NEXT');
+    expect(raw.pendingChanges).toEqual([{ fileId: 'NEW', reason: 'download blocked by local content' }]);
+    drive.fileStatus.mockResolvedValue({ gone: false, name: 'new.md', parents: ['DIR'] } as never);
+    drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'AFTER' });
+    await rcs.scan();
+    expect(resyncFullFolder).toHaveBeenCalledTimes(2);
+    expect(raw.pendingChanges).toEqual([]);
+  });
+
+  it('advances unrelated changes, persists a collision, and retries fresh metadata after restart', async () => {
+    const { rcs, index, state, vault, pull, drive, raw, opts } = await setup([
+      { fileId: 'A', removed: false, name: 'b.md', parents: ['REALROOT'] },
+      { fileId: 'C', removed: false, name: 'c.md', parents: ['REALROOT'] },
+    ], async (i, s) => {
+      for (const [path, id] of [['a.md', 'A'], ['b.md', 'B'], ['c.md', 'C']]) {
+        await i.set(path, fileEntry(id)); await s.setFileSynced(path, true);
+      }
+    });
+    await expect(rcs.scan()).rejects.toThrow(/destination/i);
+    expect(pull.refreshFile).toHaveBeenCalledWith('c.md');
+    expect(index.get('a.md')?.driveId).toBe('A');
+    expect(index.get('b.md')?.driveId).toBe('B');
+    expect(state.allSynced()).toEqual(['a.md', 'b.md', 'c.md']);
+    expect(raw.changesToken).toBe('NEXT');
+    const deferred = raw.pendingChanges as { fileId: string; reason: string }[];
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0].fileId).toBe('A');
+    expect(deferred[0].reason).toMatch(/destination/i);
+
+    // Another device changed the target again: do not replay the obsolete b.md rename.
+    drive.fileStatus.mockResolvedValue({ gone: false, name: 'renamed.md', parents: ['REALROOT'] } as never);
+    drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'AFTER' });
+    const resumed = new RemoteChangeSync(opts); await resumed.load();
+    await resumed.scan();
+    expect(vault.rename).toHaveBeenCalledWith('a.md', 'renamed.md');
+    expect(index.get('renamed.md')?.driveId).toBe('A');
+    expect(index.get('b.md')?.driveId).toBe('B');
+    expect(raw.pendingChanges).toEqual([]);
+    expect(resumed.pendingIssue()).toBeUndefined();
+    expect(raw.changesToken).toBe('AFTER');
+  });
+
+  it('isolates a deterministic vault failure without treating it as a network outage', async () => {
+    const { rcs, vault, pull, raw, index } = await setup([
+      { fileId: 'A', removed: false, name: 'renamed.md', parents: ['REALROOT'] },
+      { fileId: 'B', removed: false, name: 'b.md', parents: ['REALROOT'] },
+    ], async (i, s) => {
+      await i.set('a.md', fileEntry('A')); await i.set('b.md', fileEntry('B'));
+      await s.setFileSynced('a.md', true); await s.setFileSynced('b.md', true);
+    });
+    vault.rename.mockRejectedValue(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+    await expect(rcs.scan()).rejects.toThrow(/disk full/);
+    expect(pull.refreshFile).toHaveBeenCalledWith('b.md');
+    expect(index.get('a.md')?.driveId).toBe('A');
+    expect(raw.changesToken).toBe('NEXT');
+    const deferred = raw.pendingChanges as { fileId: string; reason: string }[];
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0].fileId).toBe('A');
+    expect(deferred[0].reason).toContain('disk full');
+  });
+});
 
 describe('RemoteChangeSync rename collisions', () => {
   it('rejects an untracked local destination before reindexing or renaming', async () => {
@@ -330,7 +424,7 @@ describe('RemoteChangeSync', () => {
     expect(resyncFullFolder).toHaveBeenCalledWith('');
   });
 
-  it('a failing change is skipped: the following ones go through and the token advances', async () => {
+  it('a failing change is deferred: following ones go through, token advances, and the issue stays visible', async () => {
     const { rcs, pull, raw } = await setup(
       [{ fileId: 'A', removed: false, name: 'a.md', parents: ['REALROOT'] }, { fileId: 'B', removed: false, name: 'b.md', parents: ['REALROOT'] }],
       async (i, s) => {
@@ -340,10 +434,12 @@ describe('RemoteChangeSync', () => {
     );
     pull.refreshFile.mockImplementationOnce(async () => { throw new Error('Drive readText 500'); });
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    await rcs.scan();
+    await expect(rcs.scan()).rejects.toThrow('Drive readText 500');
     spy.mockRestore();
     expect(pull.refreshFile).toHaveBeenCalledWith('b.md');
     expect(raw.changesToken).toBe('NEXT');
+    expect(raw.pendingChanges).toEqual([{ fileId: 'A', reason: 'Drive readText 500' }]);
+    expect(rcs.pendingIssue()).toContain('Drive readText 500');
   });
 
   it('several pages: token saved after each page, a failing page does not lose the previous ones', async () => {

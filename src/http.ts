@@ -1,5 +1,6 @@
 import { requestUrl } from 'obsidian';
 import { withTimeout } from './util/timeout';
+import { NetworkError } from './util/network-error';
 
 const REQUEST_TIMEOUT_MS = 60_000;
 
@@ -32,7 +33,7 @@ export const obsidianHttp: HttpFn = async (req) => {
     }),
     REQUEST_TIMEOUT_MS,
     `${req.method ?? 'GET'} ${req.url.split('?')[0]}`,
-  );
+  ).catch((error: unknown) => { throw new NetworkError(String(error)); });
   return {
     status: res.status,
     arrayBuffer: res.arrayBuffer,

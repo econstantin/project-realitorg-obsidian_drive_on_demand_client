@@ -1,7 +1,9 @@
 // src/panel/sync-engine.ts
 import { isIgnored, type VaultOps } from '../mirror/tree-mirror';
 import type { MirrorIndex, MirrorEntry } from '../mirror/mirror-index';
-import type { Hydrator } from '../mirror/hydrator';
+import { hashContent } from '../util/content-hash';
+import { md5 } from '../util/md5';
+import { isText, type Hydrator } from '../mirror/hydrator';
 import { DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
 import type { TreeNode } from './tree-model';
@@ -25,6 +27,11 @@ export function googleNativeLabel(mimeType: string): string {
   return 'Google Drive';
 }
 
+export interface SyncEngineOptions {
+  /** Pending debounced or persisted uploads must finish before freeing local content. */
+  hasPending?: (path: string) => boolean;
+}
+
 export class SyncEngine {
   constructor(
     private vault: VaultOps,
@@ -32,7 +39,27 @@ export class SyncEngine {
     private hydrator: Hydrator,
     private drive: DriveClient,
     private state: SelectiveSyncState,
+    private options: SyncEngineOptions = {},
   ) {}
+
+  /** Check the complete batch before removing any file, then recheck each deletion. */
+  private async assertSafeToEvict(paths: string[], token?: CancelToken): Promise<void> {
+    for (const path of paths) {
+      token?.throwIfCancelled();
+      if (!(await this.vault.exists(path))) continue;
+      if (this.options.hasPending?.(path)) {
+        throw new Error(`Cannot free ${path}: changes are still waiting to upload.`);
+      }
+      const entry = this.index.get(path);
+      if (!entry || entry.isFolder || !entry.hydrated) {
+        throw new Error(`Cannot free ${path}: local content has no confirmed sync baseline.`);
+      }
+      const unchanged = isText(entry.mimeType, path) || isGoogleNative(entry.mimeType)
+        ? Boolean(entry.syncedHash) && hashContent(await this.vault.readText(path)) === entry.syncedHash
+        : Boolean(entry.md5Checksum) && md5(await this.vault.readBinary(path)) === entry.md5Checksum;
+      if (!unchanged) throw new Error(`Cannot free ${path}: local content has not been uploaded. Sync it first.`);
+    }
+  }
 
   private async pruneEmptyParents(path: string): Promise<void> {
     const parts = path.split('/');
@@ -103,6 +130,7 @@ export class SyncEngine {
       isFolder: false,
       hydrated: true,
       pinned: true,
+      syncedHash: hashContent(content),
       headRevisionId: meta.headRevisionId,
       modifiedTime: meta.modifiedTime,
     });
@@ -124,6 +152,7 @@ export class SyncEngine {
 
   async unsyncFile(path: string, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
+    await this.assertSafeToEvict([path], token);
     await this.vault.remove(path);
     await this.state.setFileSynced(path, false);
     await this.pruneEmptyParents(path);
@@ -213,8 +242,11 @@ export class SyncEngine {
    *  file from the vault, prunes empty folders, then resets the state and the index
    *  (their paths were relative to the old root). Files stay on Drive. */
   async unsyncAll(token?: CancelToken): Promise<void> {
-    for (const p of this.state.allSynced()) {
+    const paths = this.state.allSynced();
+    await this.assertSafeToEvict(paths, token);
+    for (const p of paths) {
       token?.throwIfCancelled();
+      await this.assertSafeToEvict([p], token);
       await this.vault.remove(p);
       await this.pruneEmptyParents(p);
     }
@@ -224,8 +256,10 @@ export class SyncEngine {
 
   async unsyncFolder(node: TreeNode, token?: CancelToken): Promise<void> {
     const files = this.state.syncedUnder(node.path);
+    await this.assertSafeToEvict(files, token);
     for (const p of files) {
       token?.throwIfCancelled();
+      await this.assertSafeToEvict([p], token);
       await this.vault.remove(p);
       await this.state.setFileSynced(p, false);
       await this.pruneEmptyParents(p);

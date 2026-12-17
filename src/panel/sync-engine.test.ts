@@ -11,6 +11,8 @@ import type { PersistAdapter } from '../auth/token-store';
 import type { TreeNode } from './tree-model';
 import type { HttpFn, HttpResponse } from '../http';
 import { setConfigDir } from '../mirror/tree-mirror';
+import { hashContent } from '../util/content-hash';
+import { md5 } from '../util/md5';
 
 // In Obsidian, the plugin reads this folder from Vault#configDir at load time.
 setConfigDir('.obsidian');
@@ -24,14 +26,15 @@ function fakeVault() {
   const files = new Set<string>();
   const folders = new Set<string>();
   const written: Record<string, string> = {};
+  const binaries = new Map<string, ArrayBuffer>();
   const vault: VaultOps = {
     exists: async (p) => files.has(p) || folders.has(p),
     createFolder: async (p) => { folders.add(p); },
     createStub: async (p) => { files.add(p); },
     writeText: async (p, d) => { files.add(p); written[p] = d; },
-    writeBinary: async (p) => { files.add(p); },
-    readText: async () => '',
-    readBinary: async () => new ArrayBuffer(0),
+    writeBinary: async (p, data) => { files.add(p); binaries.set(p, data); },
+    readText: async (p) => written[p] ?? '',
+    readBinary: async (p) => binaries.get(p) ?? new ArrayBuffer(0),
     remove: async (p) => { files.delete(p); folders.delete(p); },
     isEmptyFolder: (p) => folders.has(p) && ![...files, ...folders].some((x) => x.startsWith(p + '/')),
     rename: async () => {}, listChildren: () => [],
@@ -53,6 +56,80 @@ function driveText(text: string, subtree: unknown[] = []): DriveClient {
 const node = (path: string, isFolder = false, id = `id:${path}`): TreeNode => ({
   id, name: path.split('/').pop()!, path, isFolder,
   meta: { id, name: path.split('/').pop()!, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/markdown', modifiedTime: 't', headRevisionId: 'r' },
+});
+
+describe('SyncEngine safe eviction', () => {
+  it.each(['file', 'folder', 'all'])('refuses %s eviction before deleting any dirty or pending files', async (operation) => {
+    for (const problem of ['text', 'binary', 'pending', 'untracked', 'baseline', 'native']) {
+      const { vault, files } = fakeVault();
+      const index = new MirrorIndex(adapters()); await index.load();
+      const state = new SelectiveSyncState(adapters()); await state.load();
+      const clean = 'dir/a.md';
+      const target = problem === 'binary' ? 'dir/z.png' : 'dir/z.md';
+      await vault.writeText(clean, 'base');
+      await index.set(clean, { driveId: 'A', mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent('base') });
+      const mimeType = problem === 'binary' ? 'image/png' : problem === 'native' ? 'application/vnd.google-apps.document' : 'text/plain';
+      const content = ['text', 'binary', 'native'].includes(problem) ? 'local edit' : 'base';
+      if (problem === 'binary') await vault.writeBinary(target, new TextEncoder().encode(content).buffer);
+      else await vault.writeText(target, content);
+      if (problem !== 'untracked') await index.set(target, {
+        driveId: 'Z', mimeType, isFolder: false, hydrated: true, pinned: true,
+        syncedHash: problem === 'baseline' ? undefined : hashContent('base'),
+        md5Checksum: md5(new TextEncoder().encode('base').buffer),
+      });
+      await state.setFolderFull('dir', [clean, target], [], true);
+      const drive = driveText('base');
+      const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+        { hasPending: (p: string) => problem === 'pending' && p === target });
+      const run = operation === 'file' ? eng.unsyncFile(target) : operation === 'folder' ? eng.unsyncFolder(node('dir', true)) : eng.unsyncAll();
+      await expect(run, `${operation}: ${problem}`).rejects.toThrow('Cannot free');
+      expect(files.has(clean), problem).toBe(true);
+      expect(files.has(target), problem).toBe(true);
+      expect(state.isSynced(clean), problem).toBe(true);
+      expect(state.isSynced(target), problem).toBe(true);
+      expect(state.folderState('dir'), problem).toBe('checked');
+    }
+  });
+
+  it('rechecks later files if local edits arrive after the batch preflight', async () => {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    for (const path of ['dir/a.md', 'dir/z.md']) {
+      await vault.writeText(path, 'base');
+      await index.set(path, { driveId: path, mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent('base') });
+      await state.setFileSynced(path, true);
+    }
+    const remove = vault.remove.bind(vault);
+    vi.spyOn(vault, 'remove').mockImplementation(async (path) => {
+      await remove(path);
+      if (path === 'dir/a.md') await vault.writeText('dir/z.md', 'new edit');
+    });
+    const drive = driveText('base');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.unsyncFolder(node('dir', true))).rejects.toThrow('Cannot free');
+    expect(files.has('dir/z.md')).toBe(true);
+    expect(written['dir/z.md']).toBe('new edit');
+    expect(state.isSynced('dir/z.md')).toBe(true);
+  });
+
+  it.each(['text', 'binary', 'native'])('allows freeing verified clean %s content', async (kind) => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = kind === 'binary' ? 'file.png' : 'file.md';
+    const mimeType = kind === 'binary' ? 'image/png' : kind === 'native' ? 'application/vnd.google-apps.document' : 'text/plain';
+    const content = 'verified';
+    if (kind === 'binary') await vault.writeBinary(path, new TextEncoder().encode(content).buffer);
+    else await vault.writeText(path, content);
+    await index.set(path, { driveId: 'F', mimeType, isFolder: false, hydrated: true, pinned: true,
+      syncedHash: hashContent(content), md5Checksum: md5(new TextEncoder().encode(content).buffer) });
+    await state.setFileSynced(path, true);
+    const drive = driveText(content);
+    await new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state).unsyncFile(path);
+    expect(files.has(path)).toBe(false);
+    expect(state.isSynced(path)).toBe(false);
+  });
 });
 
 describe('SyncEngine', () => {

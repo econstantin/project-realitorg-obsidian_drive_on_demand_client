@@ -1,6 +1,7 @@
 // src/panel/sync-engine.ts
 import { isIgnored, type VaultOps } from '../mirror/tree-mirror';
 import type { MirrorIndex, MirrorEntry } from '../mirror/mirror-index';
+import { hashContent } from '../util/content-hash';
 import { isText, type Hydrator } from '../mirror/hydrator';
 import { DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
@@ -61,13 +62,18 @@ export class SyncEngine {
     if (isIgnored(path)) return;
     if (await this.vault.exists(path)) {
       const existing = this.index.get(path);
+      if (!existing || existing.isFolder || existing.driveId !== meta.id) {
+        throw new Error(`File already exists locally; move or rename it before syncing: ${path}`);
+      }
       // Only resume a known incomplete download of this same Drive file.
-      if (existing && !existing.hydrated && !existing.isFolder && existing.driveId === meta.id) {
+      if (!existing.hydrated) {
         const empty = isText(existing.mimeType, path)
           ? (await this.vault.readText(path)).length === 0
           : (await this.vault.readBinary(path)).byteLength === 0;
         if (!empty) throw new Error(`Cannot retry download over local content: ${path}`);
         await this.hydrator.hydrate(path);
+      } else if (isText(existing.mimeType, path) ? !existing.syncedHash : !existing.md5Checksum) {
+        throw new Error(`File already exists locally without a sync baseline: ${path}`);
       }
       return; // never overwrite an unrelated pre-existing file
     }
@@ -101,7 +107,13 @@ export class SyncEngine {
   private async materializeGoogleNativeLink(path: string, meta: DriveMeta): Promise<string> {
     const localPath = SyncEngine.googleNativeLocalPath(path);
     if (isIgnored(localPath)) return localPath;
-    if (await this.vault.exists(localPath)) return localPath; // never overwrite
+    if (await this.vault.exists(localPath)) {
+      const existing = this.index.get(localPath);
+      if (!existing || existing.isFolder || existing.driveId !== meta.id || !existing.syncedHash) {
+        throw new Error(`File already exists locally; move or rename it before syncing: ${localPath}`);
+      }
+      return localPath;
+    }
     await this.ensureParents(localPath);
     const url = googleNativeUrl(meta.id, meta.mimeType);
     const label = googleNativeLabel(meta.mimeType);
@@ -114,6 +126,7 @@ export class SyncEngine {
       isFolder: false,
       hydrated: true,
       pinned: true,
+      syncedHash: hashContent(content),
       headRevisionId: meta.headRevisionId,
       modifiedTime: meta.modifiedTime,
     });

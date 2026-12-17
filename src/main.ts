@@ -23,7 +23,7 @@ import { FolderPickerModal } from './panel/folder-picker-modal';
 import { confirmModal } from './panel/confirm-modal';
 import type { WorkingRoot } from './panel/working-root';
 import { SelectiveSyncState } from './panel/selective-sync-state';
-import { WorkingRootStore } from './panel/working-root';
+import { WorkingRootStore, changeWorkingRoot } from './panel/working-root';
 import { OutboxStore } from './panel/outbox';
 import { SyncScheduler } from './panel/sync-scheduler';
 import { RemoteChangeSync } from './panel/remote-change-sync';
@@ -152,22 +152,18 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // so it stays accessible even when the panel is closed.
     this.workingRootLabelFn = () => workingRoot.get()?.name ?? null;
     const applyWorkingRoot = async (picked: WorkingRoot | null): Promise<void> => {
-      const current = workingRoot.get();
-      if ((picked?.id ?? 'root') === (current?.id ?? 'root')) return; // aucun changement
-      const syncedCount = syncState.allSynced().length;
-      if (syncedCount > 0) {
-        // changing root removes from the vault what came from the old one (kept on Drive)
-        const ok = await confirmModal(this.app, t('picker.switchConfirm', { count: syncedCount }), t('picker.chooseThisFolder'));
-        if (!ok) return;
-        try {
-          await engine.unsyncAll();
-        } catch (e) {
-          new Notice(t('panel.errorSync', { error: errorText(e) }));
-          return;
-        }
+      try {
+        const syncedCount = syncState.allSynced().length;
+        const changed = await changeWorkingRoot(workingRoot, picked, {
+          syncedCount,
+          confirm: () => confirmModal(this.app, t('picker.switchConfirm', { count: syncedCount }), t('picker.chooseThisFolder')),
+          cleanup: () => engine.unsyncAll(),
+        });
+        if (!changed) return;
+      } catch (e) {
+        new Notice(t('panel.errorSync', { error: errorText(e) }));
+        return;
       }
-      if (picked) await workingRoot.set(picked.id, picked.name);
-      else await workingRoot.reset();
       new Notice(picked ? t('panel.workingRootChanged', { name: picked.name }) : t('panel.workingRootReset'));
       model.invalidate(workingRoot.rootId());
       // refresh open panels, if any

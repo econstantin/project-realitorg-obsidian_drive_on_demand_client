@@ -4,6 +4,11 @@
 export class PathLocks {
   private tails = new Map<string, Promise<unknown>>();
 
+  /** Includes both active and queued transfers for this path. */
+  busy(path: string): boolean {
+    return this.tails.has(path);
+  }
+
   run<T>(path: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.tails.get(path) ?? Promise.resolve();
     const next = prev.then(fn, fn);

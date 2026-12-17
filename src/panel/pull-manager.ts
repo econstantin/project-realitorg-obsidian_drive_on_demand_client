@@ -42,9 +42,13 @@ export class PullManager {
   private async refreshNow(path: string): Promise<RefreshResult> {
     const entry = this.opts.index.get(path);
     if (!entry || !this.opts.state.isSynced(path)) return 'not-synced';
+    const driveId = entry.driveId;
+    const isCurrent = () => this.opts.index.get(path) === entry
+      && entry.driveId === driveId && this.opts.state.isSynced(path);
     if (isGoogleNative(entry.mimeType)) return 'up-to-date'; // static link, nothing to re-download/compare
     if (this.opts.hasLocalPending?.(path)) return 'up-to-date';
-    const remote = await this.opts.drive.getRevision(entry.driveId);
+    const remote = await this.opts.drive.getRevision(driveId);
+    if (!isCurrent()) return 'not-synced';
     if (!remote.headRevisionId || remote.headRevisionId === entry.headRevisionId) return 'up-to-date';
 
     this.opts.onStatus?.('busy');
@@ -53,61 +57,84 @@ export class PullManager {
         // binary: compared by MD5 (the one the drive gives), never line by line
         const base = entry.md5Checksum;
         if (remote.md5Checksum && remote.md5Checksum === base) {
+          if (!isCurrent()) return 'not-synced';
           await this.opts.index.setRevision(path, remote.headRevisionId); // only the metadata changed
           return 'up-to-date';
         }
         // Download first: the user may edit while the network request is pending.
-        const buffer = await this.opts.drive.readBinary(entry.driveId);
+        const buffer = await this.opts.drive.readBinary(driveId);
+        if (!isCurrent()) return 'not-synced';
         const local = await this.opts.vault.readBinary(path);
+        if (!isCurrent()) return 'not-synced';
         const lm = md5(local);
         if (remote.md5Checksum && lm === remote.md5Checksum) {
+          if (!isCurrent()) return 'not-synced';
           await this.opts.index.setRevision(path, remote.headRevisionId);
+          if (!isCurrent()) return 'not-synced';
           await this.opts.index.setMd5(path, lm);
           return 'up-to-date';
         }
         if (!base || lm === base) {
           // no local modification → take the drive version
+          if (!isCurrent()) return 'not-synced';
           await this.opts.vault.writeBinary(path, buffer);
+          if (!isCurrent()) return 'not-synced';
           await this.opts.index.setMd5(path, md5(buffer));
+          if (!isCurrent()) return 'not-synced';
           await this.opts.index.setRevision(path, remote.headRevisionId);
           return 'pulled';
         }
         // modified on both sides → copy of the drive version, keep and push the local one
         const cp = conflictName(path, this.label());
+        if (!isCurrent()) return 'not-synced';
         await this.opts.vault.writeBinary(cp, buffer);
         this.opts.onConflict?.(path, cp);
-        const up = await this.opts.drive.updateBinary(entry.driveId, local, entry.mimeType);
+        if (!isCurrent()) return 'not-synced';
+        const up = await this.opts.drive.updateBinary(driveId, local, entry.mimeType);
+        if (!isCurrent()) return 'not-synced';
         if (up.headRevisionId) await this.opts.index.setRevision(path, up.headRevisionId);
+        if (!isCurrent()) return 'not-synced';
         await this.opts.index.setMd5(path, up.md5Checksum ?? lm);
         return 'conflict';
       }
 
-      const rc = await this.opts.drive.readText(entry.driveId);
+      const rc = await this.opts.drive.readText(driveId);
       // Compare against the latest local content, not a snapshot from before the download.
+      if (!isCurrent()) return 'not-synced';
       const local = await this.opts.vault.readText(path);
+      if (!isCurrent()) return 'not-synced';
       const lh = hashContent(local);
       const rh = hashContent(rc);
       if (rh === lh || rh === entry.syncedHash) {
         // Same content on both sides, or remote unchanged (only the revision moved):
         // record the revision without rewriting the open file. Any local edit
         // will go out through the normal push.
+        if (!isCurrent()) return 'not-synced';
         await this.opts.index.setRevision(path, remote.headRevisionId);
+        if (!isCurrent()) return 'not-synced';
         if (rh === lh) await this.opts.index.setSyncedHash(path, lh);
         return 'up-to-date';
       }
       if (lh === entry.syncedHash) {
         // no local edit → take the remote
+        if (!isCurrent()) return 'not-synced';
         await this.opts.vault.writeText(path, rc);
+        if (!isCurrent()) return 'not-synced';
         await this.opts.index.setSyncedHash(path, rh);
+        if (!isCurrent()) return 'not-synced';
         await this.opts.index.setRevision(path, remote.headRevisionId);
         return 'pulled';
       }
       // both really changed → conflict copy of the remote, keep the local AND push it
       const cp = conflictName(path, this.label());
+      if (!isCurrent()) return 'not-synced';
       await this.opts.vault.writeText(cp, rc);
       this.opts.onConflict?.(path, cp);
-      const newRev = await this.opts.drive.updateText(entry.driveId, local);
+      if (!isCurrent()) return 'not-synced';
+      const newRev = await this.opts.drive.updateText(driveId, local);
+      if (!isCurrent()) return 'not-synced';
       if (newRev) await this.opts.index.setRevision(path, newRev);
+      if (!isCurrent()) return 'not-synced';
       await this.opts.index.setSyncedHash(path, hashContent(local));
       return 'conflict';
     } finally {

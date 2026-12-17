@@ -30,7 +30,9 @@ describe('CreateManager.handleCreate', () => {
     const folder = { id: 'DIR', name: 'dir', path: 'dir', isFolder: true };
     await engine.applyFolderSync(folder, []);
     await engine.unsyncFolder(folder);
-    expect(index.has('dir')).toBe(true); // retained metadata is not permission
+    expect(index.has('dir')).toBe(false);
+    // Legacy or interrupted cleanup can leave metadata, which is not permission.
+    await index.set('dir', folderEntry('DIR'));
     expect(state.folderState('dir')).toBe('unchecked');
     const children = vi.spyOn(drive, 'children').mockResolvedValue([]);
     const upload = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'PRIVATE' });

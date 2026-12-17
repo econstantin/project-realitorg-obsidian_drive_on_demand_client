@@ -59,3 +59,19 @@ export class WorkingRootStore {
     await this.persist();
   }
 }
+
+
+/** Cleanup is required for every actual root transition, even if only empty
+ *  folders are selected. Commit the new root only after cleanup succeeds. */
+export async function changeWorkingRoot(
+  store: WorkingRootStore,
+  picked: WorkingRoot | null,
+  options: { syncedCount: number; confirm: () => Promise<boolean>; cleanup: () => Promise<void> },
+): Promise<boolean> {
+  if ((picked?.id ?? 'root') === store.rootId()) return false;
+  if (options.syncedCount > 0 && !(await options.confirm())) return false;
+  await options.cleanup();
+  if (picked) await store.set(picked.id, picked.name);
+  else await store.reset();
+  return true;
+}

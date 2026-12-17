@@ -3,6 +3,7 @@ import { isIgnored, type VaultOps } from '../mirror/tree-mirror';
 import type { MirrorIndex, MirrorEntry } from '../mirror/mirror-index';
 import { hashContent } from '../util/content-hash';
 import { md5 } from '../util/md5';
+import { untrackPaths } from '../mirror/reindex';
 import { isText, type Hydrator } from '../mirror/hydrator';
 import { DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
@@ -28,7 +29,7 @@ export function googleNativeLabel(mimeType: string): string {
 }
 
 export interface SyncEngineOptions {
-  /** Pending debounced or persisted uploads must finish before freeing local content. */
+  /** Active transfers and pending uploads must finish before freeing local content. */
   hasPending?: (path: string) => boolean;
 }
 
@@ -48,7 +49,7 @@ export class SyncEngine {
       token?.throwIfCancelled();
       if (!(await this.vault.exists(path))) continue;
       if (this.options.hasPending?.(path)) {
-        throw new Error(`Cannot free ${path}: changes are still waiting to upload.`);
+        throw new Error(`Cannot free ${path}: a transfer is active or changes are waiting to upload. Wait for synchronization to finish.`);
       }
       const entry = this.index.get(path);
       if (!entry || entry.isFolder || !entry.hydrated) {
@@ -68,6 +69,7 @@ export class SyncEngine {
       const dir = parts.join('/');
       if (this.vault.isEmptyFolder(dir)) {
         await this.vault.remove(dir);
+        await this.index.delete(dir);
         parts.pop();
       } else break;
     }
@@ -177,6 +179,7 @@ export class SyncEngine {
     await this.assertSafeToEvict([path], token);
     await this.vault.remove(path);
     await this.state.setFileSynced(path, false);
+    await this.index.delete(path);
     await this.pruneEmptyParents(path);
   }
 
@@ -244,10 +247,22 @@ export class SyncEngine {
       // above) can reach this catch — we undo only what was created
       // DURING this attempt, files already synchronized by a previous
       // run stay intact
+      const kept: string[] = [];
       for (const p of newlyCreatedThisRun) {
+        try {
+          // The download is cancelled, not permission to discard edits made meanwhile.
+          await this.assertSafeToEvict([p]);
+        } catch {
+          kept.push(p); // Keep individual sync tracking so pending edits can still upload.
+          continue;
+        }
         await this.vault.remove(p);
         await this.state.setFileSynced(p, false);
+        await this.index.delete(p);
         await this.pruneEmptyParents(p);
+      }
+      if (kept.length > 0) {
+        throw new Error(`Cancelled download; kept files with local changes or pending uploads: ${kept.join(', ')}. Sync them before freeing space.`);
       }
       throw e;
     }
@@ -270,6 +285,8 @@ export class SyncEngine {
       token?.throwIfCancelled();
       await this.assertSafeToEvict([p], token);
       await this.vault.remove(p);
+      await this.state.setFileSynced(p, false);
+      await this.index.delete(p);
       await this.pruneEmptyParents(p);
     }
     await this.state.clear();
@@ -284,9 +301,11 @@ export class SyncEngine {
       await this.assertSafeToEvict([p], token);
       await this.vault.remove(p);
       await this.state.setFileSynced(p, false);
+      await this.index.delete(p);
       await this.pruneEmptyParents(p);
     }
     await this.state.setFolderFull(node.path, [], [], false);
+    await untrackPaths(this.index, this.state, node.path);
     // the folder itself must disappear if it is now empty (including the case
     // of a folder that never contained any synchronized file) — never if it
     // still contains a subfolder or a file not handled by this unsync.

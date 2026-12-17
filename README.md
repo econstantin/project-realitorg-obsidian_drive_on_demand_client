@@ -50,6 +50,11 @@ Connections made before 1.11.0 used a sign-in server that is now shut down: reco
 
 **Account**: a Google account is required.
 
+Each vault is linked to one Google account. Disconnecting does not change that owner;
+use the original account to reconnect, or a separate vault for another account.
+When upgrading from a version that did not record the account owner, local notes are
+kept and the old sync metadata is backed up locally. Reselect files and folders to sync.
+
 **Advanced**: connect your own Google Cloud project (no 100-user cap): [docs/setup-byo.md](docs/setup-byo.md).
 
 ## Build from source

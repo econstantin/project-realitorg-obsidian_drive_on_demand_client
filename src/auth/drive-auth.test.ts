@@ -26,6 +26,64 @@ function sentParams(http: HttpFn): URLSearchParams {
 }
 
 describe('ObsidianDriveAuth', () => {
+  it('waits for an in-flight token save before completing disconnect, without restoring authentication', async () => {
+    let data: Record<string, unknown> = {};
+    let release!: () => void;
+    let begun!: () => void;
+    let firstLoad = true;
+    const started = new Promise<void>((r) => { begun = r; });
+    const store = new TokenStore({
+      async load() {
+        if (firstLoad) { firstLoad = false; begun(); await new Promise<void>((r) => { release = r; }); }
+        return data;
+      },
+      async save(d) { data = { ...d }; },
+    });
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE });
+    const connecting = auth.setRefresh('fixture-refresh', 'device');
+    await started;
+    const disconnecting = auth.disconnect();
+    release();
+    const result = await Promise.allSettled([connecting, disconnecting]);
+    expect(result[1].status).toBe('fulfilled');
+    expect(await auth.isConnected()).toBe(false);
+    expect(data.rt).toBeUndefined();
+  });
+
+  it('does not expose or cache an access token until its account has been verified', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture-refresh', 'device');
+    const validateAccessToken = vi.fn(async () => { throw new Error('account mismatch'); });
+    const opts = { store, deviceCredentials: DEVICE, validateAccessToken,
+      http: vi.fn(async () => jsonResponse(200, { access_token: 'fixture-access', expires_in: 3600 })) };
+    const auth = new ObsidianDriveAuth(opts);
+    await expect(auth.getAccessToken()).rejects.toThrow('account mismatch');
+    await expect(auth.getAccessToken()).rejects.toThrow('account mismatch');
+    expect(validateAccessToken).toHaveBeenCalledTimes(2);
+    expect(await store.getRefresh()).toBe('fixture-refresh');
+  });
+
+  it('does not save a newly connected account before identity verification succeeds', async () => {
+    const store = memoryStore();
+    const opts = { store, deviceCredentials: DEVICE, http: vi.fn<HttpFn>(),
+      validateAccessToken: vi.fn(async () => { throw new Error('account mismatch'); }) };
+    const auth = new ObsidianDriveAuth(opts);
+    await expect(auth.setRefresh('new-refresh', 'device', 'new-access')).rejects.toThrow('account mismatch');
+    expect(await store.getRefresh()).toBeNull();
+  });
+
+  it('discards an in-flight refresh when disconnected before it completes', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture-refresh', 'device');
+    let release!: (response: HttpResponse) => void;
+    let started!: () => void;
+    const begun = new Promise<void>((resolve) => { started = resolve; });
+    const http: HttpFn = async () => { started(); return new Promise((resolve) => { release = resolve; }); };
+    const auth = new ObsidianDriveAuth({ store, http, deviceCredentials: DEVICE });
+    const refreshing = auth.getAccessToken(); await begun; await auth.disconnect();
+    release(jsonResponse(200, { access_token: 'stale-access', expires_in: 3600 }));
+    await expect(refreshing).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+    await expect(auth.getAccessToken()).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+  });
+
   it('throws NEED_INTERACTIVE_AUTH without a refresh token', async () => {
     const auth = new ObsidianDriveAuth({ http: vi.fn<HttpFn>(), store: memoryStore(), deviceCredentials: DEVICE });
     await expect(auth.getAccessToken()).rejects.toThrow('NEED_INTERACTIVE_AUTH');

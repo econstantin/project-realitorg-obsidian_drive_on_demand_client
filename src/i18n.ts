@@ -48,6 +48,7 @@ export function getLang(): Lang {
 type Dict = Record<string, string>;
 
 const FR: Dict = {
+  'main.accountStateReset': "Vos notes locales ont été conservées. Après connexion, sélectionnez à nouveau les fichiers et dossiers Drive à synchroniser pour confirmer leur compte.",
   'ribbon.googleDrive': "Drive on Demand",
   'command.movePanelRight': "Déplacer le panneau dans la barre latérale droite",
   'command.movePanelLeft': "Déplacer le panneau dans la barre latérale gauche",
@@ -277,6 +278,7 @@ const FR: Dict = {
 };
 
 const EN: Dict = {
+  'main.accountStateReset': "Your local notes were kept. After connecting, reselect the Drive files and folders to sync so their account can be confirmed.",
   'ribbon.googleDrive': "Drive on Demand",
   'command.movePanelRight': "Move panel to right sidebar",
   'command.movePanelLeft': "Move panel to left sidebar",

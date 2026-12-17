@@ -5,11 +5,12 @@ import { genId } from './auth/state';
 import { buildConsentUrl } from './auth/oauth-url';
 import { TokenStore } from './auth/token-store';
 import { ObsidianDriveAuth } from './auth/drive-auth';
+import { AccountBinding } from './auth/account-binding';
 import { ByoCredentialsStore } from './auth/byo-store';
 import { createPkce, parseRedirectLink, PendingAuthStore, DEVICE_REDIRECT } from './auth/device-oauth';
 import { ConnectModal } from './panel/connect-modal';
 import { exchangeCodeForTokens, type AppCredentials } from './auth/google-oauth';
-import { PluginDataStore, keyedAdapter } from './plugin-data';
+import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState } from './plugin-data';
 import { DriveClient } from './drive/drive-client';
 import { MirrorIndex } from './mirror/mirror-index';
 import { ObsidianVaultOps } from './mirror/vault-ops';
@@ -105,6 +106,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
     );
     await this.data.init();
 
+    // Do this before loading any in-memory sync managers or starting their timers.
+    const legacyStateKept = await quarantineUnboundSyncState(this.data);
+    if (legacyStateKept) this.app.workspace.onLayoutReady(() => new Notice(t('main.accountStateReset'), 12_000));
+    const accountBinding = new AccountBinding(keyedAdapter(this.data, 'accountBinding'), obsidianHttp);
+
     const tokenStore = new TokenStore(keyedAdapter(this.data, 'rt'));
     this.byoStore = new ByoCredentialsStore(keyedAdapter(this.data, 'byo'));
     this.byoConfig = await this.byoStore.get();
@@ -112,6 +118,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       http: obsidianHttp, store: tokenStore,
       byoCredentials: () => this.byoConfig,
       deviceCredentials: DEVICE_CLIENT,
+      validateAccessToken: (token) => accountBinding.verify(token),
     });
     this.pendingAuth = new PendingAuthStore(keyedAdapter(this.data, 'pendingAuth'));
 
@@ -519,7 +526,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
           ...signInClient(), redirectUri: DEVICE_REDIRECT, codeVerifier: pending.verifier,
         });
         if (!tokens.refreshToken) return t('main.tokenFetchFailed');
-        await this.auth.setRefresh(tokens.refreshToken, 'device');
+        await this.auth.setRefresh(tokens.refreshToken, 'device', tokens.accessToken);
         await this.pendingAuth.clear();
         setStatus('ok');
         this.onConnected();

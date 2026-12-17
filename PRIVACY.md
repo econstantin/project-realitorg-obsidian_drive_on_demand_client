@@ -1,6 +1,6 @@
 # Privacy Policy — Drive on Demand
 
-_Last updated: 2026-12-11_
+_Last updated: 2026-12-17_
 
 This policy explains what data the **Drive on Demand** Obsidian plugin processes, and why.
 The plugin is published by **Real-IT.org (Loïc Bertrand)**, France.
@@ -36,11 +36,15 @@ plugin, which exchanges it with Google directly for tokens. No server of ours is
 In the plugin's data file (`data.json`), on your device only:
 
 - your Google **refresh token**, used to obtain short-lived access tokens;
+- the Google Drive account identifier used to prevent mixing two accounts in one vault;
 - your **selective-sync state** (which files and folders you chose to sync);
 - a **mirror index** and a **cached copy of your Drive folder tree** (names, ids,
   revision ids), to work offline and avoid downloading twice.
 
 Removing the plugin and its folder deletes this data.
+
+Older sync metadata without an account identifier is kept in a local backup and is
+not reused for synchronization. Local notes are preserved.
 
 ## Former sign-in service
 

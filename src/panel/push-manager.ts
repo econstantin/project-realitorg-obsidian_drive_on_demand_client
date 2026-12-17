@@ -158,8 +158,11 @@ export class PushManager {
     for (const path of this.opts.state.allSynced()) {
       const entry = this.opts.index.get(path);
       // never a non-downloaded file (its local content is not its own) nor one already pending
-      if (!entry || entry.isFolder || !entry.hydrated || !entry.syncedHash || this.hasPending(path)) continue;
-      if (isGoogleNative(entry.mimeType) || !isText(entry.mimeType, path)) continue;
+      if (!entry || entry.isFolder || !entry.hydrated || this.hasPending(path)) continue;
+      if (isGoogleNative(entry.mimeType)) continue;
+      // Text uses its synced hash; binary files use their last synced MD5.
+      const baseline = isText(entry.mimeType, path) ? entry.syncedHash : entry.md5Checksum;
+      if (!baseline) continue;
       try {
         if (!(await this.opts.vault.exists(path))) continue;
         await this.flush(path); // compares the content itself, does nothing if unchanged

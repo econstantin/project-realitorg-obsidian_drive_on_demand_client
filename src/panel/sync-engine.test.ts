@@ -55,6 +55,56 @@ const node = (path: string, isFolder = false, id = `id:${path}`): TreeNode => ({
   meta: { id, name: path.split('/').pop()!, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/markdown', modifiedTime: 't', headRevisionId: 'r' },
 });
 
+describe('SyncEngine local-file ownership', () => {
+  it.each(['text', 'binary', 'native'])('refuses to adopt an unrelated existing %s file', async (kind) => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const n = node(kind === 'binary' ? 'personal.png' : 'personal.md');
+    if (kind === 'binary') n.meta!.mimeType = 'image/png';
+    if (kind === 'native') n.meta!.mimeType = 'application/vnd.google-apps.document';
+    const localPath = kind === 'native' ? `${n.path}.md` : n.path;
+    files.add(localPath);
+    const writeText = vi.spyOn(vault, 'writeText');
+    const writeBinary = vi.spyOn(vault, 'writeBinary');
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.syncFile(n)).rejects.toThrow('already exists locally');
+    expect(state.isSynced(localPath)).toBe(false);
+    expect(index.has(localPath)).toBe(false);
+    expect(files.has(localPath)).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(writeBinary).not.toHaveBeenCalled();
+  });
+
+  it('reports a local collision during folder sync without marking the file synced', async () => {
+    const { vault, files } = fakeVault(); files.add('dir/personal.md');
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const n = node('dir/personal.md');
+    expect(await eng.applyFolderSync(node('dir', true), [{ ...n.meta!, path: n.path, isFolder: false }]))
+      .toEqual({ failed: [n.path] });
+    expect(state.isSynced(n.path)).toBe(false);
+    expect(state.folderState('dir')).not.toBe('checked');
+    expect(files.has(n.path)).toBe(true);
+  });
+
+  it('does not replace tracking for a different Drive item at the same path', async () => {
+    const { vault, files } = fakeVault(); files.add('personal.md');
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const old: MirrorEntry = { driveId: 'OLD', mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true };
+    await index.set('personal.md', old);
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.syncFile(node('personal.md'))).rejects.toThrow('already exists locally');
+    expect(index.get('personal.md')).toEqual(old);
+    expect(state.isSynced('personal.md')).toBe(false);
+  });
+});
+
 describe('SyncEngine', () => {
   it.each([
     [false, false], [false, true], [true, false], [true, true],
@@ -256,7 +306,8 @@ describe('SyncEngine', () => {
     const state = new SelectiveSyncState(adapters()); await state.load();
     const hydrator = new Hydrator(vault, index, driveText('DEPUIS DRIVE'));
     const eng = new SyncEngine(vault, index, hydrator, driveText('DEPUIS DRIVE'), state);
-    await eng.syncFile(node('personal.md'));
+    await expect(eng.syncFile(node('personal.md'))).rejects.toThrow('already exists locally');
+    expect(state.isSynced('personal.md')).toBe(false);
     expect(written['personal.md']).toBeUndefined(); // Drive content NOT written on top
   });
 
@@ -391,7 +442,8 @@ describe('SyncEngine', () => {
     const dirNode = node('dir', true, 'dir-id');
     const plan = await eng.planFolderSync(dirNode);
     // a.md is already present/synchronized from a previous attempt
-    await eng.syncFile({ ...node('dir/a.md'), id: 'f1' });
+    const previous = node('dir/a.md', false, 'f1');
+    await eng.syncFile(previous);
     expect(state.fileState('dir/a.md')).toBe('checked');
     // 2nd attempt: cancelled right after materializing b.md (new this time)
     const token = new CancelToken();

@@ -76,6 +76,8 @@ export interface RepairOptions {
 }
 
 export interface RemoteChangeSyncOptions {
+  /** Pause admission of new local reconciliation jobs during working-folder transitions. */
+  canRun?: () => boolean;
   drive: RemoteDrive;
   index: MirrorIndex;
   state: SelectiveSyncState;
@@ -114,6 +116,7 @@ export interface RemoteChangeSyncOptions {
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
   private token: string | null = null;
+  private operations: Promise<void> = Promise.resolve();
   private rootMappingId?: { root: string; id: string };
   private pendingChanges = new Map<string, string>();
   /** Drive folders met while walking up parents, for one pass (scan, reconcile, repair). */
@@ -121,6 +124,23 @@ export class RemoteChangeSync {
   private pendingRemovals: string[] = [];
 
   constructor(private opts: RemoteChangeSyncOptions) {}
+
+  whenIdle(): Promise<void> { return this.operations; }
+
+  private run<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.operations.then(() => {
+      if (this.opts.canRun && !this.opts.canRun()) throw new LocalSyncError('Working folder is changing; retry synchronization afterward.');
+      return operation();
+    });
+    this.operations = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  scan(): Promise<void> { return this.run(() => this.scanNow()); }
+  reconcileOrphans(paths: string[]): Promise<void> { return this.run(() => this.reconcileOrphansNow(paths)); }
+  repair(options: RepairOptions = {}): Promise<RepairResult> { return this.run(() => this.repairNow(options)); }
+  trashPending(): Promise<number> { return this.run(() => this.trashPendingNow()); }
+  relink(options: RepairOptions = {}): Promise<{ relinked: number; failed: number }> { return this.run(() => this.relinkNow(options)); }
 
   async load(): Promise<void> {
     const d = await this.opts.adapter.load();
@@ -180,7 +200,7 @@ export class RemoteChangeSync {
     return this.rootMappingId.id;
   }
 
-  async scan(): Promise<void> {
+  private async scanNow(): Promise<void> {
     this.folders.clear();
     if (!this.token) {
       // first pass: reference point "now" (no history to replay)
@@ -316,7 +336,7 @@ export class RemoteChangeSync {
    *  plugin did not see it: no change will report them anymore). Checked one by one:
    *  gone or out of the working root → same rules as a remote deletion; moved elsewhere
    *  in the drive → moved locally to the same place. */
-  async reconcileOrphans(paths: string[]): Promise<void> {
+  private async reconcileOrphansNow(paths: string[]): Promise<void> {
     this.folders.clear();
     const rootMappingId = await this.rootMapping();
     const gone: string[] = [];
@@ -340,7 +360,7 @@ export class RemoteChangeSync {
    *  (same rules as a remote deletion); renamed or moved → put back at the right path.
    *  Then puts back in place the local files no longer tracked that are on the drive,
    *  identical, elsewhere (see relinkLocalFiles). A failing item is counted and skipped. */
-  async repair(opts: RepairOptions = {}): Promise<RepairResult> {
+  private async repairNow(opts: RepairOptions = {}): Promise<RepairResult> {
     this.folders.clear();
     const { onProgress, onIssue, skip, onChecked } = opts;
     const rootMappingId = await this.rootMapping();
@@ -401,7 +421,7 @@ export class RemoteChangeSync {
 
   /** Items gone from the drive found by the last repair, approved by the user: vault `.trash`
    *  (unpushed edits kept, only forgotten). */
-  async trashPending(): Promise<number> {
+  private async trashPendingNow(): Promise<number> {
     const paths = this.pendingRemovals;
     this.pendingRemovals = [];
     for (const p of paths) {
@@ -413,7 +433,7 @@ export class RemoteChangeSync {
   }
 
   /** Puts back in place the local files found by the last repair, approved by the user. */
-  async relink(opts: RepairOptions = {}): Promise<{ relinked: number; failed: number }> {
+  private async relinkNow(opts: RepairOptions = {}): Promise<{ relinked: number; failed: number }> {
     this.folders.clear();
     const r = await this.relinkLocalFiles(await this.rootMapping(), true, opts.onIssue, opts.onProgress);
     if (r.relinked > 0) this.opts.onRemoteChanges?.();

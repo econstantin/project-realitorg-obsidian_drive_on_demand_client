@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { DriveOnDemandSettingTab } from './settings-tab';
 import { setLang } from './i18n';
 
@@ -14,6 +14,8 @@ function fakePlugin(options: { connected?: boolean; byo?: { clientId: string; cl
     accountEmail: async () => 'me@example.com',
     getByoConfig: () => options.byo ?? null,
     getWorkingRootName: () => null,
+    getDrivePollingIntervalSeconds: () => 15,
+    setDrivePollingIntervalSeconds: async () => {},
     isAutoUpload: () => true,
     setAutoUpload: async () => {},
   };
@@ -82,4 +84,20 @@ describe('"unsaved changes" bar', () => {
     const names = visibleNames(tab.getSettingDefinitions() as Definition[]);
     expect(names).toContain('Modifications non enregistrées');
   });
+});
+
+
+it('renders polling choices and saves a new interval through the connected settings row', async () => {
+  const plugin = { ...fakePlugin({ connected: true }), setDrivePollingIntervalSeconds: vi.fn(async (_seconds: number) => {}) };
+  const tab = new DriveOnDemandSettingTab({} as never, plugin as never);
+  tab.getSettingDefinitions(); await new Promise(resolve => setTimeout(resolve, 0));
+  const rows = tab.getSettingDefinitions() as unknown as { name?: string; render?: (setting: unknown) => void }[];
+  const row = rows.find(definition => definition.name === 'Intervalle de vérification du Drive');
+  const options = new Map<string, string>(); let selected = ''; let change!: (value: string) => void;
+  const dropdown = { addOption: (value: string, label: string) => { options.set(value, label); return dropdown; },
+    setValue: (value: string) => { selected = value; return dropdown; },
+    onChange: (handler: (value: string) => void) => { change = handler; return dropdown; } };
+  expect(row).toBeDefined(); row!.render!({ addDropdown: (build: (control: typeof dropdown) => void) => { build(dropdown); } });
+  expect([...options.keys()]).toEqual(['10', '15', '30', '60', '120', '300']); expect(selected).toBe('15');
+  change('30'); expect(plugin.setDrivePollingIntervalSeconds).toHaveBeenCalledWith(30);
 });

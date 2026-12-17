@@ -623,3 +623,29 @@ describe('RemoteChangeSync', () => {
     expect(drive.fileStatus.mock.calls.map((c) => c[0])).toEqual(['B']);
   });
 });
+
+describe('working-folder transition drain', () => {
+  it('finishes a delayed old-root scan before cleanup and rejects new reconciliation during the switch', async () => {
+    let canRun = true; let release!: () => void; let started!: () => void;
+    const begun = new Promise<void>(resolve => { started = resolve; });
+    const f = await setup([{ fileId: 'OLD', removed: false, name: 'note.md', parents: ['DELAYED_PARENT'] }], async (index, state) => {
+      await index.set('note.md', fileEntry('OLD')); await state.setFileSynced('note.md', true);
+    }, 'CUR', { rootId: () => 'OLD_ROOT', canRun: () => canRun });
+    f.drive.fileStatus.mockImplementation(async () => { started(); await new Promise<void>(resolve => { release = resolve; }); return { gone: true }; });
+    const contents = new Map([['note.md', 'old content']]);
+    f.vault.trashToVault.mockImplementation(async path => { contents.delete(path); });
+    const scan = f.rcs.scan(); await begun; canRun = false;
+    let switched = false;
+    const switchRoot = (async () => {
+      await f.rcs.whenIdle(); await f.index.clear();
+      await f.index.set('note.md', fileEntry('NEW_ROOT_FILE')); contents.set('note.md', 'new content'); switched = true;
+    })();
+    const orphan = f.rcs.reconcileOrphans(['note.md']); void orphan.catch(() => undefined);
+    await Promise.resolve(); expect(switched).toBe(false);
+    release(); await Promise.all([scan, switchRoot]);
+    await expect(orphan).rejects.toThrow('Working folder is changing');
+    expect(switched).toBe(true); expect(f.index.get('note.md')?.driveId).toBe('NEW_ROOT_FILE');
+    expect(contents.get('note.md')).toBe('new content');
+    expect(f.vault.trashToVault).toHaveBeenCalledTimes(1);
+  });
+});

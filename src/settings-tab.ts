@@ -5,6 +5,7 @@ import type GoogleDriveFodPlugin from './main';
 import { t } from './i18n';
 import { confirmModal } from './panel/confirm-modal';
 import { renderSignInGuide } from './panel/sign-in-guide';
+import { DRIVE_POLL_SECONDS } from './panel/sync-scheduler';
 
 type Mode = 'default' | 'self-hosted';
 
@@ -187,11 +188,21 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
         },
       },
       {
-        name: t('settings.autoUploadName'),
-        desc: t('settings.autoUploadDesc'),
+        name: t('settings.drivePollingName'),
+        desc: t('settings.drivePollingDesc'),
         visible: () => this.connected,
         build: (setting) => {
-          setting.addToggle((tg) => tg.setValue(this.plugin.isAutoUpload()).onChange((v) => void this.plugin.setAutoUpload(v)));
+          setting.addDropdown((dropdown) => {
+            for (const seconds of DRIVE_POLL_SECONDS) {
+              const label = seconds < 60 ? t('settings.pollSeconds', { count: seconds }) : t('settings.pollMinutes', { count: seconds / 60 });
+              dropdown.addOption(String(seconds), label);
+            }
+            dropdown.setValue(String(this.plugin.getDrivePollingIntervalSeconds())).onChange(value => {
+              void this.plugin.setDrivePollingIntervalSeconds(Number(value)).catch(error => {
+                new Notice(t('panel.error', { error: errorText(error) }));
+              });
+            });
+          });
         },
       },
       {

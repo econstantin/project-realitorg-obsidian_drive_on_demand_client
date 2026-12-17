@@ -58,7 +58,8 @@ export class FolderPickerModal extends Modal {
   private choose(): void {
     const here = this.here;
     // at the Drive root → no working folder (null); otherwise the current folder.
-    this.onPick(here.id === 'root' ? null : { id: here.id, name: here.name });
+    if (here.id === 'root') return;
+    this.onPick({ id: here.id, name: here.name });
     this.close();
   }
 

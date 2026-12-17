@@ -1,22 +1,28 @@
+import { hasOnlyScope } from './drive-permissions';
 import type { HttpFn } from '../http';
 import type { TokenStore, TokenIssuer } from './token-store';
 import { refreshAccessToken, type AppCredentials } from './google-oauth';
 
 export interface DriveAuthOptions {
+  /** Holds the account identity transaction open until token persistence completes. */
+  commitConnection?: (accessToken: string, isCurrent: () => boolean, saveTokens: () => Promise<void>) => Promise<void>;
   http: HttpFn;
+  /** When set, reject any grant with missing or additional permissions. */
+  requiredScope?: string;
   store: TokenStore;
   /** BYO mode: the user's own Google client, used when configured. */
   byoCredentials?: () => AppCredentials | null;
   /** Built-in "Desktop app" client, for tokens issued by the on-device sign-in. */
   deviceCredentials: AppCredentials;
   /** Verify the stable account identity before exposing any access token to Drive operations. */
-  validateAccessToken?: (accessToken: string) => Promise<void>;
+  validateAccessToken?: (accessToken: string, isCurrent?: () => boolean) => Promise<void>;
 }
 
 /** Provides a valid Google access token, refreshed directly with Google on the device. */
 export class ObsidianDriveAuth {
   private cached: { value: string; exp: number } | null = null;
   private generation = 0;
+  private connections = new Set<Promise<void>>();
   private mutations: Promise<void> = Promise.resolve();
 
   constructor(private opts: DriveAuthOptions) {}
@@ -27,13 +33,24 @@ export class ObsidianDriveAuth {
     return run;
   }
 
+  private async waitForConnections(): Promise<void> {
+    // A keyed adapter can publish a candidate before its disk save settles.
+    // Readers must not refresh that candidate until owner/token commit or rollback completes.
+    while (this.connections.size > 0) await Promise.allSettled([...this.connections]);
+  }
+
   async getAccessToken(): Promise<string> {
+    await this.waitForConnections();
     const generation = this.generation;
     const now = Date.now();
     if (this.cached && this.cached.exp - 60_000 > now) return this.cached.value;
 
     const refresh = await this.opts.store.getRefresh();
     if (!refresh) throw new Error('NEED_INTERACTIVE_AUTH');
+
+    const storedScope = await this.opts.store.getScope();
+    if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
+    if (this.opts.requiredScope && !hasOnlyScope(storedScope, this.opts.requiredScope)) return this.forceReconnect();
 
     const byo = this.opts.byoCredentials?.() ?? null;
     const issuer = await this.opts.store.getIssuer();
@@ -45,7 +62,12 @@ export class ObsidianDriveAuth {
     try {
       const r = await refreshAccessToken(this.opts.http, refresh, creds);
       if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
-      await this.opts.validateAccessToken?.(r.accessToken);
+      // RFC 6749 section 6 permits omitted scope when the original grant is unchanged.
+      // Only a previously verified narrow grant can supply that fallback.
+      if (this.opts.requiredScope && !hasOnlyScope(r.scope === undefined ? storedScope : r.scope, this.opts.requiredScope)) {
+        return this.forceReconnect();
+      }
+      await this.opts.validateAccessToken?.(r.accessToken, () => generation === this.generation);
       if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
       this.cached = { value: r.accessToken, exp: Date.now() + r.expiresIn * 1000 };
       return r.accessToken;
@@ -67,24 +89,39 @@ export class ObsidianDriveAuth {
     throw new Error('NEED_INTERACTIVE_AUTH');
   }
 
-  async setRefresh(refreshToken: string, issuer: TokenIssuer, accessToken?: string): Promise<void> {
+  async setRefresh(refreshToken: string, issuer: TokenIssuer, accessToken?: string, scope?: string, isCurrent: () => boolean = () => true): Promise<void> {
+    const connection = this.saveConnection(refreshToken, issuer, accessToken, scope, isCurrent);
+    this.connections.add(connection);
+    try { await connection; } finally { this.connections.delete(connection); }
+  }
+
+  private async saveConnection(refreshToken: string, issuer: TokenIssuer, accessToken: string | undefined, scope: string | undefined, isCurrent: () => boolean): Promise<void> {
     const generation = ++this.generation;
     this.cached = null;
-    if (this.opts.validateAccessToken) {
-      if (!accessToken) throw new Error('Account verification requires an access token. Reconnect your account.');
-      await this.opts.validateAccessToken(accessToken);
-    }
-    await this.mutateSession(async () => {
-      if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
-      await this.opts.store.setRefresh(refreshToken, issuer);
-      if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
-      this.cached = null;
+    if (this.opts.requiredScope && !hasOnlyScope(scope, this.opts.requiredScope)) return this.forceReconnect();
+    const current = () => generation === this.generation && isCurrent();
+    const saveTokens = () => this.mutateSession(async () => {
+      if (!current()) throw new Error('NEED_INTERACTIVE_AUTH');
+      await this.opts.store.setRefresh(refreshToken, issuer, scope, current);
+      if (!current()) throw new Error('NEED_INTERACTIVE_AUTH');
     });
+    if (this.opts.commitConnection) {
+      if (!accessToken) throw new Error('Account verification requires an access token. Reconnect your account.');
+      await this.opts.commitConnection(accessToken, current, saveTokens);
+    } else {
+      if (this.opts.validateAccessToken) {
+        if (!accessToken) throw new Error('Account verification requires an access token. Reconnect your account.');
+        await this.opts.validateAccessToken(accessToken, current);
+      }
+      await saveTokens();
+    }
   }
 
   /** Is an account connected (refresh token present)? Used by the settings tab. */
   async isConnected(): Promise<boolean> {
-    return (await this.opts.store.getRefresh()) !== null;
+    await this.waitForConnections();
+    return (await this.opts.store.getRefresh()) !== null
+      && (!this.opts.requiredScope || hasOnlyScope(await this.opts.store.getScope(), this.opts.requiredScope));
   }
 
   /** Disconnects the account: forgets the refresh token and the access token cache. */

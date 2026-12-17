@@ -79,3 +79,89 @@ describe('AccountBinding', () => {
     expect(data.get().mirror).toEqual(blob.mirror);
   });
 });
+
+describe('cancelled account binding', () => {
+  it('does not bind a first account when cancellation occurs during identity lookup', async () => {
+    const adapter = memory(); let current = true;
+    const http: HttpFn = async () => { current = false; return response({ user: { permissionId: 'CANCELLED_ACCOUNT' } }); };
+    const binding = new AccountBinding(adapter, http);
+    await expect(binding.verify('fixture', () => current)).rejects.toThrow('cancelled');
+    expect((await adapter.load()).accountId).toBeUndefined();
+  });
+  it('restores the prior owner state if cancelled while the identity save is pending', async () => {
+    let data: Record<string, unknown> = {}; let current = true; let saving = 0;
+    const adapter: PersistAdapter = { load: async () => data, save: async next => {
+      data = structuredClone(next); if (++saving === 1) current = false;
+    } };
+    const binding = new AccountBinding(adapter, async () => response({ user: { permissionId: 'CANCELLED_ACCOUNT' } }));
+    await expect(binding.verify('fixture', () => current)).rejects.toThrow('cancelled');
+    expect((await adapter.load()).accountId).toBeUndefined();
+  });
+});
+
+describe('account and token connection transaction', () => {
+  const narrow = 'https://www.googleapis.com/auth/drive.file';
+  async function fixture() {
+    const accounts = memory(); const tokens = memory();
+    let blockLoad = true; let release!: () => void; let started!: () => void;
+    const pendingLoad = new Promise<void>(resolve => { started = resolve; });
+    const tokenAdapter: PersistAdapter = { load: async () => {
+      if (blockLoad) { blockLoad = false; started(); await new Promise<void>(resolve => { release = resolve; }); }
+      return tokens.load();
+    }, save: next => tokens.save(next) };
+    const binding = new AccountBinding(accounts, async req => response({ user: { permissionId: req.headers?.Authorization === 'Bearer B_ACCESS' ? 'B' : 'A' } }));
+    const store = new TokenStore(tokenAdapter);
+    const auth = new ObsidianDriveAuth({ store, requiredScope: narrow, http: vi.fn<HttpFn>(), deviceCredentials: { clientId: 'fixture', clientSecret: 'fixture' },
+      commitConnection: (token, current, commit) => binding.verify(token, current, commit) });
+    return { accounts, tokens, auth, pendingLoad, release: () => release() };
+  }
+  it('rolls back a first owner when cancellation occurs later during token persistence', async () => {
+    const f = await fixture(); let current = true;
+    const connecting = f.auth.setRefresh('fixture-refresh-A', 'device', 'A_ACCESS', narrow, () => current);
+    await f.pendingLoad; expect((await f.accounts.load()).accountId).toBe('A');
+    current = false; f.release();
+    await expect(connecting).rejects.toThrow('cancelled');
+    expect((await f.accounts.load()).accountId).toBeUndefined(); expect((await f.tokens.load()).rt).toBeUndefined();
+  });
+  it('lets a competing new connection commit after cancelled-owner rollback without erasing its state', async () => {
+    const f = await fixture();
+    const first = f.auth.setRefresh('fixture-refresh-A', 'device', 'A_ACCESS', narrow);
+    await f.pendingLoad;
+    const next = f.auth.setRefresh('fixture-refresh-B', 'device', 'B_ACCESS', narrow);
+    f.release();
+    const results = await Promise.allSettled([first, next]);
+    expect(results.map(result => result.status)).toEqual(['rejected', 'fulfilled']);
+    expect((await f.accounts.load()).accountId).toBe('B'); expect(await f.auth.isConnected()).toBe(true);
+  });
+});
+
+describe('background access during a connection commit', () => {
+  it('does not read a provisional token or revive a cancelled first owner', async () => {
+    let release!: () => void; let saving!: () => void; let delayed = false; let current = true;
+    const pendingSave = new Promise<void>(resolve => { saving = resolve; });
+    const blob = new PluginDataStore(async () => ({}), async data => {
+      if (!delayed && (data.rt as { rt?: string } | undefined)?.rt) {
+        delayed = true; saving(); await new Promise<void>(resolve => { release = resolve; });
+      }
+    });
+    await blob.init();
+    const http = vi.fn<HttpFn>(async req => req.url.includes('/about?')
+      ? response({ user: { permissionId: 'A' } })
+      : response({ access_token: 'fixture-access', expires_in: 3600, scope: 'https://www.googleapis.com/auth/drive.file' }));
+    const binding = new AccountBinding(keyedAdapter(blob, 'accountBinding'), http);
+    const auth = new ObsidianDriveAuth({ store: new TokenStore(keyedAdapter(blob, 'rt')), http,
+      deviceCredentials: { clientId: 'fixture', clientSecret: 'fixture' }, requiredScope: 'https://www.googleapis.com/auth/drive.file',
+      validateAccessToken: (token, valid) => binding.verify(token, valid),
+      commitConnection: (token, valid, commit) => binding.verify(token, valid, commit) });
+    const connecting = auth.setRefresh('fixture-refresh', 'device', 'fixture-access', 'https://www.googleapis.com/auth/drive.file', () => current);
+    await pendingSave;
+    const reading = auth.getAccessToken(); void reading.catch(() => undefined);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    current = false; release();
+    const results = await Promise.allSettled([connecting, reading]);
+    expect(http.mock.calls.some(([req]) => req.url.includes('/token'))).toBe(false);
+    expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+    expect((blob.get().accountBinding as { accountId?: string }).accountId).toBeUndefined();
+    expect(await auth.isConnected()).toBe(false);
+  });
+});

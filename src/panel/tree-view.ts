@@ -295,7 +295,10 @@ export class DriveTreeView extends ItemView {
     let signedOut = false;
     try {
       const rootId = this.workingRoot.rootId();
-      const rootNodes = await this.childrenFor(rootId, '');
+      if (!this.workingRoot.isCustom()) {
+        out.createDiv({ text: t('panel.chooseFolderFirst') });
+      }
+      const rootNodes = this.workingRoot.isCustom() ? await this.childrenFor(rootId, '') : [];
       for (const n of rootNodes) await this.renderNode(out, n, 0, rootId);
     } catch (e) {
       out.empty();

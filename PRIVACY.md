@@ -14,9 +14,19 @@ The plugin is published by **Real-IT.org (Loïc Bertrand)**, France.
 
 ## Google user data the plugin accesses
 
-The plugin requests the Google Drive scope `https://www.googleapis.com/auth/drive`.
-It needs it to show your whole Drive in an explorer panel and to download, upload,
-rename, move and delete the files **you choose to sync** with your vault.
+The plugin requests `https://www.googleapis.com/auth/drive`, which permits broad
+Drive access. Google has no OAuth scope that grants recursive access only to one
+chosen folder, including future files created through other applications.
+
+The plugin enforces the working-folder restriction itself: content transfers and
+mutations check current ancestry and are refused outside that folder. The chosen
+root cannot itself be edited, moved or trashed. Folder browsing and change tracking
+can read metadata outside the root; content is not synchronized from those items.
+An external move between ancestry validation and the following operation remains
+an API-level race, since Drive provides no atomic folder-conditional operation.
+
+The plugin retrieves account display name, email and stable Drive account ID for
+account display and vault ownership checks. No Gmail or Contacts scope is requested.
 
 The plugin uses this data **only** to provide that sync, on your device. It does not
 transfer it to anyone, does not use it for advertising, and does not let humans read it.
@@ -27,15 +37,23 @@ including the Limited Use requirements.
 
 ## How sign-in works
 
-Sign-in uses Google OAuth with PKCE, on your device. After you allow access, Google sends
-your browser to a local address (`http://127.0.0.1…`); you paste that address into the
-plugin, which exchanges it with Google directly for tokens. No server of ours is involved.
+Desktop sign-in uses Google's OAuth authorization code flow with PKCE in the
+system browser. A temporary HTTP listener bound only to `127.0.0.1` receives the
+callback on a system-assigned port. It validates state and closes on completion,
+cancellation or timeout. Codes are exchanged directly with Google for tokens.
+There is no remote sign-in server or manual copy/paste step. New mobile sign-in is
+not supported by this flow.
+
+The incompatible per-file experiment's tokens and sync metadata are retired before
+sync managers load. Notes and local metadata backups are preserved. Disconnecting
+locally does not revoke the server-side grant; access can be revoked through
+Google account permissions.
 
 ## What is stored on your device
 
 In the plugin's data file (`data.json`), on your device only:
 
-- your Google **refresh token**, used to obtain short-lived access tokens;
+- your Google **refresh token**, stored with reversible obfuscation (not encryption), and its verified permission scope, used to obtain short-lived access tokens;
 - the Google Drive account identifier used to prevent mixing two accounts in one vault;
 - your **selective-sync state** (which files and folders you chose to sync);
 - a **mirror index** and a **cached copy of your Drive folder tree** (names, ids,

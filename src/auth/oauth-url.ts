@@ -21,6 +21,7 @@ export function buildConsentUrl(opts: ConsentUrlOptions): string {
     access_type: 'offline',
     prompt: 'consent',
   });
+  params.set('include_granted_scopes', 'false');
   if (opts.codeChallenge) {
     params.set('code_challenge', opts.codeChallenge);
     params.set('code_challenge_method', 'S256');

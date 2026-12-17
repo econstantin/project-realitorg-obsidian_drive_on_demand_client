@@ -160,3 +160,44 @@ describe('ObsidianDriveAuth', () => {
     expect(await store.getIssuer()).toBeNull();
   });
 });
+
+describe('per-file token enforcement', () => {
+  const narrow = 'https://www.googleapis.com/auth/drive.file';
+  const broad = 'https://www.googleapis.com/auth/drive';
+  it.each([undefined, broad, narrow + ' ' + broad])('never refreshes or exposes a legacy/broad grant %s', async scope => {
+    const store = memoryStore(); await store.setRefresh('fixture', 'device', scope);
+    const http = vi.fn<HttpFn>();
+    const auth = new ObsidianDriveAuth({ store, http, deviceCredentials: DEVICE, requiredScope: narrow });
+    expect(await auth.isConnected()).toBe(false);
+    await expect(auth.getAccessToken()).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+    expect(http).not.toHaveBeenCalled(); expect(await store.getRefresh()).toBeNull();
+  });
+  it('allows omitted refresh scope only for an already verified narrow grant', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture', 'device', narrow);
+    const http: HttpFn = async () => jsonResponse(200, { access_token: 'fixture-access', expires_in: 3600 });
+    const auth = new ObsidianDriveAuth({ store, http, deviceCredentials: DEVICE, requiredScope: narrow });
+    expect(await auth.getAccessToken()).toBe('fixture-access');
+    expect(await store.getScope()).toBe(narrow);
+  });
+  it('refuses a refresh response that expands access', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture', 'device', narrow);
+    const validateAccessToken = vi.fn();
+    const auth = new ObsidianDriveAuth({ store, deviceCredentials: DEVICE, requiredScope: narrow, validateAccessToken,
+      http: async () => jsonResponse(200, { access_token: 'fixture', expires_in: 3600, scope: broad }) });
+    await expect(auth.getAccessToken()).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+    expect(validateAccessToken).not.toHaveBeenCalled(); expect(await store.getRefresh()).toBeNull();
+  });
+  it.each([undefined, broad, narrow + ' ' + broad])('rejects a new unverified scope before account validation %s', async scope => {
+    const store = memoryStore(); const validateAccessToken = vi.fn();
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE, requiredScope: narrow, validateAccessToken });
+    await expect(auth.setRefresh('fixture', 'device', 'fixture-access', scope)).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+    expect(validateAccessToken).not.toHaveBeenCalled(); expect(await store.getRefresh()).toBeNull();
+  });
+  it('does not save a connection cancelled during identity verification', async () => {
+    const store = memoryStore(); let current = true;
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE, requiredScope: narrow,
+      validateAccessToken: async () => { current = false; } });
+    await expect(auth.setRefresh('fixture', 'device', 'fixture-access', narrow, () => current)).rejects.toThrow('NEED_INTERACTIVE_AUTH');
+    expect(await store.getRefresh()).toBeNull();
+  });
+});

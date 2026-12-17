@@ -47,6 +47,9 @@ export class CreateManager {
     return run;
   }
 
+  /** Wait for already queued local uploads before changing the working folder. */
+  async whenIdle(): Promise<void> { await this.queue; }
+
   /** Local move/rename (Obsidian `rename` event). Serialized like creations. */
   handleRename(oldPath: string, newPath: string, isFolder: boolean): Promise<CreateResult> {
     const run = this.queue.then(

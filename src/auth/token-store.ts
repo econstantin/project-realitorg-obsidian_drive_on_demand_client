@@ -33,17 +33,28 @@ export class TokenStore {
     return data[ISSUER_KEY] === 'device' ? 'device' : null;
   }
 
-  async setRefresh(token: string, issuer?: TokenIssuer): Promise<void> {
+  async getScope(): Promise<string | null> {
     const data = await this.adapter.load();
+    return typeof data.scope === 'string' ? data.scope : null;
+  }
+
+  async setRefresh(token: string, issuer?: TokenIssuer, scope?: string, isCurrent: () => boolean = () => true): Promise<void> {
+    const previous = { ...await this.adapter.load() };
+    if (!isCurrent()) throw new Error('Authorization cancelled');
+    const data = { ...previous };
     data[KEY] = obfuscate(token);
+    if (scope !== undefined) data.scope = scope;
+    else delete data.scope;
     if (issuer) data[ISSUER_KEY] = issuer;
     else delete data[ISSUER_KEY];
     await this.adapter.save(data);
+    if (!isCurrent()) { await this.adapter.save(previous); throw new Error('Authorization cancelled'); }
   }
 
   async clear(): Promise<void> {
     const data = await this.adapter.load();
     delete data[KEY];
+    delete data.scope;
     delete data[ISSUER_KEY];
     await this.adapter.save(data);
   }

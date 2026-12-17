@@ -811,3 +811,57 @@ describe('SyncEngine', () => {
     expect(state.fileState('Mon Rapport.md')).toBe('unchecked');
   });
 });
+
+describe('SyncEngine root-transition lifecycle', () => {
+  it('verifies native-file root membership before any local content or tracking changes', async () => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const write = vi.spyOn(vault, 'writeText'); const create = vi.spyOn(vault, 'createFolder');
+    const verifyNativeTarget = vi.fn(async () => { throw new Error('outside chosen folder'); });
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { verifyNativeTarget });
+    const native = node('nested/doc', false, 'OUTSIDE'); native.meta!.mimeType = 'application/vnd.google-apps.document';
+    await expect(engine.syncFile(native)).rejects.toThrow('outside chosen folder');
+    expect(verifyNativeTarget).toHaveBeenCalledWith('OUTSIDE'); expect(write).not.toHaveBeenCalled(); expect(create).not.toHaveBeenCalled();
+    expect(index.paths()).toEqual([]); expect(state.allSynced()).toEqual([]);
+  });
+
+  it('drains a delayed native-link write before cleanup and rebinding the same path', async () => {
+    const { vault, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote'); let changing = false;
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { canRun: () => !changing });
+    const native = node('doc', false, 'OLD'); native.meta!.mimeType = 'application/vnd.google-apps.document';
+    let began!: () => void; let release!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const original = vault.writeText.bind(vault);
+    vi.spyOn(vault, 'writeText').mockImplementationOnce(async (path, text) => { began(); await new Promise<void>(resolve => { release = resolve; }); await original(path, text); });
+    const syncing = engine.syncFile(native); await started; changing = true;
+    let drained = false;
+    const transition = (async () => { await engine.whenIdle(); drained = true; await engine.unsyncAll(); changing = false; })();
+    await Promise.resolve(); expect(drained).toBe(false); expect(index.has('doc.md')).toBe(false);
+    release(); await Promise.all([syncing, transition]);
+    expect(index.has('doc.md')).toBe(false);
+    const replacement = node('doc', false, 'NEW'); replacement.meta!.mimeType = 'application/vnd.google-apps.document';
+    await engine.syncFile(replacement);
+    expect(index.get('doc.md')?.driveId).toBe('NEW'); expect(written['doc.md']).toContain('/NEW/edit');
+  });
+
+  it('blocks new manual work during a root change while allowing unsyncAll cleanup', async () => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const subtree = vi.spyOn(drive, 'subtree'); const create = vi.spyOn(vault, 'createFolder'); const write = vi.spyOn(vault, 'writeText'); const remove = vi.spyOn(vault, 'remove');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { canRun: () => false });
+    for (const attempt of [() => engine.syncFile(node('a.md')), () => engine.unsyncFile('a.md'), () => engine.planFolderSync(node('dir', true)),
+      () => engine.applyFolderSync(node('dir', true), []), () => engine.unsyncFolder(node('dir', true))]) {
+      await expect(attempt()).rejects.toThrow('Working folder is changing');
+    }
+    await engine.whenIdle(); await engine.unsyncAll();
+    expect(subtree).not.toHaveBeenCalled(); expect(create).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+    expect(index.paths()).toEqual([]);
+  });
+});

@@ -33,6 +33,80 @@ function driveReturning(text: string): DriveClient {
 }
 
 describe('Hydrator.hydrate', () => {
+
+  it.each([false, true])('preserves nonempty incomplete stubs before downloading (binary=%s)', async (binary) => {
+    const path = binary ? 'file.pdf' : 'n.md';
+    const index = idx(); await index.load();
+    await index.set(path, entry({ mimeType: binary ? 'application/pdf' : 'text/plain' }));
+    const { vault } = fakeVault();
+    vi.spyOn(vault, 'readText').mockResolvedValue('local edit');
+    vi.spyOn(vault, 'readBinary').mockResolvedValue(new Uint8Array([7]).buffer);
+    const textWrite = vi.spyOn(vault, 'writeText');
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    const drive = driveReturning('remote');
+    const textRead = vi.spyOn(drive, 'readText');
+    const binaryRead = vi.spyOn(drive, 'readBinary').mockResolvedValue(new Uint8Array([9]).buffer);
+    await expect(new Hydrator(vault, index, drive).hydrate(path)).rejects.toThrow('local content');
+    expect(textRead).not.toHaveBeenCalled();
+    expect(binaryRead).not.toHaveBeenCalled();
+    expect(textWrite).not.toHaveBeenCalled();
+    expect(binaryWrite).not.toHaveBeenCalled();
+    expect(index.get(path)?.hydrated).toBe(false);
+  });
+
+  it.each([false, true])('preserves edits made during a download (binary=%s)', async (binary) => {
+    const path = binary ? 'file.pdf' : 'n.md';
+    const index = idx(); await index.load();
+    await index.set(path, entry({ mimeType: binary ? 'application/pdf' : 'text/plain' }));
+    const { vault } = fakeVault();
+    let edited = false;
+    vi.spyOn(vault, 'readText').mockImplementation(async () => edited ? 'local edit' : '');
+    vi.spyOn(vault, 'readBinary').mockImplementation(async () => new Uint8Array(edited ? [7] : []).buffer);
+    const textWrite = vi.spyOn(vault, 'writeText');
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    const drive = driveReturning('remote');
+    vi.spyOn(drive, 'readText').mockImplementation(async () => { edited = true; return 'remote'; });
+    vi.spyOn(drive, 'readBinary').mockImplementation(async () => { edited = true; return new Uint8Array([9]).buffer; });
+    await expect(new Hydrator(vault, index, drive).hydrate(path)).rejects.toThrow('local content');
+    expect(textWrite).not.toHaveBeenCalled();
+    expect(binaryWrite).not.toHaveBeenCalled();
+    expect(index.get(path)?.hydrated).toBe(false);
+    expect(index.get(path)?.syncedHash).toBeUndefined();
+  });
+
+  it('coalesces concurrent hydration of the same NFC path', async () => {
+    const index = idx(); await index.load();
+    await index.set('été.md', entry({}));
+    const { vault } = fakeVault();
+    const drive = driveReturning('remote');
+    let release!: (value: string) => void;
+    const read = vi.spyOn(drive, 'readText').mockImplementation(() => new Promise<string>((resolve) => { release = resolve; }));
+    const write = vi.spyOn(vault, 'writeText');
+    const h = new Hydrator(vault, index, drive);
+    const first = h.hydrate('été.md');
+    const second = h.hydrate('été.md'.normalize('NFD'));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    release('remote');
+    expect(await Promise.all([first, second])).toEqual(['hydrated', 'hydrated']);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write a stale download after the path is rebound to another Drive file', async () => {
+    const index = idx(); await index.load();
+    await index.set('n.md', entry({ driveId: 'OLD' }));
+    const { vault } = fakeVault();
+    const write = vi.spyOn(vault, 'writeText');
+    const drive = driveReturning('remote');
+    vi.spyOn(drive, 'readText').mockImplementation(async () => {
+      await index.set('n.md', entry({ driveId: 'NEW' }));
+      return 'old remote';
+    });
+    await expect(new Hydrator(vault, index, drive).hydrate('n.md')).rejects.toThrow('target changed');
+    expect(write).not.toHaveBeenCalled();
+    expect(index.get('n.md')?.driveId).toBe('NEW');
+    expect(index.get('n.md')?.hydrated).toBe(false);
+  });
+
   it('downloads the text, writes the file, marks hydrated', async () => {
     const index = idx(); await index.load();
     await index.set('n.md', entry({ driveId: 'D1' }));

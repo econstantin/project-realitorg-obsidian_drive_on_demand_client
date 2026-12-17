@@ -17,8 +17,15 @@ export interface DriveAuthOptions {
 export class ObsidianDriveAuth {
   private cached: { value: string; exp: number } | null = null;
   private generation = 0;
+  private mutations: Promise<void> = Promise.resolve();
 
   constructor(private opts: DriveAuthOptions) {}
+
+  private mutateSession(fn: () => Promise<void>): Promise<void> {
+    const run = this.mutations.then(fn);
+    this.mutations = run.catch(() => undefined);
+    return run;
+  }
 
   async getAccessToken(): Promise<string> {
     const generation = this.generation;
@@ -51,9 +58,12 @@ export class ObsidianDriveAuth {
   }
 
   private async forceReconnect(): Promise<never> {
-    this.generation++;
-    await this.opts.store.clear();
+    const generation = ++this.generation;
     this.cached = null;
+    await this.mutateSession(async () => {
+      if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
+      await this.opts.store.clear();
+    });
     throw new Error('NEED_INTERACTIVE_AUTH');
   }
 
@@ -64,9 +74,12 @@ export class ObsidianDriveAuth {
       if (!accessToken) throw new Error('Account verification requires an access token. Reconnect your account.');
       await this.opts.validateAccessToken(accessToken);
     }
-    if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
-    await this.opts.store.setRefresh(refreshToken, issuer);
-    this.cached = null;
+    await this.mutateSession(async () => {
+      if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
+      await this.opts.store.setRefresh(refreshToken, issuer);
+      if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
+      this.cached = null;
+    });
   }
 
   /** Is an account connected (refresh token present)? Used by the settings tab. */
@@ -77,7 +90,7 @@ export class ObsidianDriveAuth {
   /** Disconnects the account: forgets the refresh token and the access token cache. */
   async disconnect(): Promise<void> {
     this.generation++;
-    await this.opts.store.clear();
     this.cached = null;
+    await this.mutateSession(() => this.opts.store.clear());
   }
 }

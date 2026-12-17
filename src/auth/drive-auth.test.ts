@@ -26,6 +26,30 @@ function sentParams(http: HttpFn): URLSearchParams {
 }
 
 describe('ObsidianDriveAuth', () => {
+  it('waits for an in-flight token save before completing disconnect, without restoring authentication', async () => {
+    let data: Record<string, unknown> = {};
+    let release!: () => void;
+    let begun!: () => void;
+    let firstLoad = true;
+    const started = new Promise<void>((r) => { begun = r; });
+    const store = new TokenStore({
+      async load() {
+        if (firstLoad) { firstLoad = false; begun(); await new Promise<void>((r) => { release = r; }); }
+        return data;
+      },
+      async save(d) { data = { ...d }; },
+    });
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE });
+    const connecting = auth.setRefresh('fixture-refresh', 'device');
+    await started;
+    const disconnecting = auth.disconnect();
+    release();
+    const result = await Promise.allSettled([connecting, disconnecting]);
+    expect(result[1].status).toBe('fulfilled');
+    expect(await auth.isConnected()).toBe(false);
+    expect(data.rt).toBeUndefined();
+  });
+
   it('does not expose or cache an access token until its account has been verified', async () => {
     const store = memoryStore(); await store.setRefresh('fixture-refresh', 'device');
     const validateAccessToken = vi.fn(async () => { throw new Error('account mismatch'); });

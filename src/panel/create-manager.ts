@@ -78,6 +78,17 @@ export class CreateManager {
     return kids.find((k) => toNfc(k.name) === target && isDriveFolder(k.mimeType) === wantFolder)?.id;
   }
 
+  /** Current selection, not cached Drive metadata, grants automatic-upload permission. */
+  private isSelectedFolder(path: string): boolean {
+    if (this.opts.state.isUnderFullFolder(path)) return true;
+    if (this.opts.state.syncedUnder(path).some((p) => {
+      const entry = this.opts.index.get(p);
+      return entry && !entry.isFolder && entry.hydrated;
+    })) return true;
+    return this.opts.state.allFullFolders().some((p) =>
+      p.startsWith(path + '/') && this.opts.index.get(p)?.isFolder);
+  }
+
   /** driveId of the parent folder of `path` (creates the missing intermediate folders),
    *  or null if `path` is not under any synced zone. */
   private async resolveParentDriveId(path: string): Promise<string | null> {
@@ -88,7 +99,12 @@ export class CreateManager {
     let parentDriveId = '';
     for (let i = 0; i < ancestors.length; i++) {
       const e = this.opts.index.get(ancestors[i]);
-      if (e && e.isFolder && e.driveId) { baseIdx = i; parentDriveId = e.driveId; break; }
+      if (e && e.isFolder && e.driveId) {
+        // A stale, explicitly unselected folder is a boundary: do not bypass it
+        // by falling back to a selected ancestor further up the tree.
+        if (!this.isSelectedFolder(ancestors[i]) && !this.opts.autoUpload?.()) return null;
+        baseIdx = i; parentDriveId = e.driveId; break;
+      }
     }
     if (baseIdx < 0) return this.existingDriveFolder(parts.slice(0, -1)); // no tracked ancestor
     // create (or reuse) the missing intermediate folders, from top to bottom

@@ -145,9 +145,13 @@ export class SyncEngine {
   ): Promise<{ failed: string[] }> {
     if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
+    // Exclude the entire deleted subtree, including children created remotely after
+    // the tombstone snapshot. Checking only each child's ID would resurrect it.
+    const blockedFolders = nodes.filter(n => n.isFolder && this.options.isPendingDelete?.(n.id)).map(n => n.path);
+    const underBlockedFolder = (path: string) => blockedFolders.some(p => path === p || path.startsWith(p + '/'));
     // folders first (shallowest to deepest), then files
     const folders = nodes
-      .filter((n) => n.isFolder && !isIgnored(n.path) && !this.options.isPendingDelete?.(n.id))
+      .filter((n) => n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path))
       .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
     token?.throwIfCancelled();
     await this.vault.createFolder(node.path);
@@ -164,10 +168,10 @@ export class SyncEngine {
         driveId: f.id, mimeType: f.mimeType, isFolder: true, hydrated: true, pinned: true,
       });
     }
-    const files = nodes.filter((n) => !n.isFolder && !isIgnored(n.path));
+    const files = nodes.filter((n) => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
     const newlyCreatedThisRun: string[] = [];
     const succeeded: string[] = [];
-    const failed: string[] = [];
+    const failed: string[] = [...blockedFolders];
     try {
       for (const f of files) {
         token?.throwIfCancelled();

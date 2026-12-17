@@ -115,7 +115,61 @@ describe('LocalDeleteRelay', () => {
     const drive = { trashFile: vi.fn(async () => { throw new Error('offline'); }) };
     const { relay } = await setup({ drive, onError });
     relay.onDelete('dir/a.md');
-    await relay.flush();
+    await expect(relay.flush()).rejects.toThrow('offline');
     expect(onError).toHaveBeenCalledWith('dir/a.md', expect.any(Error));
+  });
+});
+
+
+describe('durable deletion retry', () => {
+  it('retains IDs and retries after a restart without deleting a recreated different-ID file', async () => {
+    let disk: Record<string, unknown> = {};
+    const adapter: PersistAdapter = { load: async () => disk, save: async d => { disk = structuredClone(d); } };
+    let online = false;
+    const calls: string[] = [];
+    const drive = { trashFile: async (id: string) => { calls.push(id); if (!online) throw new Error('offline'); } };
+    const first = await setup({ drive, adapter, rootId: () => 'ROOT' });
+    first.relay.onDelete('dir/a.md');
+    await expect(first.relay.flush()).rejects.toThrow('offline');
+    expect(first.index.get('dir/a.md')?.driveId).toBe('A');
+    expect(first.relay.isPending('A')).toBe(true);
+    await first.index.set('dir/a.md', fileEntry('NEW'));
+    const next = new LocalDeleteRelay({ index: first.index, state: first.state, drive, adapter,
+      rootId: () => 'ROOT', isPluginRemoval: () => false, confirmMass: async () => true });
+    await next.load(); online = true; await next.flush();
+    expect(calls).toEqual(['A', 'A']);
+    expect(first.index.get('dir/a.md')?.driveId).toBe('NEW');
+    expect(next.pendingCount()).toBe(0);
+  });
+
+  it('does not replay pending IDs under a different working root', async () => {
+    let root = 'OLD';
+    const first = await setup({ rootId: () => root });
+    first.relay.onDelete('dir/a.md'); root = 'NEW';
+    await expect(first.relay.flush()).rejects.toThrow('working folder');
+    expect(first.drive.trashFile).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('deletion durability boundaries', () => {
+  it('never sends a deletion before its IDs have been persisted', async () => {
+    const first = await setup({ adapter: { load: async () => ({}), save: async () => { throw new Error('disk full'); } } });
+    first.relay.onDelete('dir/a.md');
+    await expect(first.relay.flush()).rejects.toThrow('disk full');
+    expect(first.drive.trashFile).not.toHaveBeenCalled();
+    expect(first.index.get('dir/a.md')?.driveId).toBe('A');
+  });
+
+  it('retains a recreated child with a different ID when a folder deletion is acknowledged', async () => {
+    let online = false;
+    const first = await setup({ drive: { trashFile: async () => { if (!online) throw new Error('offline'); } } });
+    first.relay.onDelete('dir');
+    await expect(first.relay.flush()).rejects.toThrow('offline');
+    await first.index.set('dir/a.md', fileEntry('NEW_CHILD'));
+    online = true; await first.relay.flush();
+    expect(first.index.get('dir/a.md')?.driveId).toBe('NEW_CHILD');
+    expect(first.state.isSynced('dir/a.md')).toBe(true);
+    expect(first.relay.pendingCount()).toBe(0);
   });
 });

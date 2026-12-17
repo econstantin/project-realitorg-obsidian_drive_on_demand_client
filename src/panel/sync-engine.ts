@@ -29,6 +29,7 @@ export function googleNativeLabel(mimeType: string): string {
 }
 
 export interface SyncEngineOptions {
+  isPendingDelete?: (driveId: string) => boolean;
   /** Active transfers and pending uploads must finish before freeing local content. */
   hasPending?: (path: string) => boolean;
 }
@@ -164,6 +165,7 @@ export class SyncEngine {
   async syncFile(node: TreeNode, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
     const meta = node.meta;
+    if (meta && this.options.isPendingDelete?.(meta.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (!meta) return; // "local-only" node: uploaded via CreateManager.uploadLocal, not here
     let localPath = node.path;
     if (isGoogleNative(meta.mimeType)) {
@@ -193,10 +195,15 @@ export class SyncEngine {
     token?: CancelToken,
     onFileDone?: (path: string) => void,
   ): Promise<{ failed: string[] }> {
+    if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
+    // Exclude the entire deleted subtree, including children created remotely after
+    // the tombstone snapshot. Checking only each child's ID would resurrect it.
+    const blockedFolders = nodes.filter(n => n.isFolder && this.options.isPendingDelete?.(n.id)).map(n => n.path);
+    const underBlockedFolder = (path: string) => blockedFolders.some(p => path === p || path.startsWith(p + '/'));
     // folders first (shallowest to deepest), then files
     const folders = nodes
-      .filter((n) => n.isFolder && !isIgnored(n.path))
+      .filter((n) => n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path))
       .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
     token?.throwIfCancelled();
     await this.vault.createFolder(node.path);
@@ -213,10 +220,10 @@ export class SyncEngine {
         driveId: f.id, mimeType: f.mimeType, isFolder: true, hydrated: true, pinned: true,
       });
     }
-    const files = nodes.filter((n) => !n.isFolder && !isIgnored(n.path));
+    const files = nodes.filter((n) => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
     const newlyCreatedThisRun: string[] = [];
     const succeeded: string[] = [];
-    const failed: string[] = [];
+    const failed: string[] = [...blockedFolders];
     try {
       for (const f of files) {
         token?.throwIfCancelled();
@@ -224,6 +231,7 @@ export class SyncEngine {
         const localPath = isNative ? SyncEngine.googleNativeLocalPath(f.path) : f.path;
         const alreadyPresent = await this.vault.exists(localPath);
         try {
+          if (this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
           if (isNative) await this.materializeGoogleNativeLink(f.path, f);
           else await this.materialize(f.path, f);
           await this.state.setFileSynced(localPath, true);

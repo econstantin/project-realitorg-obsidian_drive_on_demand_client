@@ -233,7 +233,15 @@ export class RemoteChangeSync {
     }
 
     try {
-      await this.applyRemovals(topLevel(removed));
+      await this.applyRemovals(topLevel(removed), (failedPath, error) => {
+        for (const c of changes) {
+          const path = byId.get(c.fileId);
+          if (path && (path === failedPath || path.startsWith(`${failedPath}/`))) {
+            failed.add(c.fileId);
+            this.pendingChanges.set(c.fileId, errorText(error));
+          }
+        }
+      });
     } catch (e) {
       if (isNetworkError(e)) throw e;
       for (const c of changes) {
@@ -587,13 +595,18 @@ export class RemoteChangeSync {
     }
   }
 
-  private async applyRemovals(paths: string[]): Promise<void> {
+  private async applyRemovals(paths: string[], onFailure?: (path: string, error: unknown) => void): Promise<void> {
     if (paths.length === 0) return;
     const propagate =
       paths.length <= MASS_DELETE_THRESHOLD || ((await this.opts.confirmMassDelete?.(paths.length)) ?? false);
     for (const p of paths) {
-      if (propagate && !this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
-      await untrackPaths(this.opts.index, this.opts.state, p);
+      try {
+        if (propagate && !this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
+        await untrackPaths(this.opts.index, this.opts.state, p);
+      } catch (error) {
+        if (!onFailure || isNetworkError(error)) throw error;
+        onFailure(p, error);
+      }
     }
   }
 

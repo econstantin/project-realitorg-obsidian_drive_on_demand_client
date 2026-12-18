@@ -9,6 +9,7 @@ import { SelectiveSyncState } from './selective-sync-state';
 import { CreateManager } from './create-manager';
 import { FolderRootSync, type DiscoveryProgress } from './folder-root-sync';
 import { RemoteChangeSync } from './remote-change-sync';
+import { IncrementalRootScan } from './incremental-root-scan';
 import { ActivityStore } from './activity';
 import type { WorkingRoot } from './working-root';
 import { errorText } from '../util/error-text';
@@ -67,7 +68,9 @@ async function fixture(items: DriveMeta[]) {
   const remote = new RemoteChangeSync({ drive, index, state, rootId: () => root.id, adapter: adapter(),
     vault: { rename: async () => {}, trashToVault: async () => {} }, pull: { refreshFile: async () => {} } });
   await remote.load();
-  return { sync, remote, files, folders, requests, metas, progress, activity, state, index,
+  const scanner = new IncrementalRootScan({ root: () => root, changes: () => remote.scan(),
+    discover: () => sync.sync(), sweepLocal: valid => sync.sweepLocal(valid) });
+  return { sync, remote, scanner, files, folders, requests, metas, progress, activity, state, index,
     changes: (entries: DriveMeta[]) => { changes = entries; },
     before: (callback: typeof beforeRequest) => { beforeRequest = callback; },
     paginate: (size: number) => { pageSize = size; },
@@ -85,7 +88,7 @@ describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', ()
     const f = await fixture(items);
     const measure = async () => {
       const start = performance.now(), first = f.requests.length, saves = metrics.saves, bytes = metrics.bytes;
-      await f.remote.scan(); await f.sync.sync();
+      await f.scanner.scan();
       const requests = f.requests.slice(first);
       return { ms: Math.round(performance.now() - start), requests: requests.length, listings: requests.filter(r => new URL(r.url).pathname.endsWith('/files')).length, media: requests.filter(r => new URL(r.url).searchParams.get('alt') === 'media').length, metadata: requests.filter(r => new URL(r.url).pathname.includes('/files/') && new URL(r.url).searchParams.get('alt') !== 'media').length, changes: requests.filter(r => new URL(r.url).pathname.includes('/changes')).length, saves: metrics.saves - saves, bytes: metrics.bytes - bytes };
     };
@@ -110,7 +113,7 @@ describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', ()
     const items = [item('DIR', 'notes', 'ROOT', true), ...Array.from({ length: 150 }, (_, i) => item(`N${i}`, `note-${i}.md`, 'DIR'))];
     const f = await fixture(items);
     const start = performance.now(), saves = metrics.saves, bytes = metrics.bytes;
-    await f.remote.scan(); await f.sync.sync();
+    await f.scanner.scan();
     console.log(JSON.stringify({ noteHeavy: { ms: Math.round(performance.now() - start), requests: f.requests.length, saves: metrics.saves - saves, bytes: metrics.bytes - bytes, downloaded: f.files.size } }));
     for (let i = 0; i < 150; i++) {
       expect(f.files.get(`notes/note-${i}.md`)).toBe('downloaded note');

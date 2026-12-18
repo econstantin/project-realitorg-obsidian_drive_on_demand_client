@@ -25,3 +25,14 @@ counts were unchanged in each case. Timings are single runs, not device results.
 A separate 150-note folder case can be run with the same command plus
 `-t 'note-heavy folder'`. It took 10,501 ms and 604 saves on the baseline,
 versus 2,805 ms and 454 saves with the candidate. Both made 606 HTTP requests.
+
+With change-driven polling, the same 15 ms fixture's unchanged poll took 226 ms,
+one Changes API request, and two saves (87 bytes), compared with 9,195 ms,
+1,614 requests and 1,076 saves before this change. Startup and a poll with a
+reported change still reconcile the full tree (82,918 ms and 9,332 ms in this
+run). The local vault is still walked on clean polls to recover missed creates;
+unknown local items may require additional Drive requests. Full reconciliation
+also runs at least every five minutes while the app is active, and after failures,
+root changes, or restarts. Changes are account-wide, so even a change outside the
+selected root currently triggers full reconciliation. The change feed's pagination
+and final token follow the [Drive changes guide](https://developers.google.com/workspace/drive/api/guides/manage-changes).

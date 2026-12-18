@@ -72,6 +72,38 @@ export class FolderRootSync {
     return run;
   }
 
+  /** Sweep missed local creates only after a successful, current remote inventory. */
+  sweepLocal(valid: () => boolean = () => true): Promise<void> {
+    const root = this.options.root();
+    if (!root) return Promise.resolve();
+    const run = this.queue.then(async () => {
+      const token = new class extends CancelToken {
+        override throwIfCancelled(): void {
+          if (!valid() || root !== thisRoot()) throw new CancelledError();
+        }
+      }();
+      const thisRoot = this.options.root;
+      const failures: string[] = [];
+      await this.walkLocal('', token, () => {}, failures);
+      if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async walkLocal(parent: string, token: CancelToken, report: (path: string) => void, failures: string[]): Promise<void> {
+    token.throwIfCancelled();
+    for (const child of this.options.vault.listChildren(parent)) {
+      const path = toNfc(parent ? `${parent}/${child.name}` : child.name);
+      if (isIgnored(path)) continue;
+      token.throwIfCancelled(); report(path);
+      try { await this.options.create.handleCreate(path, child.isFolder); }
+      catch (error) { token.throwIfCancelled(); failures.push(`${path}: ${errorText(error)}`); }
+      token.throwIfCancelled();
+      if (child.isFolder) await this.walkLocal(path, token, report, failures);
+    }
+  }
+
   private async apply(request: DiscoveryRun): Promise<void> {
     const { root, callers } = request;
     const current = () => this.options.root() === root && this.options.root()?.id === root.id;
@@ -194,19 +226,7 @@ export class FolderRootSync {
       }
       // Do not upload against an incomplete or ambiguous remote inventory.
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
-      const walk = async (parent: string): Promise<void> => {
-        token.throwIfCancelled();
-        for (const child of this.options.vault.listChildren(parent)) {
-          const path = toNfc(parent ? `${parent}/${child.name}` : child.name);
-          if (isIgnored(path)) continue;
-          token.throwIfCancelled(); report('uploading', path);
-          try { await this.options.create.handleCreate(path, child.isFolder); }
-          catch (error) { token.throwIfCancelled(); failures.push(`${path}: ${errorText(error)}`); }
-          token.throwIfCancelled();
-          if (child.isFolder) await walk(path);
-        }
-      };
-      await walk('');
+      await this.walkLocal('', token, path => report('uploading', path), failures);
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
       this.options.onFinish?.(undefined, { ...progress });
     } catch (error) {

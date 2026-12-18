@@ -29,6 +29,7 @@ import { WorkingRootStore, changeWorkingRoot } from './panel/working-root';
 import { OutboxStore } from './panel/outbox';
 import { SyncScheduler, normalizeDrivePollSeconds } from './panel/sync-scheduler';
 import { RemoteChangeSync } from './panel/remote-change-sync';
+import { IncrementalRootScan } from './panel/incremental-root-scan';
 import { LocalDeleteRelay, RecentRemovals } from './panel/delete-relay';
 import { PathLocks } from './util/path-locks';
 import { isNetworkError } from './util/network-error';
@@ -397,6 +398,12 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await remoteSync.load();
 
     let discoveryFailure: unknown;
+    const incrementalScan = new IncrementalRootScan({
+      root: () => changingRoot ? null : workingRoot.get(),
+      changes: () => remoteSync.scan(),
+      discover: () => rootSync.sync(),
+      sweepLocal: valid => rootSync.sweepLocal(valid),
+    });
     const scheduler = new SyncScheduler({
       pull, push, flushDeletes: async () => { await create.flushRenames(); await deleteRelay.flush(); },
       getOpenPaths,
@@ -404,11 +411,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
       isOnline: () => online && !changingRoot && workingRoot.isCustom(),
       intervalMs: 5000,
       fullScan: async () => {
-        let issue: Error | undefined;
-        try { await remoteSync.scan(); } catch (error) { if (isNetworkError(error)) throw error; issue = error instanceof Error ? error : new LocalSyncError(errorText(error)); }
-        await rootSync.sync();
+        await incrementalScan.scan();
         refreshPanels();
-        if (issue) throw issue;
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
@@ -523,6 +527,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       },
       onFinish: (error, progress) => {
         discoveryFailure = error;
+        if (error !== undefined) incrementalScan.invalidate();
         if (error === undefined) discoveryJob?.finish(t('activity.discoveryDone', { folders: progress.foldersListed, files: progress.filesProcessed }));
         else if (isCancelledError(error)) discoveryJob?.cancelled();
         else {

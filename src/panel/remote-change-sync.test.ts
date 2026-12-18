@@ -268,11 +268,20 @@ describe('RemoteChangeSync', () => {
 
   it('Drive changes, even untracked → the panel is notified; no change → nothing', async () => {
     const withChanges = await setup([{ fileId: 'INCONNU', removed: false, name: 'x.md', parents: ['AILLEURS'] }], async () => {});
-    await withChanges.rcs.scan();
+    expect(await withChanges.rcs.scan()).toBe(true);
     expect(withChanges.onRemoteChanges).toHaveBeenCalledTimes(1);
     const without = await setup([], async () => {});
-    await without.rcs.scan();
+    expect(await without.rcs.scan()).toBe(false);
     expect(without.onRemoteChanges).not.toHaveBeenCalled();
+  });
+
+  it('rejects an incomplete or cyclic changes cursor rather than reporting a clean poll', async () => {
+    const missing = await setup([], async () => {});
+    missing.drive.listChanges.mockResolvedValueOnce({ changes: [] } as never);
+    await expect(missing.rcs.scan()).rejects.toThrow('omitted its next token');
+    const cycle = await setup([], async () => {});
+    cycle.drive.listChanges.mockResolvedValueOnce({ changes: [], nextPageToken: 'CUR' } as never);
+    await expect(cycle.rcs.scan()).rejects.toThrow('repeated a token');
   });
 
   it('first pass (no token): establishes the reference point, touches nothing', async () => {
@@ -284,7 +293,7 @@ describe('RemoteChangeSync', () => {
     const drive = makeDrive([]);
     const rcs = new RemoteChangeSync({ drive, index, state, vault, pull, rootId: () => 'root', adapter: a });
     await rcs.load();
-    await rcs.scan();
+    expect(await rcs.scan()).toBe(true);
     expect(drive.getStartPageToken).toHaveBeenCalledTimes(1);
     expect(drive.listChanges).not.toHaveBeenCalled();
     expect(raw.changesToken).toBe('START');

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { FolderRootSync } from './folder-root-sync';
+import { IncrementalRootScan } from './incremental-root-scan';
 import { SyncEngine } from './sync-engine';
 import { CreateManager } from './create-manager';
 import { MirrorIndex } from '../mirror/mirror-index';
@@ -93,6 +94,47 @@ describe('chosen-folder recursive discovery', () => {
   it('refuses a late listing after the chosen root changes', async () => {
     const f = await fixture(); f.children.mockImplementationOnce(async () => { f.setRoot({ id: 'OTHER', name: 'other' }); return [node('late.md')]; });
     await expect(f.sync.sync()).rejects.toThrow('Cancelled'); expect(f.content.size).toBe(0); expect(f.uploads).not.toHaveBeenCalled();
+  });
+});
+
+describe('incremental discovery integration', () => {
+  it('avoids remote listings on a clean poll and discovers new files after a change', async () => {
+    const f = await fixture(true); const root = { id: 'ROOT' };
+    const changes = vi.fn().mockResolvedValue(false);
+    const scanner = new IncrementalRootScan({ root: () => root, changes, discover: () => f.sync.sync(), sweepLocal: valid => f.sync.sweepLocal(valid) });
+    f.setPlan([node('notes', true), node('notes/first.md')]);
+    await scanner.scan(); f.children.mockClear();
+    await scanner.scan(); expect(f.children).not.toHaveBeenCalled();
+    f.setPlan([node('notes', true), node('notes/first.md'), node('notes/new', true), node('notes/new/new.md')]);
+    changes.mockResolvedValueOnce(true);
+    await scanner.scan();
+    expect(f.content.get('notes/new/new.md')).toBe('remote');
+    expect(f.state.isSynced('notes/new/new.md')).toBe(true);
+  });
+});
+
+describe('local-only reconciliation', () => {
+  it('finds missed local creates without listing remote folders', async () => {
+    const f = await fixture(); f.setPlan([node('known', true)]); await f.sync.sync();
+    const before = f.children.mock.calls.length;
+    f.content.set('known/new.md', 'local');
+    await f.sync.sweepLocal();
+    // Creating a previously untracked file checks its remote siblings before upload.
+    expect(f.uploads).toHaveBeenCalledWith(expect.anything(), 'new.md', expect.anything());
+    expect(f.children.mock.calls.slice(before).every(([id]) => id === 'id:known')).toBe(true);
+  });
+
+  it('does not upload if inventory validity is revoked before the queued sweep', async () => {
+    const f = await fixture(); let release!: () => void; let started!: () => void;
+    const began = new Promise<void>(r => { started = r; });
+    f.children.mockImplementationOnce(async () => { started(); await new Promise<void>(r => { release = r; }); return []; });
+    const full = f.sync.sync(); await began;
+    let valid = true; f.content.set('local.md', 'local');
+    const sweep = f.sync.sweepLocal(() => valid).then(() => undefined, error => error as unknown);
+    valid = false; release(); await full;
+    const before = f.uploads.mock.calls.length;
+    expect(await sweep).toBeInstanceOf(Error);
+    expect(f.uploads).toHaveBeenCalledTimes(before);
   });
 });
 

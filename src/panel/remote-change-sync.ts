@@ -141,7 +141,7 @@ export class RemoteChangeSync {
     return run;
   }
 
-  scan(): Promise<void> { return this.run(() => this.scanNow()); }
+  scan(): Promise<boolean> { return this.run(() => this.scanNow()); }
   reconcileOrphans(paths: string[]): Promise<void> { return this.run(() => this.reconcileOrphansNow(paths)); }
   repair(options: RepairOptions = {}): Promise<RepairResult> { return this.run(() => this.repairNow(options)); }
   trashPending(): Promise<number> { return this.run(() => this.trashPendingNow()); }
@@ -205,12 +205,12 @@ export class RemoteChangeSync {
     return this.rootMappingId.id;
   }
 
-  private async scanNow(): Promise<void> {
+  private async scanNow(): Promise<boolean> {
     this.folders.clear();
     if (!this.token) {
       // first pass: reference point "now" (no history to replay)
       await this.saveToken(await this.opts.drive.getStartPageToken());
-      return;
+      return true;
     }
     const rootMappingId = await this.rootMapping();
     const retrying = this.pendingChanges.size > 0;
@@ -219,18 +219,23 @@ export class RemoteChangeSync {
     // Persist per-item failures before advancing each page. Unrelated changes
     // continue while blocked items remain retryable after restart.
     let pageToken: string | undefined = this.token;
+    const visited = new Set<string>();
     let any = retrying;
     while (pageToken) {
+      if (visited.has(pageToken)) throw new LocalSyncError('Drive changes pagination repeated a token');
+      visited.add(pageToken);
       const r = await this.opts.drive.listChanges(pageToken);
       if (r.changes.length > 0) any = true;
       await this.applyChanges(r.changes, rootMappingId);
       const next = r.nextPageToken ?? r.newStartPageToken;
-      if (next && next !== this.token) await this.saveToken(next);
+      if (!next) throw new LocalSyncError('Drive changes response omitted its next token');
+      if (next !== this.token) await this.saveToken(next);
       pageToken = r.nextPageToken;
     }
     if (any) this.opts.onRemoteChanges?.();
     const issue = this.pendingIssue();
     if (issue) throw new LocalSyncError(issue);
+    return any;
   }
 
   private async applyChanges(

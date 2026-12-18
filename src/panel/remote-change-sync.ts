@@ -13,6 +13,8 @@ import { md5 } from '../util/md5';
 import { hashContent } from '../util/content-hash';
 import { isText } from '../mirror/hydrator';
 import { isConflictCopy } from './conflicts';
+import type { PathLocks } from '../util/path-locks';
+import { LocalSyncError } from '../util/local-sync-error';
 
 interface RemoteDrive {
   getStartPageToken(): Promise<string>;
@@ -43,7 +45,7 @@ interface RemotePull {
 interface RemoteVault {
   rename(oldPath: string, newPath: string): Promise<void>;
   /** To the vault's `.trash`, never a permanent deletion. */
-  trashToVault(path: string): Promise<void>;
+  trashToVault(path: string, assertSafe?: () => void): Promise<void>;
   isEmptyFolder?(path: string): boolean;
   remove?(path: string): Promise<void>;
   readBinary?(path: string): Promise<ArrayBuffer>;
@@ -75,6 +77,12 @@ export interface RepairOptions {
 }
 
 export interface RemoteChangeSyncOptions {
+  /** Pause admission of new local reconciliation jobs during working-folder transitions. */
+  canRun?: () => boolean;
+  /** Shared with push/pull: transfers must not overlap removal or untracking. */
+  locks?: PathLocks;
+  /** Changes on this device invalidate asynchronous removal validation. */
+  localChangeVersion?: () => number;
   drive: RemoteDrive;
   index: MirrorIndex;
   state: SelectiveSyncState;
@@ -108,21 +116,48 @@ export interface RemoteChangeSyncOptions {
  *     folders not synced yet too; moved out of the working root → like a deletion;
  *   - content modified → pulled;
  *   - deleted, trashed or no longer accessible → vault `.trash`, unless
- *     local changes were not pushed yet (the file is then only forgotten).
+ *     local changes were not pushed yet (deletion is deferred as a conflict).
  *  Only downloads new Drive files under a fully synced folder.
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
   private token: string | null = null;
-  private rootMappingId?: string;
+  private operations: Promise<void> = Promise.resolve();
+  private rootMappingId?: { root: string; id: string };
+  private pendingChanges = new Map<string, string>();
   /** Drive folders met while walking up parents, for one pass (scan, reconcile, repair). */
   private folders = new Map<string, { name?: string; parents: string[] } | null>();
   private pendingRemovals: string[] = [];
 
   constructor(private opts: RemoteChangeSyncOptions) {}
 
+  whenIdle(): Promise<void> { return this.operations; }
+
+  private run<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.operations.then(() => {
+      if (this.opts.canRun && !this.opts.canRun()) throw new LocalSyncError('Working folder is changing; retry synchronization afterward.');
+      return operation();
+    });
+    this.operations = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  scan(): Promise<void> { return this.run(() => this.scanNow()); }
+  reconcileOrphans(paths: string[]): Promise<void> { return this.run(() => this.reconcileOrphansNow(paths)); }
+  repair(options: RepairOptions = {}): Promise<RepairResult> { return this.run(() => this.repairNow(options)); }
+  trashPending(): Promise<number> { return this.run(() => this.trashPendingNow()); }
+  relink(options: RepairOptions = {}): Promise<{ relinked: number; failed: number }> { return this.run(() => this.relinkNow(options)); }
+
   async load(): Promise<void> {
     const d = await this.opts.adapter.load();
     this.token = typeof d.changesToken === 'string' ? d.changesToken : null;
+    this.pendingChanges.clear();
+    if (Array.isArray(d.pendingChanges)) {
+      for (const pending of d.pendingChanges as unknown[]) {
+        if (!pending || typeof pending !== 'object') continue;
+        const { fileId, reason } = pending as Record<string, unknown>;
+        if (typeof fileId === 'string' && typeof reason === 'string') this.pendingChanges.set(fileId, reason);
+      }
+    }
   }
 
   private async saveToken(tok: string): Promise<void> {
@@ -132,16 +167,45 @@ export class RemoteChangeSync {
     await this.opts.adapter.save({ ...d });
   }
 
-  /** The "root" alias does not match the API's `parents`: the real id is resolved once. */
-  private async rootMapping(): Promise<string> {
-    if (this.rootMappingId === undefined) {
-      const rid = this.opts.rootId();
-      this.rootMappingId = rid === 'root' ? await this.opts.drive.getRootFolderId() : rid;
-    }
-    return this.rootMappingId;
+  /** Remains visible between full scans until every deferred item is resolved. */
+  pendingIssue(): string | undefined {
+    if (this.pendingChanges.size === 0) return undefined;
+    const reason = this.pendingChanges.values().next().value ?? 'Local sync operation failed';
+    return `${this.pendingChanges.size} sync item(s) need attention: ${reason}`;
   }
 
-  async scan(): Promise<void> {
+  private async savePendingChanges(): Promise<void> {
+    const d = await this.opts.adapter.load();
+    d.pendingChanges = [...this.pendingChanges].map(([fileId, reason]) => ({ fileId, reason }));
+    await this.opts.adapter.save({ ...d });
+  }
+
+  /** Retry IDs using fresh metadata: a later remote edit may have resolved or changed a collision. */
+  private async retryPendingChanges(rootMappingId: string): Promise<void> {
+    const changes: { fileId: string; removed: boolean; name?: string; parents?: string[] }[] = [];
+    for (const fileId of this.pendingChanges.keys()) {
+      try {
+        const status = await this.opts.drive.fileStatus(fileId);
+        changes.push(status.gone ? { fileId, removed: true } : { fileId, removed: false, name: status.name, parents: status.parents });
+      } catch (error) {
+        if (isNetworkError(error)) throw error;
+        this.pendingChanges.set(fileId, errorText(error));
+      }
+    }
+    await this.applyChanges(changes, rootMappingId);
+  }
+
+  /** Cache the real id for the current working root, invalidating it on a root change. */
+  private async rootMapping(): Promise<string> {
+    const root = this.opts.rootId();
+    if (this.rootMappingId?.root !== root) {
+      const id = root === 'root' ? await this.opts.drive.getRootFolderId() : root;
+      this.rootMappingId = { root, id };
+    }
+    return this.rootMappingId.id;
+  }
+
+  private async scanNow(): Promise<void> {
     this.folders.clear();
     if (!this.token) {
       // first pass: reference point "now" (no history to replay)
@@ -149,11 +213,13 @@ export class RemoteChangeSync {
       return;
     }
     const rootMappingId = await this.rootMapping();
+    const retrying = this.pendingChanges.size > 0;
+    if (retrying) await this.retryPendingChanges(rootMappingId);
 
-    // Page by page, token saved after each page: a change that fails is
-    // logged and skipped, it no longer blocks all following sweeps.
+    // Persist per-item failures before advancing each page. Unrelated changes
+    // continue while blocked items remain retryable after restart.
     let pageToken: string | undefined = this.token;
-    let any = false;
+    let any = retrying;
     while (pageToken) {
       const r = await this.opts.drive.listChanges(pageToken);
       if (r.changes.length > 0) any = true;
@@ -163,6 +229,8 @@ export class RemoteChangeSync {
       pageToken = r.nextPageToken;
     }
     if (any) this.opts.onRemoteChanges?.();
+    const issue = this.pendingIssue();
+    if (issue) throw new LocalSyncError(issue);
   }
 
   private async applyChanges(
@@ -177,24 +245,60 @@ export class RemoteChangeSync {
 
     const resyncFolders = new Set<string>(); // full-sync folders that received a new file
     const removed: string[] = [];
+    const failed = new Set<string>();
     for (const c of changes) {
       try {
+        // Earlier folder moves reindex every descendant. Resolve against current paths.
+        byId.clear();
+        for (const [id, path] of this.byId()) byId.set(id, path);
         await this.applyChange(c, rootMappingId, byId, resyncFolders, removed);
       } catch (e) {
         // connection lost: page redone on the next sweep (token not advanced)
-        if (isNetworkError(e) && !String(e).includes('timed out')) throw e;
-        console.error('[gdrive-fod] remote change ignored', c.fileId, e);
+        if (isNetworkError(e)) throw e;
+        failed.add(c.fileId);
+        this.pendingChanges.set(c.fileId, errorText(e));
+        console.error('[gdrive-fod] remote change deferred', c.fileId, e);
       }
     }
 
     try {
-      await this.applyRemovals(topLevel(removed));
+      await this.applyRemovals(topLevel(removed), (failedPath, error) => {
+        for (const c of changes) {
+          const path = byId.get(c.fileId);
+          if (path && (path === failedPath || path.startsWith(`${failedPath}/`))) {
+            failed.add(c.fileId);
+            this.pendingChanges.set(c.fileId, errorText(error));
+          }
+        }
+      });
     } catch (e) {
-      console.error('[gdrive-fod] remote deletions', e);
+      if (isNetworkError(e)) throw e;
+      for (const c of changes) {
+        const path = byId.get(c.fileId);
+        if (path && removed.includes(path)) {
+          failed.add(c.fileId);
+          this.pendingChanges.set(c.fileId, errorText(e));
+        }
+      }
+      console.error('[gdrive-fod] remote deletions deferred', e);
     }
 
     // Materializes the new files of the touched full-sync folders (idempotent).
-    for (const folderPath of resyncFolders) await this.opts.resyncFullFolder?.(folderPath);
+    for (const folderPath of resyncFolders) {
+      try {
+        await this.opts.resyncFullFolder?.(folderPath);
+      } catch (e) {
+        if (isNetworkError(e)) throw e;
+        for (const c of changes) {
+          if (this.resolveParentPath(c, rootMappingId, byId) === folderPath) {
+            failed.add(c.fileId);
+            this.pendingChanges.set(c.fileId, errorText(e));
+          }
+        }
+      }
+    }
+    for (const c of changes) if (!failed.has(c.fileId)) this.pendingChanges.delete(c.fileId);
+    await this.savePendingChanges();
   }
 
   private async applyChange(
@@ -240,7 +344,7 @@ export class RemoteChangeSync {
    *  plugin did not see it: no change will report them anymore). Checked one by one:
    *  gone or out of the working root → same rules as a remote deletion; moved elsewhere
    *  in the drive → moved locally to the same place. */
-  async reconcileOrphans(paths: string[]): Promise<void> {
+  private async reconcileOrphansNow(paths: string[]): Promise<void> {
     this.folders.clear();
     const rootMappingId = await this.rootMapping();
     const gone: string[] = [];
@@ -264,7 +368,7 @@ export class RemoteChangeSync {
    *  (same rules as a remote deletion); renamed or moved → put back at the right path.
    *  Then puts back in place the local files no longer tracked that are on the drive,
    *  identical, elsewhere (see relinkLocalFiles). A failing item is counted and skipped. */
-  async repair(opts: RepairOptions = {}): Promise<RepairResult> {
+  private async repairNow(opts: RepairOptions = {}): Promise<RepairResult> {
     this.folders.clear();
     const { onProgress, onIssue, skip, onChecked } = opts;
     const rootMappingId = await this.rootMapping();
@@ -324,20 +428,19 @@ export class RemoteChangeSync {
   }
 
   /** Items gone from the drive found by the last repair, approved by the user: vault `.trash`
-   *  (unpushed edits kept, only forgotten). */
-  async trashPending(): Promise<number> {
-    const paths = this.pendingRemovals;
-    this.pendingRemovals = [];
+   *  (unpushed edits stay tracked and block removal). */
+  private async trashPendingNow(): Promise<number> {
+    const paths = [...this.pendingRemovals];
     for (const p of paths) {
-      if (!this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
-      await untrackPaths(this.opts.index, this.opts.state, p);
+      await this.removeLocal(p);
+      this.pendingRemovals = this.pendingRemovals.filter(path => path !== p);
     }
     if (paths.length > 0) this.opts.onRemoteChanges?.();
     return paths.length;
   }
 
   /** Puts back in place the local files found by the last repair, approved by the user. */
-  async relink(opts: RepairOptions = {}): Promise<{ relinked: number; failed: number }> {
+  private async relinkNow(opts: RepairOptions = {}): Promise<{ relinked: number; failed: number }> {
     this.folders.clear();
     const r = await this.relinkLocalFiles(await this.rootMapping(), true, opts.onIssue, opts.onProgress);
     if (r.relinked > 0) this.opts.onRemoteChanges?.();
@@ -493,6 +596,7 @@ export class RemoteChangeSync {
   /** Mirrors a drive move locally. Reindexed BEFORE the vault rename: the rename event then
    *  finds the item already tracked at its new path and does not send it back to the drive. */
   private async moveLocal(from: string, to: string): Promise<void> {
+    if (await this.opts.vault.exists?.(to)) throw new LocalSyncError(`Rename destination already exists locally: ${to}`);
     await reindexPaths(this.opts.index, this.opts.state, from, to);
     this.opts.beforeLocalMove?.(to);
     try {
@@ -519,13 +623,64 @@ export class RemoteChangeSync {
     }
   }
 
-  private async applyRemovals(paths: string[]): Promise<void> {
+  private removalPaths(path: string): string[] {
+    const under = (p: string) => p === path || p.startsWith(path + '/');
+    return [...new Set([path, ...this.opts.index.paths().filter(under), ...(this.opts.localFiles?.() ?? []).map(f => f.path).filter(under)])];
+  }
+
+  /** Validate disk baselines and retain a guard for changes during asynchronous
+   * reads, including edits to descendants already checked earlier in the pass. */
+  private async prepareRemovalGuard(path: string): Promise<() => void> {
+    const paths = this.removalPaths(path);
+    const entries = new Map(paths.map(p => [p, JSON.stringify(this.opts.index.get(p))]));
+    const version = this.opts.localChangeVersion?.();
+    for (const p of paths) {
+      if (this.opts.hasPendingPush?.(p)) throw new LocalSyncError(`Deletion conflict: local edits are waiting to upload: ${p}`);
+      const entry = this.opts.index.get(p);
+      if (entry?.isFolder || this.opts.vault.exists && !(await this.opts.vault.exists(p))) continue;
+      const vault = this.opts.vault;
+      if (!vault.readText || !vault.readBinary) throw new LocalSyncError(`Cannot verify local edits before deletion: ${p}`);
+      const unchanged = entry && (!entry.hydrated
+        ? (await vault.readBinary(p)).byteLength === 0
+        : (isText(entry.mimeType, p)
+        ? entry.syncedHash && hashContent(await vault.readText(p)) === entry.syncedHash
+        : entry.md5Checksum && md5(await vault.readBinary(p)) === entry.md5Checksum));
+      if (!unchanged) throw new LocalSyncError(`Deletion conflict: local edits are preserved at ${p}. Save them elsewhere or resolve the deletion before retrying.`);
+    }
+    // This guard is synchronous and is called again by the vault adapter after
+    // its last asynchronous existence check, immediately before trashLocal.
+    return () => {
+      const current = this.removalPaths(path);
+      if (version !== this.opts.localChangeVersion?.() || current.length !== paths.length
+        || current.some(p => !entries.has(p) || entries.get(p) !== JSON.stringify(this.opts.index.get(p)))
+        || current.some(p => this.opts.hasPendingPush?.(p))) {
+        throw new LocalSyncError(`Deletion conflict: local edits or descendants changed while checking ${path}. Retry after synchronization.`);
+      }
+    };
+  }
+
+  private removeLocal(path: string): Promise<void> {
+    const remove = async () => {
+      const assertSafe = await this.prepareRemovalGuard(path);
+      assertSafe();
+      await this.opts.vault.trashToVault(path, assertSafe);
+      await untrackPaths(this.opts.index, this.opts.state, path);
+    };
+    return this.opts.locks ? this.opts.locks.runMany(this.removalPaths(path), remove) : remove();
+  }
+
+  private async applyRemovals(paths: string[], onFailure?: (path: string, error: unknown) => void): Promise<void> {
     if (paths.length === 0) return;
     const propagate =
       paths.length <= MASS_DELETE_THRESHOLD || ((await this.opts.confirmMassDelete?.(paths.length)) ?? false);
     for (const p of paths) {
-      if (propagate && !this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
-      await untrackPaths(this.opts.index, this.opts.state, p);
+      try {
+        if (propagate) await this.removeLocal(p);
+        else await untrackPaths(this.opts.index, this.opts.state, p);
+      } catch (error) {
+        if (!onFailure || isNetworkError(error)) throw error;
+        onFailure(p, error);
+      }
     }
   }
 

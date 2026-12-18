@@ -22,7 +22,72 @@ function vaultObj(local: string) {
 }
 const ENTRY = (o: Partial<MirrorEntry> = {}): MirrorEntry => ({ driveId: 'D', mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true, ...o });
 
+describe('PullManager binding safety', () => {
+  it.each([false, true])('abandons a download if its path is rebound to another Drive item (binary=%s)', async (binary) => {
+    const path = binary ? 'file.png' : 'n.md';
+    const bin = (s: string) => new TextEncoder().encode(s).buffer;
+    const index = new MirrorIndex(ad()); await index.load();
+    const state = new SelectiveSyncState(ad()); await state.load();
+    const old = ENTRY({ driveId: 'OLD_SHARED_ID', mimeType: binary ? 'image/png' : 'text/plain',
+      headRevisionId: 'r1', syncedHash: hashContent('old base'), md5Checksum: md5(bin('old base')) });
+    const current = ENTRY({ driveId: 'NEW_PRIVATE_ID', mimeType: old.mimeType,
+      headRevisionId: 'new-r1', syncedHash: hashContent('private content'), md5Checksum: md5(bin('private content')) });
+    await index.set(path, old); await state.setFileSynced(path, true);
+    let content = 'old base';
+    const { vault, writes } = vaultObj(content);
+    vi.spyOn(vault, 'readText').mockImplementation(async () => content);
+    vi.spyOn(vault, 'readBinary').mockImplementation(async () => bin(content));
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    const drive = driveObj();
+    vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r2', md5Checksum: md5(bin('old remote')) });
+    const rebind = async () => { content = 'private content'; await index.set(path, current); return 'old remote'; };
+    vi.spyOn(drive, 'readText').mockImplementation(rebind);
+    vi.spyOn(drive, 'readBinary').mockImplementation(async () => bin(await rebind()));
+    const textUpdate = vi.spyOn(drive, 'updateText');
+    const binaryUpdate = vi.spyOn(drive, 'updateBinary');
+    const result = await new PullManager({ index, state, vault, drive }).refreshFile(path);
+    expect(content).toBe('private content');
+    expect(writes).toEqual([]);
+    expect(binaryWrite).not.toHaveBeenCalled();
+    expect(textUpdate).not.toHaveBeenCalled();
+    expect(binaryUpdate).not.toHaveBeenCalled();
+    expect(index.get(path)).toEqual(current);
+    expect(result).toBe('not-synced');
+  });
+});
+
 describe('PullManager.refreshFile', () => {
+  it.each([false, true])('preserves edits made during a remote download (binary=%s)', async (binary) => {
+    const path = binary ? 'img.png' : 'n.md';
+    const bin = (s: string) => new TextEncoder().encode(s).buffer;
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set(path, ENTRY({ headRevisionId: 'r1', syncedHash: hashContent('base'),
+      mimeType: binary ? 'image/png' : 'text/markdown', md5Checksum: md5(bin('base')) }));
+    const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced(path, true);
+    let local = 'base';
+    const { vault, writes } = vaultObj('base');
+    vi.spyOn(vault, 'readText').mockImplementation(async () => local);
+    vi.spyOn(vault, 'readBinary').mockImplementation(async () => bin(local));
+    const binaryWrites = vi.spyOn(vault, 'writeBinary');
+    const drive = driveObj();
+    vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r2', md5Checksum: md5(bin('remote')) });
+    vi.spyOn(drive, 'readText').mockImplementation(async () => { local = 'new local edit'; return 'remote'; });
+    vi.spyOn(drive, 'readBinary').mockImplementation(async () => { local = 'new local edit'; return bin('remote'); });
+    const textPush = vi.spyOn(drive, 'updateText').mockResolvedValue('r3');
+    const binaryPush = vi.spyOn(drive, 'updateBinary').mockResolvedValue({ headRevisionId: 'r3' });
+    const pm = new PullManager({ index, state, vault, drive, now: () => 'L' });
+    expect(await pm.refreshFile(path)).toBe('conflict');
+    expect(local).toBe('new local edit');
+    if (binary) {
+      expect(binaryWrites).toHaveBeenCalledTimes(1);
+      expect(binaryWrites).toHaveBeenCalledWith('img (conflit L).png', bin('remote'));
+      expect(binaryPush).toHaveBeenCalledWith('D', bin('new local edit'), 'image/png');
+    } else {
+      expect(writes).toEqual([{ path: 'n (conflit L).md', content: 'remote' }]);
+      expect(textPush).toHaveBeenCalledWith('D', 'new local edit');
+    }
+  });
+
   async function edited(remoteContent: string, over: Record<string, unknown> = {}) {
     const index = new MirrorIndex(ad()); await index.load(); await index.set('n.md', ENTRY({ headRevisionId: 'r1', syncedHash: hashContent('base') }));
     const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced('n.md', true);

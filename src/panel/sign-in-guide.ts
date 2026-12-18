@@ -2,14 +2,14 @@ import { t } from '../i18n';
 
 const STEPS: Array<{ title: string; body: string; warn?: boolean }> = [
   { title: 'guide.step1Title', body: 'guide.step1Body' },
-  { title: 'guide.step2Title', body: 'guide.step2Body', warn: true },
+  { title: 'guide.step2Title', body: 'guide.step2Body' },
   { title: 'guide.step3Title', body: 'guide.step3Body' },
   { title: 'guide.step4Title', body: 'guide.step4Body' },
 ];
 
 const WHY = ['why.direct', 'why.certification', 'why.warning', 'why.paste'];
 
-/** The four sign-in steps, identical in the settings and in the sign-in modal. */
+/** The sign-in steps, identical in the settings and in the sign-in modal. */
 export function renderSignInSteps(parent: HTMLElement): void {
   const list = parent.createEl('ol', { cls: 'dod-guide' });
   STEPS.forEach((step, i) => {

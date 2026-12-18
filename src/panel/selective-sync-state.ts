@@ -91,6 +91,15 @@ export class SelectiveSyncState {
     await this.persist();
   }
 
+  /** A filtered discovery cannot claim the entire subtree is available offline.
+   * Keep individual files tracked, including manually downloaded attachments. */
+  async markFolderPartial(folderPath: string): Promise<void> {
+    const np = toNfc(folderPath);
+    for (const f of [...this.full]) if (f === np || f.startsWith(np + '/')) this.full.delete(f);
+    this.demoteAncestors(np);
+    await this.persist();
+  }
+
   async setFolderFull(
     folderPath: string,
     filesUnder: string[],
@@ -114,6 +123,14 @@ export class SelectiveSyncState {
 
   /** Forgets `path` and its subtree (files and full folders) without demoting its
    *  parents: a deleted item does not make the folder that contained it "partial". */
+  /** Forget one acknowledged deletion without affecting recreated descendants or its parent selection. */
+  async forgetEntry(path: string): Promise<void> {
+    const np = toNfc(path);
+    this.synced.delete(np);
+    this.full.delete(np);
+    await this.persist();
+  }
+
   async forget(path: string): Promise<void> {
     const np = toNfc(path);
     const under = (s: string) => s === np || s.startsWith(np + '/');

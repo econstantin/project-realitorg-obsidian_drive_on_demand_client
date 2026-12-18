@@ -1,15 +1,17 @@
 import { errorText } from './util/error-text';
-import { Plugin, Notice, TFile, TFolder, type TAbstractFile, MarkdownView, setIcon } from 'obsidian';
+import { Plugin, Notice, TFile, TFolder, type TAbstractFile, MarkdownView, setIcon, Platform } from 'obsidian';
 import { obsidianHttp } from './http';
-import { genId } from './auth/state';
-import { buildConsentUrl } from './auth/oauth-url';
 import { TokenStore } from './auth/token-store';
 import { ObsidianDriveAuth } from './auth/drive-auth';
+import { AccountBinding } from './auth/account-binding';
 import { ByoCredentialsStore } from './auth/byo-store';
-import { createPkce, parseRedirectLink, PendingAuthStore, DEVICE_REDIRECT } from './auth/device-oauth';
+import { DesktopGoogleConnect } from './auth/desktop-connect';
+import { BrokerGoogleConnect, refreshBrokerToken, validateBrokerConfig, type BrokerConfig } from './auth/broker-connect';
+import { deviceLocalAdapter, getDeviceId } from './auth/device-storage';
+import { DRIVE_SCOPE } from './auth/drive-permissions';
 import { ConnectModal } from './panel/connect-modal';
-import { exchangeCodeForTokens, type AppCredentials } from './auth/google-oauth';
-import { PluginDataStore, keyedAdapter } from './plugin-data';
+import { type AppCredentials } from './auth/google-oauth';
+import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions, bindOperationalDevice } from './plugin-data';
 import { DriveClient } from './drive/drive-client';
 import { MirrorIndex } from './mirror/mirror-index';
 import { ObsidianVaultOps } from './mirror/vault-ops';
@@ -23,18 +25,20 @@ import { FolderPickerModal } from './panel/folder-picker-modal';
 import { confirmModal } from './panel/confirm-modal';
 import type { WorkingRoot } from './panel/working-root';
 import { SelectiveSyncState } from './panel/selective-sync-state';
-import { WorkingRootStore } from './panel/working-root';
+import { WorkingRootStore, changeWorkingRoot } from './panel/working-root';
 import { OutboxStore } from './panel/outbox';
-import { SyncScheduler } from './panel/sync-scheduler';
+import { SyncScheduler, normalizeDrivePollSeconds } from './panel/sync-scheduler';
 import { RemoteChangeSync } from './panel/remote-change-sync';
 import { LocalDeleteRelay, RecentRemovals } from './panel/delete-relay';
 import { PathLocks } from './util/path-locks';
 import { isNetworkError } from './util/network-error';
+import { LocalSyncError } from './util/local-sync-error';
 import { toNfc } from './util/nfc';
 import { SyncEngine } from './panel/sync-engine';
 import { PushManager } from './panel/push-manager';
 import { PullManager } from './panel/pull-manager';
 import { CreateManager } from './panel/create-manager';
+import { FolderRootSync } from './panel/folder-root-sync';
 import { DriveOnDemandSettingTab } from './settings-tab';
 import { t, getLang } from './i18n';
 import { ConflictResolver, findConflicts } from './panel/conflicts';
@@ -52,7 +56,6 @@ const DEVICE_CLIENT: AppCredentials = {
   clientId: ['509417959184-okp05kq2j8pug32svjgh2fd4cctpdq77', 'apps.googleusercontent.com'].join('.'),
   clientSecret: reversed('nYZmFyyVh4K4', 'Bf0RgMIcBLXr', 'oE5W-XPSCOG'),
 };
-const SCOPE = 'https://www.googleapis.com/auth/drive';
 
 /** Resolves once the app is in the foreground and online again, plus a short grace delay
  *  (the phone's network takes a moment to come back after waking up). */
@@ -71,7 +74,7 @@ function waitUntilBack(cancel: CancelToken): Promise<void> {
 
 export default class GoogleDriveFodPlugin extends Plugin {
   private auth!: ObsidianDriveAuth;
-  private pendingAuth!: PendingAuthStore;
+  private cancelAuth: () => void = () => undefined;
   private data!: PluginDataStore;
   private index!: MirrorIndex;
   private hydrator!: Hydrator;
@@ -80,10 +83,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
   private syncActionViews = new WeakSet<MarkdownView>();
   /** OAuth connection triggered from the settings (no command). */
   private startAuthFn!: () => void;
-  private openConnectModal!: () => void;
   /** Store + in-memory copy (synchronous access) of the user's BYO credentials. */
   private byoStore!: ByoCredentialsStore;
   private byoConfig: AppCredentials | null = null;
+  private brokerConfig: BrokerConfig | null = null;
+  private brokerConnection!: BrokerGoogleConnect;
   /** Settings tab: re-rendered after connecting to reflect the "connected" state. */
   private settingTab?: DriveOnDemandSettingTab;
   /** Working folder selection (triggered from the settings). */
@@ -94,6 +98,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
   private workingRootId!: () => string;
   /** Full manual sync triggered from the settings ("Sync now"). */
   private refreshAllFn!: (onProgress?: VsProgress, token?: CancelToken, auto?: boolean) => Promise<string>;
+  private freeAttachmentsFn!: (token?: CancelToken) => Promise<number>;
   readonly activity = new ActivityStore();
 
   async onload(): Promise<void> {
@@ -104,18 +109,45 @@ export default class GoogleDriveFodPlugin extends Plugin {
       async (d) => { await this.saveData(d); },
     );
     await this.data.init();
+    try { await bindOperationalDevice(this.data, getDeviceId(this.app), Platform.isDesktop); }
+    catch (error) { new Notice(errorText(error), 20_000); throw error; }
 
-    const tokenStore = new TokenStore(keyedAdapter(this.data, 'rt'));
-    this.byoStore = new ByoCredentialsStore(keyedAdapter(this.data, 'byo'));
+    // Do this before loading any in-memory sync managers or starting their timers.
+    const permissionsReset = await migrateFolderSyncPermissions(this.data);
+    if (permissionsReset) this.app.workspace.onLayoutReady(() => new Notice(t('main.permissionsReset'), 15_000));
+    const legacyStateKept = await quarantineUnboundSyncState(this.data);
+    if (legacyStateKept) this.app.workspace.onLayoutReady(() => new Notice(t('main.accountStateReset'), 12_000));
+    const accountBinding = new AccountBinding(keyedAdapter(this.data, 'accountBinding'), obsidianHttp);
+
+    const tokenStore = new TokenStore(deviceLocalAdapter(this.app, 'rt'));
+    this.byoStore = new ByoCredentialsStore(deviceLocalAdapter(this.app, 'byo'));
     this.byoConfig = await this.byoStore.get();
+    const broker = await deviceLocalAdapter(this.app, 'broker').load();
+    if (typeof broker.url === 'string' && typeof broker.accessKey === 'string') {
+      this.brokerConfig = validateBrokerConfig({ url: broker.url, accessKey: broker.accessKey });
+    }
     this.auth = new ObsidianDriveAuth({
       http: obsidianHttp, store: tokenStore,
       byoCredentials: () => this.byoConfig,
       deviceCredentials: DEVICE_CLIENT,
+      brokerRefresh: async refresh => {
+        if (!this.brokerConfig) throw new Error('NEED_INTERACTIVE_AUTH');
+        return refreshBrokerToken(obsidianHttp, this.brokerConfig, refresh);
+      },
+      requiredScope: DRIVE_SCOPE,
+      validateAccessToken: (token, isCurrent) => accountBinding.verify(token, isCurrent),
+      commitConnection: (token, isCurrent, saveTokens) => accountBinding.verify(token, isCurrent, saveTokens),
     });
-    this.pendingAuth = new PendingAuthStore(keyedAdapter(this.data, 'pendingAuth'));
 
-    this.drive = new DriveClient(obsidianHttp, () => this.auth.getAccessToken(), 'root');
+    const workingRoot = new WorkingRootStore(keyedAdapter(this.data, 'workingRoot'));
+    await workingRoot.load();
+    let changingRoot = false;
+    let localChangeVersion = 0;
+    const browseDrive = new DriveClient(obsidianHttp, () => this.auth.getAccessToken());
+    this.drive = new DriveClient(obsidianHttp, () => this.auth.getAccessToken(), 'root', {
+      syncRoot: () => workingRoot.get()?.id ?? null,
+      scopeIdentity: () => workingRoot.get(),
+    });
     this.index = new MirrorIndex(keyedAdapter(this.data, 'mirror'));
     await this.index.load();
     const pluginCreated = new Set<string>();
@@ -140,9 +172,26 @@ export default class GoogleDriveFodPlugin extends Plugin {
 
     const syncState = new SelectiveSyncState(keyedAdapter(this.data, 'sync'));
     await syncState.load();
-    const workingRoot = new WorkingRootStore(keyedAdapter(this.data, 'workingRoot'));
-    await workingRoot.load();
-    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState);
+    const outbox = new OutboxStore(keyedAdapter(this.data, 'outbox'));
+    await outbox.load();
+    const deleteRelay = new LocalDeleteRelay({
+      index: this.index, state: syncState, drive: this.drive, outbox,
+      adapter: keyedAdapter(this.data, 'pendingDeletes'), rootId: () => workingRoot.rootId(),
+      isPluginRemoval: (p) => pluginRemoved.covers(p),
+      confirmMass: (count) => confirmModal(this.app, t('delete.confirmDrive', { count }), t('delete.confirmButton')),
+      onError: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
+      onDone: () => refreshPanels(),
+      onConflict: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
+    });
+    await deleteRelay.load();
+    const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, {
+      notesOnlyAutomaticDownloads: Platform.isMobile,
+      evictLocalFile: Platform.isMobile ? (path) => vaultOps.evictFile(path) : undefined,
+      canRun: () => !changingRoot && create.pendingRenameCount() === 0,
+      verifyNativeTarget: (id) => this.drive.verifySyncTarget(id),
+      isPendingDelete: (id) => deleteRelay.isPending(id),
+      hasPending: (path) => push.hasPending(path) || locks.busy(path),
+    });
     this.vaultSettings = new VaultSettingsSync(vaultOps, this.drive);
     this.workingRootId = () => workingRoot.rootId();
 
@@ -150,22 +199,29 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // so it stays accessible even when the panel is closed.
     this.workingRootLabelFn = () => workingRoot.get()?.name ?? null;
     const applyWorkingRoot = async (picked: WorkingRoot | null): Promise<void> => {
-      const current = workingRoot.get();
-      if ((picked?.id ?? 'root') === (current?.id ?? 'root')) return; // aucun changement
-      const syncedCount = syncState.allSynced().length;
-      if (syncedCount > 0) {
-        // changing root removes from the vault what came from the old one (kept on Drive)
-        const ok = await confirmModal(this.app, t('picker.switchConfirm', { count: syncedCount }), t('picker.chooseThisFolder'));
-        if (!ok) return;
-        try {
-          await engine.unsyncAll();
-        } catch (e) {
-          new Notice(t('panel.errorSync', { error: errorText(e) }));
-          return;
-        }
-      }
-      if (picked) await workingRoot.set(picked.id, picked.name);
-      else await workingRoot.reset();
+      if (!picked || picked.id === 'root') { new Notice(t('panel.chooseFolderFirst')); return; }
+      if (changingRoot) return;
+      if (create.pendingRenameCount()) { new Notice(t('picker.pendingRenames')); return; }
+      if (this.checking) { new Notice(t('activity.alreadyRunning')); return; }
+      changingRoot = true;
+      try {
+        const syncedCount = syncState.allSynced().length;
+        const changed = await changeWorkingRoot(workingRoot, picked, {
+          syncedCount,
+          confirm: () => confirmModal(this.app, t('picker.switchConfirm', { count: syncedCount }), t('picker.chooseThisFolder')),
+          cleanup: async () => {
+            await scheduler.whenIdle(); await remoteSync.whenIdle();
+            await rootSync.whenIdle(); await create.whenIdle(); await engine.whenIdle();
+            if (create.pendingRenameCount()) throw new Error(t('picker.pendingRenames'));
+            await deleteRelay.flush(); await engine.unsyncAll();
+          },
+        });
+        if (!changed) return;
+      } catch (e) {
+        new Notice(t('panel.errorSync', { error: errorText(e) }));
+        return;
+      } finally { changingRoot = false; }
+      void scheduler.tick(true);
       new Notice(picked ? t('panel.workingRootChanged', { name: picked.name }) : t('panel.workingRootReset'));
       model.invalidate(workingRoot.rootId());
       // refresh open panels, if any
@@ -176,7 +232,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       this.settingTab?.refresh();
     };
     this.openPickerFn = () => {
-      new FolderPickerModal(this.app, this.drive, (picked) => void applyWorkingRoot(picked)).open();
+      new FolderPickerModal(this.app, browseDrive, (picked) => void applyWorkingRoot(picked)).open();
     };
 
     const conflictNotice = (path: string, cp: string) =>
@@ -241,8 +297,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       }, 5000),
     );
 
-    const outbox = new OutboxStore(keyedAdapter(this.data, 'outbox'));
-    await outbox.load();
+
 
     const locks = new PathLocks();
     const push = new PushManager({
@@ -259,10 +314,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
       onConflict: conflictNotice,
       onStatus: setStatus,
     });
-    pendingCount = () => push.pendingCount();
+    pendingCount = () => push.pendingCount() + deleteRelay.pendingCount();
     this.registerEvent(this.app.vault.on('modify', (file) => {
+      localChangeVersion++;
       push.onModify(toNfc(file.path));
-      statusStore.update({ pending: push.pendingCount() });
+      statusStore.update({ pending: pendingCount() });
     }));
     this.register(() => push.dispose());
 
@@ -285,6 +341,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // Re-syncs ONE full-sync folder: materializes files/subfolders that appeared on
     // Drive since last time (idempotent: never touches a file already present locally).
     const resyncFolder = async (folderPath: string): Promise<string[]> => {
+      await deleteRelay.flush();
       const entry = this.index.get(folderPath);
       if (!entry?.driveId) return [];
       const name = folderPath.split('/').pop() ?? folderPath;
@@ -293,11 +350,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
         meta: { id: entry.driveId, name, mimeType: entry.mimeType, modifiedTime: entry.modifiedTime ?? '' },
       };
       const plan = await engine.planFolderSync(folderNode);
-      const res = await engine.applyFolderSync(folderNode, plan);
+      const res = await engine.applyFolderSyncAutomatically(folderNode, plan);
       return res.failed;
     };
 
-    // Full sweep (~60 s): applies locally the renames / moves / content
+    // Full sweep (configurable interval): applies locally the renames / moves / content
     // done on Drive for ALL synced files; and materializes NEW files
     // that appeared in a fully synced folder (full-sync).
     this.afterDisconnect = async () => {
@@ -313,17 +370,23 @@ export default class GoogleDriveFodPlugin extends Plugin {
         if (v instanceof DriveTreeView) void v.onRemoteChanges();
       }
     };
+    this.freeAttachmentsFn = async (token) => {
+      try { return await engine.freeAttachments(token); }
+      finally { refreshPanels(); }
+    };
     const remoteSync = new RemoteChangeSync({
+      locks, localChangeVersion: () => localChangeVersion,
+      canRun: () => !changingRoot && workingRoot.isCustom() && create.pendingRenameCount() === 0,
       drive: this.drive, index: this.index, state: syncState, vault: vaultOps, pull,
       rootId: () => workingRoot.rootId(),
       adapter: keyedAdapter(this.data, 'scheduler'),
       onRename: (o, n) => console.debug('[gdrive-fod] remote rename', o, '→', n),
       resyncFullFolder: async (folderPath) => {
-        try { await resyncFolder(folderPath); }
-        catch (e) { console.error('[gdrive-fod] folder re-sync (new file)', folderPath, e); }
+        const failed = await resyncFolder(folderPath);
+        if (failed.length > 0) throw new LocalSyncError(`${t('activity.downloadFailed')}: ${failed.join(', ')}`);
       },
       onRemoteChanges: refreshPanels,
-      hasPendingPush: (p) => outbox.all().some((q) => q === p || q.startsWith(p + '/')),
+      hasPendingPush: (p) => push.hasPending(p),
       confirmMassDelete: (count) =>
         confirmModal(this.app, t('delete.confirmLocal', { count }), t('delete.confirmButton')),
       localFiles: () => this.app.vault.getFiles().map((f) => ({ path: toNfc(f.path), size: f.stat.size })),
@@ -332,16 +395,22 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await remoteSync.load();
 
     const scheduler = new SyncScheduler({
-      pull, push,
+      pull, push, flushDeletes: async () => { await create.flushRenames(); await deleteRelay.flush(); },
       getOpenPaths,
       isSynced: (p) => syncState.isSynced(p),
-      isOnline: () => online,
+      isOnline: () => online && !changingRoot && workingRoot.isCustom(),
       intervalMs: 5000,
-      fullScan: () => remoteSync.scan(),
-      fullScanEvery: 12, // ~60 s
+      fullScan: async () => {
+        let issue: Error | undefined;
+        try { await remoteSync.scan(); } catch (error) { if (isNetworkError(error)) throw error; issue = error instanceof Error ? error : new LocalSyncError(errorText(error)); }
+        await rootSync.sync();
+        refreshPanels();
+        if (issue) throw issue;
+      },
+      fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTick: (err) => {
-        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: undefined, authNeeded: false, pending: push.pendingCount() });
+        if (err === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: pendingCount() });
         else reportFailure(err);
       },
     });
@@ -357,7 +426,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
         void scheduler.tick(true);
       }
     });
-    this.app.workspace.onLayoutReady(() => scheduler.start());
 
     // Conflicts: "(conflit …)" copies left next to the notes, to be resolved from the app.
     const listConflicts = () => findConflicts(this.app.vault.getFiles().map((f) => toNfc(f.path)));
@@ -424,30 +492,36 @@ export default class GoogleDriveFodPlugin extends Plugin {
     );
 
     // Local deletion of a tracked item → Drive trash (never the plugin's own).
-    const deleteRelay = new LocalDeleteRelay({
-      index: this.index, state: syncState, drive: this.drive, outbox,
-      isPluginRemoval: (p) => pluginRemoved.covers(p),
-      confirmMass: (count) => confirmModal(this.app, t('delete.confirmDrive', { count }), t('delete.confirmButton')),
-      onError: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
-      onDone: refreshPanels,
-    });
+
 
     const create = new CreateManager({
+      adapter: keyedAdapter(this.data, 'pendingRenames'), outbox,
       index: this.index, drive: this.drive, vault: vaultOps, state: syncState,
       wasPluginCreated: (p) => pluginCreated.delete(p),
       rootId: () => workingRoot.rootId(),
-      autoUpload: () => this.isAutoUpload(),
+      autoUpload: () => !changingRoot && workingRoot.isCustom(),
     });
+    await create.load();
+    const rootSync = new FolderRootSync({ root: () => changingRoot ? null : workingRoot.get(), drive: this.drive, engine, create, vault: vaultOps });
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.vault.on('create', (file) => {
+          localChangeVersion++;
+          if (changingRoot || !workingRoot.isCustom()) return;
           void create.handleCreate(toNfc(file.path), file instanceof TFolder).catch((e) => new Notice(t('main.createError', { error: errorText(e) })));
         }),
       );
-      this.registerEvent(this.app.vault.on('delete', (file) => deleteRelay.onDelete(toNfc(file.path))));
+      this.registerEvent(this.app.vault.on('delete', (file) => {
+        localChangeVersion++;
+        if (changingRoot || !workingRoot.isCustom()) return;
+        deleteRelay.onDelete(toNfc(file.path));
+        statusStore.update({ pending: pendingCount() });
+      }));
       // Local move / rename (dragging a file into a synced folder, etc.)
       this.registerEvent(
         this.app.vault.on('rename', (file, oldPath) => {
+          localChangeVersion++;
+          if (changingRoot || !workingRoot.isCustom()) return;
           if (pluginMoved.delete(toNfc(file.path))) return;
           void this.handleLocalRename(create, file, oldPath).catch((e) => new Notice(t('main.createError', { error: errorText(e) })));
         }),
@@ -488,57 +562,67 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // runs immediately and must find the view already registered.
     this.app.workspace.onLayoutReady(() => void this.placePanelOnce());
 
-    // OAuth connection: triggered from the settings tab (no more command).
-    // On-device sign-in (PKCE, loopback address pasted back): built-in client, or the user's own (BYO).
-    // The PKCE pair is prepared ahead: the browser must open synchronously in the tap
-    // handler, or iOS may refuse to open it.
-    let prepared = await createPkce();
-    const signInClient = (): AppCredentials => this.byoConfig ?? DEVICE_CLIENT;
-    const openDeviceConsent = (): void => {
-      const { verifier, challenge } = prepared;
-      const state = genId(16);
-      window.open(buildConsentUrl({
-        clientId: signInClient().clientId, redirectUri: DEVICE_REDIRECT, scope: SCOPE, state, codeChallenge: challenge,
-        language: getLang(), // Google's pages in the same language as Obsidian
-      }), '_blank');
-      void this.pendingAuth.set({ state, verifier });
-      void createPkce().then((next) => { prepared = next; });
+    // Both flows preserve the existing account/token commit transaction.
+    let activeConnection: DesktopGoogleConnect | undefined;
+    let connectModal: ConnectModal | undefined;
+    this.cancelAuth = () => {
+      activeConnection?.cancel(); activeConnection = undefined;
+      void this.brokerConnection?.cancel().catch(error => new Notice(errorText(error)));
+      connectModal?.close(); connectModal = undefined;
     };
-    const completeDeviceAuth = async (link: string): Promise<string | null> => {
-      const r = parseRedirectLink(link);
-      if (!r) return t('connect.notALink');
-      const pending = await this.pendingAuth.get();
-      if (!pending) return t('connect.expired');
-      if (r.state !== pending.state) return t('connect.expired');
-      if ('error' in r) {
-        await this.pendingAuth.clear();
-        return t('connect.refused', { error: r.error });
-      }
-      try {
-        const tokens = await exchangeCodeForTokens(obsidianHttp, r.code, {
-          ...signInClient(), redirectUri: DEVICE_REDIRECT, codeVerifier: pending.verifier,
-        });
-        if (!tokens.refreshToken) return t('main.tokenFetchFailed');
-        await this.auth.setRefresh(tokens.refreshToken, 'device');
-        await this.pendingAuth.clear();
-        setStatus('ok');
-        this.onConnected();
-        return null;
-      } catch (e) {
-        return t('main.claimError', { error: errorText(e) });
-      }
+    // Unloading must preserve a mobile pending transaction for cold-launch return.
+    this.register(() => { activeConnection?.cancel(); this.brokerConnection?.suspend(); });
+    const afterConnection = () => {
+      model.invalidateAll(); model.invalidate(workingRoot.rootId());
+      this.onConnected();
+      if (workingRoot.isCustom()) void scheduler.tick(true);
+      else this.openPickerFn();
     };
-    this.openConnectModal = () => new ConnectModal(
-      this.app, completeDeviceAuth, openDeviceConsent, () => void this.pendingAuth.clear(),
-    ).open();
-    this.startAuthFn = () => {
-      openDeviceConsent();
-      this.openConnectModal();
-    };
-    // iOS may have closed Obsidian while the user was in the browser: resume the sign-in.
-    this.app.workspace.onLayoutReady(() => {
-      void this.pendingAuth.get().then((p) => { if (p) this.openConnectModal(); });
+    this.brokerConnection = new BrokerGoogleConnect({
+      http: obsidianHttp, config: () => this.brokerConfig,
+      pending: deviceLocalAdapter(this.app, 'broker-pending'), language: getLang(),
+      // Prepare a user-clicked external launch after the asynchronous service request.
+      openBrowser: url => { connectModal?.offerBrowser(url); },
+      save: (tokens, isCurrent) => this.auth.setRefresh(tokens.refreshToken, 'broker', tokens.accessToken, tokens.scope, isCurrent),
     });
+    this.registerObsidianProtocolHandler('drive-on-demand-auth', params => {
+      void this.brokerConnection.complete(params).then(accepted => {
+        if (!accepted) return;
+        connectModal?.succeed(); connectModal = undefined;
+        afterConnection();
+      }).catch(error => {
+        if (connectModal) connectModal.fail(errorText(error));
+        else new Notice(errorText(error), 10_000);
+      });
+    });
+    this.startAuthFn = () => {
+      if (this.brokerConfig) {
+        this.cancelAuth();
+        const modal = new ConnectModal(this.app, () => { void this.brokerConnection.cancel().catch(error => new Notice(errorText(error))); });
+        connectModal = modal; modal.open();
+        void this.brokerConnection.start().catch(error => modal.fail(errorText(error)));
+        return;
+      }
+      if (!Platform.isDesktop) { new Notice(t('connect.mobileSetup'), 10_000); return; }
+      this.cancelAuth();
+      const connection = new DesktopGoogleConnect({
+        http: obsidianHttp, credentials: this.byoConfig ?? DEVICE_CLIENT, language: getLang(),
+        openBrowser: (url) => { window.open(url, '_external'); },
+        save: (tokens, isCurrent) => this.auth.setRefresh(tokens.refreshToken, 'device', tokens.accessToken, tokens.scope, isCurrent),
+      });
+      activeConnection = connection;
+      const modal = new ConnectModal(this.app, () => connection.cancel());
+      connectModal = modal; modal.open();
+      void connection.connect().then(() => {
+        if (activeConnection !== connection) return;
+        modal.succeed();
+        afterConnection();
+      }).catch((error: unknown) => {
+        if (activeConnection === connection) modal.fail(errorText(error));
+      }).finally(() => {
+        if (activeConnection === connection) activeConnection = undefined;
+      });
+    };
 
     // "Repair" (settings and conflict list): reconciles everything with the drive, in one pass.
     // Each step skips what fails and counts it; nothing blocks the rest.
@@ -571,6 +655,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // network gone) pauses it: it resumes where it stopped once the app is back and online,
     // and after a restart too (progress saved in the plugin data).
     this.refreshAllFn = async (onProgress?: VsProgress, token?: CancelToken, auto = false): Promise<string> => {
+      if (!workingRoot.isCustom() || changingRoot) throw new LocalSyncError(t('panel.chooseFolderFirst'));
       if (this.checking) return t('activity.alreadyRunning');
       this.checking = true;
       const cancel = token ?? new CancelToken();
@@ -610,6 +695,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
       setStatus('busy');
       try {
         await resumable(async () => {
+          await create.flushRenames();
+          await deleteRelay.flush();
           await push.flushDebounced();
           await push.pushDirty(); // local changes never sent
           await push.flushPending();
@@ -631,23 +718,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
           onProgress: (done, total, current) => job.progress(done, total, current),
           onIssue: (path, reason) => job.issue(path, reason),
         }));
-        const allFull = syncState.allFullFolders();
-        const topLevelFull = allFull.filter(
-          (p) => !allFull.some((other) => other !== p && p.startsWith(`${other}/`)),
-        );
         const allFailed: string[] = [];
-        for (const folderPath of topLevelFull) {
-          cancel.throwIfCancelled();
-          job.progress(0, 0, folderPath);
-          try {
-            const missed = await resumable(() => resyncFolder(folderPath)); // new items in full folders
-            for (const p of missed) { allFailed.push(p); job.issue(p, t('activity.downloadFailed')); }
-          } catch (e) {
-            if (isCancelledError(e) || isNetworkError(e)) throw e;
-            console.error('[gdrive-fod] folder re-scan failed', folderPath, e);
-            allFailed.push(folderPath);
-            job.issue(folderPath, errorText(e));
-          }
+        try { await resumable(() => rootSync.sync()); } catch (error) {
+          if (isCancelledError(error) || isNetworkError(error)) throw error;
+          allFailed.push(workingRoot.get()?.name ?? 'folder'); job.issue(allFailed[0], errorText(error));
         }
         delete this.data.get().checkProgress; // complete: the next check starts from scratch
         await this.data.persist();
@@ -718,6 +792,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         }
       }),
     );
+    this.app.workspace.onLayoutReady(() => scheduler.start());
   }
 
   /** Local move/rename → Drive. A folder moved INTO a synced area
@@ -776,6 +851,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
 
   /** Disconnects the account (forgets the refresh token). */
   async disconnect(): Promise<void> {
+    this.cancelAuth();
     await this.auth.disconnect();
     await this.afterDisconnect();
   }
@@ -821,20 +897,73 @@ export default class GoogleDriveFodPlugin extends Plugin {
     return this.byoConfig;
   }
 
+  getBrokerConfig(): BrokerConfig | null { return this.brokerConfig; }
+
+  async setBrokerConfig(config: BrokerConfig | null): Promise<void> {
+    const checked = config ? validateBrokerConfig(config) : null;
+    this.cancelAuth();
+    await this.brokerConnection.cancel();
+    await this.auth.disconnect();
+    await deviceLocalAdapter(this.app, 'broker').save(checked ? { ...checked } : {});
+    this.brokerConfig = checked;
+    await this.afterDisconnect();
+  }
+
+  hasLegacyDesktopCredentials(): boolean {
+    return Platform.isDesktop && Boolean((this.data.get().rt as Record<string, unknown> | undefined)?.rt);
+  }
+
+  /** Explicit, local upgrade only. Mobile never imports credentials from vault files. */
+  async importLegacyDesktopCredentials(): Promise<void> {
+    if (!this.hasLegacyDesktopCredentials()) return;
+    this.cancelAuth();
+    if (await this.auth.isConnected()) throw new Error('Disconnect this device before importing legacy desktop credentials.');
+    await this.auth.disconnect();
+    const blob = this.data.get();
+    const tokens = deviceLocalAdapter(this.app, 'rt');
+    const byo = deviceLocalAdapter(this.app, 'byo');
+    const oldTokens = await tokens.load(); const oldByo = await byo.load();
+    const previous = { rt: blob.rt, byo: blob.byo, pendingAuth: blob.pendingAuth };
+    const previousConfig = this.byoConfig;
+    await this.auth.importStoredSession(async isCurrent => {
+      try {
+        await byo.save({ ...(blob.byo as Record<string, unknown> | undefined ?? {}) });
+        await tokens.save({ ...(blob.rt as Record<string, unknown>) });
+        this.byoConfig = await this.byoStore.get();
+        if (!isCurrent()) throw new Error('Authorization cancelled');
+        delete blob.rt; delete blob.byo; delete blob.pendingAuth;
+        await this.data.persist();
+        if (!isCurrent()) throw new Error('Authorization cancelled');
+      } catch (error) {
+        for (const key of ['rt', 'byo', 'pendingAuth'] as const) {
+          if (previous[key] === undefined) delete blob[key]; else blob[key] = previous[key];
+        }
+        this.byoConfig = previousConfig;
+        await tokens.save(oldTokens); await byo.save(oldByo);
+        // Restore the file if cancellation happened while its save was settling.
+        await this.data.persist();
+        throw error;
+      }
+    });
+    this.settingTab?.refresh();
+  }
+
   /** Saves BYO credentials. Switching Google project → the old session is forgotten
    *  (refresh token of the old project became invalid): reconnection required. */
   async setByoConfig(creds: AppCredentials): Promise<void> {
+    this.cancelAuth();
+    await this.auth.disconnect();
     await this.byoStore.set(creds);
     this.byoConfig = await this.byoStore.get();
-    await this.auth.disconnect();
     await this.afterDisconnect();
   }
 
   /** Switches back to the built-in client (forgets the BYO credentials + the session). */
   async clearByoConfig(): Promise<void> {
+    this.cancelAuth();
+    await this.auth.disconnect();
     await this.byoStore.clear();
     this.byoConfig = null;
-    await this.auth.disconnect();
     await this.afterDisconnect();
   }
 
@@ -844,16 +973,33 @@ export default class GoogleDriveFodPlugin extends Plugin {
     return this.activateDriveView();
   }
 
-  /** Automatic upload of files created in a folder present on the drive (enabled by default). */
+  /** Uploads outside selected sync locations require explicit opt-in. */
   isAutoUpload(): boolean {
     const prefs = this.data.get().prefs as { autoUpload?: boolean } | undefined;
-    return prefs?.autoUpload !== false;
+    return prefs?.autoUpload === true;
   }
 
   async setAutoUpload(on: boolean): Promise<void> {
     const blob = this.data.get();
     blob.prefs = { ...(blob.prefs as object | undefined), autoUpload: on };
     await this.data.persist();
+  }
+
+  getDrivePollingIntervalSeconds(): number {
+    const prefs = this.data.get().prefs as { drivePollingSeconds?: unknown } | undefined;
+    return normalizeDrivePollSeconds(prefs?.drivePollingSeconds);
+  }
+
+  async setDrivePollingIntervalSeconds(seconds: number): Promise<void> {
+    const blob = this.data.get();
+    blob.prefs = { ...(blob.prefs as object | undefined), drivePollingSeconds: normalizeDrivePollSeconds(seconds) };
+    await this.data.persist();
+  }
+
+  /** Mobile storage cleanup is always explicit and keeps the Drive originals. */
+  freeMobileAttachments(token?: CancelToken): Promise<number> {
+    if (!Platform.isMobile) return Promise.reject(new LocalSyncError('Attachment cleanup is only available on mobile.'));
+    return this.freeAttachmentsFn(token);
   }
 
   /** Full sync repair; returns the summary to display. */

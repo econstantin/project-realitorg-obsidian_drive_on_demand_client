@@ -18,17 +18,20 @@ export interface TokenSet {
   accessToken: string;
   refreshToken: string;
   expiresIn: number;
+  scope?: string;
 }
 
 export interface AccessTokenResult {
   accessToken: string;
   expiresIn: number;
+  scope?: string;
 }
 
 interface GoogleTokenResponse {
   access_token?: string;
   refresh_token?: string;
   expires_in?: number;
+  scope?: string;
   error?: string;
   error_description?: string;
 }
@@ -73,6 +76,7 @@ export async function exchangeCodeForTokens(
     accessToken: j.access_token ?? '',
     refreshToken: j.refresh_token ?? '',
     expiresIn: j.expires_in ?? 0,
+    scope: j.scope,
   };
 }
 
@@ -88,5 +92,5 @@ export async function refreshAccessToken(
     client_id: creds.clientId,
     client_secret: creds.clientSecret,
   });
-  return { accessToken: j.access_token ?? '', expiresIn: j.expires_in ?? 0 };
+  return { accessToken: j.access_token ?? '', expiresIn: j.expires_in ?? 0, scope: j.scope };
 }

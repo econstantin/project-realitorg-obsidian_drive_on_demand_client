@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CreateManager } from './create-manager';
+import { SyncEngine } from './sync-engine';
+import { Hydrator } from '../mirror/hydrator';
 import { MirrorIndex, type MirrorEntry } from '../mirror/mirror-index';
 import { SelectiveSyncState } from './selective-sync-state';
 import { DriveClient } from '../drive/drive-client';
@@ -19,10 +21,83 @@ function vaultObj(local = 'contenu') {
 const folderEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true });
 
 describe('CreateManager.handleCreate', () => {
+  it('does not upload through metadata left by an unsynced folder', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    const state = new SelectiveSyncState(ad()); await state.load();
+    const drive = driveObj();
+    const vault = vaultObj('private');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const folder = { id: 'DIR', name: 'dir', path: 'dir', isFolder: true };
+    await engine.applyFolderSync(folder, []);
+    await engine.unsyncFolder(folder);
+    expect(index.has('dir')).toBe(false);
+    // Legacy or interrupted cleanup can leave metadata, which is not permission.
+    await index.set('dir', folderEntry('DIR'));
+    expect(state.folderState('dir')).toBe('unchecked');
+    const children = vi.spyOn(drive, 'children').mockResolvedValue([]);
+    const upload = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'PRIVATE' });
+    const cm = new CreateManager({ index, state, drive, vault, rootId: () => 'root', autoUpload: () => false });
+    expect(await cm.handleCreate('dir/private.md', false)).toBe('skipped');
+    expect(children).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('does not treat a selected but untracked existing-file collision as upload permission', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('dir', folderEntry('DIR'));
+    const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFileSynced('dir/existing.md', true);
+    const drive = driveObj();
+    const upload = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'PRIVATE' });
+    const cm = new CreateManager({ index, state, drive, vault: vaultObj(), autoUpload: () => false });
+    expect(await cm.handleCreate('dir/private.md', false)).toBe('skipped');
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('uploads in a partially selected folder with a genuinely tracked selected file', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('dir', folderEntry('DIR'));
+    await index.set('dir/existing.md', { driveId: 'OLD', mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true });
+    const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFileSynced('dir/existing.md', true);
+    const drive = driveObj(); vi.spyOn(drive, 'children').mockResolvedValue([]);
+    const upload = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'NEW' });
+    const cm = new CreateManager({ index, state, drive, vault: vaultObj('selected'), autoUpload: () => false });
+    expect(await cm.handleCreate('dir/new.md', false)).toBe('created');
+    expect(upload).toHaveBeenCalledWith('DIR', 'new.md', 'selected');
+  });
+
+  it('does not bypass an unchecked tracked child through a partially selected parent', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('dir', folderEntry('DIR'));
+    await index.set('dir/private', folderEntry('PRIVATE'));
+    await index.set('dir/selected.md', { driveId: 'SELECTED', mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true });
+    const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFileSynced('dir/selected.md', true);
+    const drive = driveObj();
+    const upload = vi.spyOn(drive, 'createFile');
+    const cm = new CreateManager({ index, state, drive, vault: vaultObj(), autoUpload: () => false });
+    expect(state.folderState('dir')).toBe('partial');
+    expect(await cm.handleCreate('dir/private/note.md', false)).toBe('skipped');
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('explicit broad opt-in permits uploads through an unselected tracked folder', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('dir', folderEntry('DIR'));
+    const state = new SelectiveSyncState(ad()); await state.load();
+    const drive = driveObj(); vi.spyOn(drive, 'children').mockResolvedValue([]);
+    const upload = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'NEW' });
+    const cm = new CreateManager({ index, state, drive, vault: vaultObj('opted in'), autoUpload: () => true });
+    expect(await cm.handleCreate('dir/new.md', false)).toBe('created');
+    expect(upload).toHaveBeenCalledWith('DIR', 'new.md', 'opted in');
+  });
+
   it('creates on Drive a file created under a synced folder', async () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     const createFileSpy = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'NEWFILE', headRevisionId: 'r1' });
     const cm = new CreateManager({ index, drive, vault: vaultObj('# hello'), state });
@@ -87,6 +162,7 @@ describe('CreateManager.handleCreate', () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     const createDriveFolderSpy = vi.spyOn(drive, 'createDriveFolder').mockResolvedValue({ id: 'SUB_DRIVE' });
     const createFileSpy = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'NEWFILE', headRevisionId: 'r1' });
@@ -102,6 +178,7 @@ describe('CreateManager.handleCreate', () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     const createDriveFolderSpy = vi.spyOn(drive, 'createDriveFolder').mockResolvedValue({ id: 'NEWDIR' });
     const cm = new CreateManager({ index, drive, vault: vaultObj(), state });
@@ -127,6 +204,7 @@ describe('CreateManager.handleCreate', () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     const buf = new Uint8Array([1, 2, 3]).buffer;
     const vault = vaultObj();
@@ -144,6 +222,7 @@ describe('CreateManager.handleCreate', () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     vi.spyOn(drive, 'children').mockResolvedValue([{ id: 'EXISTING_SUB', name: 'sub', mimeType: 'application/vnd.google-apps.folder', modifiedTime: 't' }]);
     const createSpy = vi.spyOn(drive, 'createDriveFolder');
@@ -159,6 +238,7 @@ describe('CreateManager.handleCreate', () => {
     const index = new MirrorIndex(ad()); await index.load();
     await index.set('dir', folderEntry('DIR_DRIVE'));
     const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
     const drive = driveObj();
     vi.spyOn(drive, 'children').mockResolvedValue([]);
     const createFileSpy = vi.spyOn(drive, 'createFile').mockResolvedValue({ id: 'NEW', headRevisionId: 'r1' });
@@ -177,7 +257,9 @@ describe('CreateManager.handleCreate', () => {
     await index.set('dir', folderEntry('DIR_DRIVE'));
     await index.set('dir2', folderEntry('DIR2_DRIVE'));
     await index.set('dir/note.md', { driveId: 'FILE', mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true });
-    const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced('dir/note.md', true);
+    const state = new SelectiveSyncState(ad()); await state.load();
+    await state.setFolderFull('dir', [], [], true);
+    await state.setFolderFull('dir2', [], [], true); await state.setFileSynced('dir/note.md', true);
     const drive = driveObj();
     const move = vi.spyOn(drive, 'moveFile').mockResolvedValue(undefined);
     const cm = new CreateManager({ index, drive, vault: vaultObj(), state });
@@ -248,5 +330,53 @@ describe('CreateManager.handleCreate', () => {
     expect(createFileSpy).toHaveBeenCalledWith('FOLDER_DRIVE', 'enfant.md', '# c');
     expect(index.get('dossier')?.driveId).toBe('FOLDER_DRIVE');
     expect(index.get('dossier/enfant.md')?.driveId).toBe('F');
+  });
+});
+
+
+describe('ambiguous Drive identities', () => {
+  it.each([true, false])('refuses duplicate children (folder=%s) without selecting the first ID', async isFolder => {
+    const index = new MirrorIndex(ad()); await index.load();
+    const state = new SelectiveSyncState(ad()); await state.load();
+    const drive = driveObj();
+    vi.spyOn(drive, 'children').mockResolvedValue(['A', 'B'].map(id => ({ id, name: isFolder ? 'dir' : 'note.md',
+      mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/markdown', modifiedTime: 't' })));
+    const create = new CreateManager({ index, state, drive, vault: vaultObj(), rootId: () => 'ROOT', autoUpload: () => true });
+    await expect(create.handleCreate(isFolder ? 'dir' : 'note.md', isFolder)).rejects.toThrow(/ambiguous|duplicate/i);
+    expect(index.paths()).toEqual([]);
+  });
+});
+
+describe('independent devices creating the same path', () => {
+  it.each([false, true])('reports the resulting ambiguity without replacing either device identity (folder=%s)', async isFolder => {
+    let reads = 0; let release!: () => void;
+    const bothRead = new Promise<void>(resolve => { release = resolve; });
+    const remote: { id: string; name: string; mimeType: string; modifiedTime: string }[] = [];
+    const clients = await Promise.all(['A', 'B'].map(async id => {
+      const drive = driveObj();
+      vi.spyOn(drive, 'children').mockImplementation(async parent => {
+        if (reads < 2 && parent === 'ROOT') {
+          if (++reads === 2) release();
+          await bothRead; return []; // both check absence before either creates
+        }
+        return parent === 'ROOT' ? remote : [];
+      });
+      const create = async (_parent: string, name: string) => {
+        remote.push({ id, name, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/markdown', modifiedTime: 't' });
+        return { id };
+      };
+      vi.spyOn(drive, 'createFile').mockImplementation(create);
+      vi.spyOn(drive, 'createDriveFolder').mockImplementation(create);
+      const index = new MirrorIndex(ad()); await index.load();
+      const state = new SelectiveSyncState(ad()); await state.load();
+      return { drive, index, create: new CreateManager({ drive, index, state, vault: vaultObj(id), rootId: () => 'ROOT', autoUpload: () => true }) };
+    }));
+    const path = isFolder ? 'dir' : 'note.md';
+    await Promise.all(clients.map(client => client.create.handleCreate(path, isFolder)));
+    expect(remote.map(file => file.id).sort()).toEqual(['A', 'B']);
+    for (const [i, client] of clients.entries()) {
+      await expect(client.drive.subtree('ROOT')).rejects.toThrow('Ambiguous Drive path');
+      expect(client.index.get(path)?.driveId).toBe(i === 0 ? 'A' : 'B');
+    }
   });
 });

@@ -82,16 +82,20 @@ export class PushManager {
     if (!entry || !this.opts.state.isSynced(path)) return;
     if (isGoogleNative(entry.mimeType)) return; // link to a Google document: nothing to push
     if (!isText(entry.mimeType, path)) return this.flushBinary(path, entry);
+    const current = () => this.opts.index.get(path) === entry && this.opts.state.isSynced(path);
     const content = await this.opts.vault.readText(path);
+    if (!current()) return;
     const h = hashContent(content);
-    if (entry.syncedHash === h) return; // no real local change
+    if (entry.syncedHash === h) { await this.opts.outbox?.remove(path); return; } // no real local change
 
     this.opts.onStatus?.('busy');
     try {
       // conflict: has the remote moved since our last sync?
       const remote = await this.opts.drive.getRevision(entry.driveId);
+      if (!current()) return;
       if (entry.headRevisionId && remote.headRevisionId && remote.headRevisionId !== entry.headRevisionId) {
         const remoteContent = await this.opts.drive.readText(entry.driveId);
+        if (!current()) return;
         const rh = hashContent(remoteContent);
         // Real conflict only if the remote CONTENT differs from both what we had
         // synced and what we are pushing: a revision that changes without new content
@@ -100,54 +104,72 @@ export class PushManager {
           const label = (this.opts.now ?? (() => defaultConflictLabel()))();
           const cp = conflictName(path, label);
           await this.opts.vault.writeText(cp, remoteContent);
+          if (!current()) return;
           this.opts.onConflict?.(path, cp);
         }
       }
 
       const newRev = await this.opts.drive.updateText(entry.driveId, content);
+      if (!current()) return;
       await this.opts.index.setSyncedHash(path, h);
+      if (!current()) return;
       if (newRev) await this.opts.index.setRevision(path, newRev);
+      if (!current()) return;
       await this.opts.outbox?.remove(path); // push succeeded → no longer pending
       this.opts.onStatus?.('ok');
     } catch (err) {
       // failure (typically offline) → add to the outbox to retry later,
       // guaranteeing no local change is lost even after a restart.
-      await this.opts.outbox?.add(path);
+      if (current()) await this.opts.outbox?.add(path);
       this.opts.onStatus?.('error');
       throw err;
+    } finally {
+      if (!current()) this.opts.onStatus?.('ok');
     }
   }
 
   /** Binary modified here (annotated PDF, retouched image…): pushed byte for byte. Conflict
    *  if the drive also changed since the last sync (compared by MD5). */
   private async flushBinary(path: string, entry: MirrorEntry): Promise<void> {
+    const current = () => this.opts.index.get(path) === entry && this.opts.state.isSynced(path);
     const local = await this.opts.vault.readBinary(path);
+    if (!current()) return;
     const lm = md5(local);
-    if (entry.md5Checksum === lm) return; // no real local change
+    if (entry.md5Checksum === lm) { await this.opts.outbox?.remove(path); return; } // no real local change
 
     this.opts.onStatus?.('busy');
     try {
       const remote = await this.opts.drive.getRevision(entry.driveId);
+      if (!current()) return;
       if (remote.md5Checksum === lm) {
-        await this.opts.index.setMd5(path, lm); // same content on both sides
+        await this.opts.index.setMd5(path, lm);
+        if (!current()) return; // same content on both sides
         if (remote.headRevisionId) await this.opts.index.setRevision(path, remote.headRevisionId);
       } else {
         if (entry.headRevisionId && remote.headRevisionId && remote.headRevisionId !== entry.headRevisionId
           && remote.md5Checksum !== entry.md5Checksum) {
           const cp = conflictName(path, (this.opts.now ?? (() => defaultConflictLabel()))());
-          await this.opts.vault.writeBinary(cp, await this.opts.drive.readBinary(entry.driveId));
+          const remoteContent = await this.opts.drive.readBinary(entry.driveId);
+          if (!current()) return;
+          await this.opts.vault.writeBinary(cp, remoteContent);
+          if (!current()) return;
           this.opts.onConflict?.(path, cp);
         }
         const up = await this.opts.drive.updateBinary(entry.driveId, local, entry.mimeType);
+        if (!current()) return;
         await this.opts.index.setMd5(path, up.md5Checksum ?? lm);
+        if (!current()) return;
         if (up.headRevisionId) await this.opts.index.setRevision(path, up.headRevisionId);
       }
+      if (!current()) return;
       await this.opts.outbox?.remove(path);
       this.opts.onStatus?.('ok');
     } catch (err) {
-      await this.opts.outbox?.add(path);
+      if (current()) await this.opts.outbox?.add(path);
       this.opts.onStatus?.('error');
       throw err;
+    } finally {
+      if (!current()) this.opts.onStatus?.('ok');
     }
   }
 
@@ -158,8 +180,11 @@ export class PushManager {
     for (const path of this.opts.state.allSynced()) {
       const entry = this.opts.index.get(path);
       // never a non-downloaded file (its local content is not its own) nor one already pending
-      if (!entry || entry.isFolder || !entry.hydrated || !entry.syncedHash || this.hasPending(path)) continue;
-      if (isGoogleNative(entry.mimeType) || !isText(entry.mimeType, path)) continue;
+      if (!entry || entry.isFolder || !entry.hydrated || this.hasPending(path)) continue;
+      if (isGoogleNative(entry.mimeType)) continue;
+      // Text uses its synced hash; binary files use their last synced MD5.
+      const baseline = isText(entry.mimeType, path) ? entry.syncedHash : entry.md5Checksum;
+      if (!baseline) continue;
       try {
         if (!(await this.opts.vault.exists(path))) continue;
         await this.flush(path); // compares the content itself, does nothing if unchanged

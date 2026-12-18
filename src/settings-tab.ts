@@ -1,10 +1,11 @@
 import { errorText } from './util/error-text';
-import { App, PluginSettingTab, Setting, Notice, type ButtonComponent, type SettingDefinitionItem } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, Platform, type ButtonComponent, type SettingDefinitionItem } from 'obsidian';
 import { CancelToken, isCancelledError } from './util/cancel-token';
 import type GoogleDriveFodPlugin from './main';
 import { t } from './i18n';
 import { confirmModal } from './panel/confirm-modal';
 import { renderSignInGuide } from './panel/sign-in-guide';
+import { DRIVE_POLL_SECONDS } from './panel/sync-scheduler';
 
 type Mode = 'default' | 'self-hosted';
 
@@ -37,6 +38,8 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
   private chosenMode: Mode = 'default';
   private enteredClientId = '';
   private enteredClientSecret = '';
+  private enteredBrokerUrl = '';
+  private enteredBrokerKey = '';
 
   constructor(app: App, private plugin: GoogleDriveFodPlugin) {
     super(app, plugin);
@@ -117,6 +120,8 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
     this.chosenMode = byo ? 'self-hosted' : 'default';
     this.enteredClientId = byo?.clientId ?? '';
     this.enteredClientSecret = '';
+    this.enteredBrokerUrl = this.plugin.getBrokerConfig()?.url ?? '';
+    this.enteredBrokerKey = '';
   }
 
   /** Re-evaluates the displayed rows (mode, save bar) without redrawing everything. */
@@ -175,6 +180,40 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
         },
       },
       {
+        name: t('settings.legacyImport'),
+        desc: t('settings.legacyImportDesc'),
+        visible: () => this.plugin.hasLegacyDesktopCredentials(),
+        build: setting => {
+          setting.addButton(button => button.setButtonText(t('settings.legacyImport')).onClick(() => {
+            void this.plugin.importLegacyDesktopCredentials().then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
+        },
+      },
+      {
+        name: t('settings.brokerUrl'),
+        desc: t('settings.brokerDesc'),
+        build: setting => {
+          setting.addText(text => text.setValue(this.enteredBrokerUrl).setPlaceholder('https://…run.app').onChange(value => { this.enteredBrokerUrl = value; }));
+        },
+      },
+      {
+        name: t('settings.brokerKey'),
+        desc: t('settings.brokerKeyDesc'),
+        build: setting => {
+          setting.addText(text => {
+            text.inputEl.type = 'password';
+            text.setPlaceholder(this.plugin.getBrokerConfig() ? '••••••••' : '').onChange(value => { this.enteredBrokerKey = value; });
+          });
+          setting.addButton(button => button.setButtonText(t('settings.save')).onClick(() => {
+            const accessKey = this.enteredBrokerKey.trim() || this.plugin.getBrokerConfig()?.accessKey || '';
+            void this.plugin.setBrokerConfig({ url: this.enteredBrokerUrl, accessKey }).then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
+          if (this.plugin.getBrokerConfig()) setting.addButton(button => button.setButtonText(t('settings.brokerRemove')).onClick(() => {
+            void this.plugin.setBrokerConfig(null).then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
+        },
+      },
+      {
         name: t('settings.syncNowName'),
         desc: t('settings.syncNowDesc'),
         visible: () => this.connected,
@@ -187,11 +226,33 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
         },
       },
       {
-        name: t('settings.autoUploadName'),
-        desc: t('settings.autoUploadDesc'),
+        name: t('settings.mobileDownloads'),
+        desc: t('settings.mobileDownloadsDesc'),
+        visible: () => this.connected && Platform.isMobile,
+        build: setting => this.buildLongAction(
+          setting,
+          t('settings.freeAttachments'),
+          async (_onProgress, token) => t('settings.freeAttachmentsDone', { count: await this.plugin.freeMobileAttachments(token) }),
+          undefined,
+          'panel.error',
+        ),
+      },
+      {
+        name: t('settings.drivePollingName'),
+        desc: t('settings.drivePollingDesc'),
         visible: () => this.connected,
         build: (setting) => {
-          setting.addToggle((tg) => tg.setValue(this.plugin.isAutoUpload()).onChange((v) => void this.plugin.setAutoUpload(v)));
+          setting.addDropdown((dropdown) => {
+            for (const seconds of DRIVE_POLL_SECONDS) {
+              const label = seconds < 60 ? t('settings.pollSeconds', { count: seconds }) : t('settings.pollMinutes', { count: seconds / 60 });
+              dropdown.addOption(String(seconds), label);
+            }
+            dropdown.setValue(String(this.plugin.getDrivePollingIntervalSeconds())).onChange(value => {
+              void this.plugin.setDrivePollingIntervalSeconds(Number(value)).catch(error => {
+                new Notice(t('panel.error', { error: errorText(error) }));
+              });
+            });
+          });
         },
       },
       {
@@ -322,6 +383,7 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
     label: string,
     run: (onProgress: (done: number, total: number) => void, token: CancelToken) => Promise<string>,
     confirmMsg?: string,
+    errorKey = 'settings.vaultError',
   ): void {
     let token: CancelToken | null = null;
     let cancelBtn: ButtonComponent | null = null;
@@ -338,7 +400,7 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
           }, token);
           new Notice(msg);
         } catch (e) {
-          new Notice(isCancelledError(e) ? t('settings.cancelled') : t('settings.vaultError', { error: errorText(e) }));
+          new Notice(isCancelledError(e) ? t('settings.cancelled') : t(errorKey, { error: errorText(e) }));
         } finally {
           token = null;
           b.setDisabled(false).setButtonText(label);

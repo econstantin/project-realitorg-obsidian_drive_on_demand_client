@@ -138,13 +138,33 @@ export class ObsidianVaultOps implements VaultOps {
     if (f) await this.trashFile(f);
   }
 
-  /** Like `remove`, but always to the vault's `.trash`, whatever the deletion preference:
-   *  a deletion coming from Drive remains recoverable locally. */
-  async trashToVault(path: string): Promise<void> {
+  /** Only for a file whose sync baseline and pending edits were checked by the
+   * caller. Eviction must release bytes rather than moving them into `.trash`. */
+  async evictFile(path: string): Promise<void> {
     const p = normalizePath(path);
     assertSafePath(p);
+    const file = this.vault.getAbstractFileByPath(p);
+    if (file && !(file instanceof TFile)) throw new Error(`Cannot evict a folder: ${path}`);
     this.markRemoved?.(p);
-    if (await this.vault.adapter.exists(p)) await this.vault.adapter.trashLocal(p);
+    if (isDotPath(p)) {
+      if (await this.vault.adapter.exists(p)) await this.vault.adapter.remove(p);
+    } else if (file) {
+      // This is verified cache eviction: trashing would keep the bytes on mobile.
+      await this.vault.delete(file);
+    }
+  }
+
+  /** Like `remove`, but always to the vault's `.trash`, whatever the deletion preference:
+   *  a deletion coming from Drive remains recoverable locally. */
+  async trashToVault(path: string, assertSafe?: () => void): Promise<void> {
+    const p = normalizePath(path);
+    assertSafePath(p);
+    const exists = await this.vault.adapter.exists(p);
+    assertSafe?.();
+    if (exists) {
+      this.markRemoved?.(p);
+      await this.vault.adapter.trashLocal(p);
+    }
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {

@@ -11,6 +11,10 @@ import type { PersistAdapter } from '../auth/token-store';
 import type { TreeNode } from './tree-model';
 import type { HttpFn, HttpResponse } from '../http';
 import { setConfigDir } from '../mirror/tree-mirror';
+import { hashContent } from '../util/content-hash';
+import { md5 } from '../util/md5';
+import { PullManager } from './pull-manager';
+import { PathLocks } from '../util/path-locks';
 
 // In Obsidian, the plugin reads this folder from Vault#configDir at load time.
 setConfigDir('.obsidian');
@@ -24,14 +28,15 @@ function fakeVault() {
   const files = new Set<string>();
   const folders = new Set<string>();
   const written: Record<string, string> = {};
+  const binaries = new Map<string, ArrayBuffer>();
   const vault: VaultOps = {
     exists: async (p) => files.has(p) || folders.has(p),
     createFolder: async (p) => { folders.add(p); },
     createStub: async (p) => { files.add(p); },
     writeText: async (p, d) => { files.add(p); written[p] = d; },
-    writeBinary: async (p) => { files.add(p); },
-    readText: async () => '',
-    readBinary: async () => new ArrayBuffer(0),
+    writeBinary: async (p, data) => { files.add(p); binaries.set(p, data); },
+    readText: async (p) => written[p] ?? '',
+    readBinary: async (p) => binaries.get(p) ?? new ArrayBuffer(0),
     remove: async (p) => { files.delete(p); folders.delete(p); },
     isEmptyFolder: (p) => folders.has(p) && ![...files, ...folders].some((x) => x.startsWith(p + '/')),
     rename: async () => {}, listChildren: () => [],
@@ -55,7 +60,297 @@ const node = (path: string, isFolder = false, id = `id:${path}`): TreeNode => ({
   meta: { id, name: path.split('/').pop()!, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/markdown', modifiedTime: 't', headRevisionId: 'r' },
 });
 
+describe('SyncEngine local-file ownership', () => {
+  it.each(['text', 'binary', 'native'])('refuses to adopt an unrelated existing %s file', async (kind) => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const n = node(kind === 'binary' ? 'personal.png' : 'personal.md');
+    if (kind === 'binary') n.meta!.mimeType = 'image/png';
+    if (kind === 'native') n.meta!.mimeType = 'application/vnd.google-apps.document';
+    const localPath = kind === 'native' ? `${n.path}.md` : n.path;
+    files.add(localPath);
+    const writeText = vi.spyOn(vault, 'writeText');
+    const writeBinary = vi.spyOn(vault, 'writeBinary');
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.syncFile(n)).rejects.toThrow('already exists locally');
+    expect(state.isSynced(localPath)).toBe(false);
+    expect(index.has(localPath)).toBe(false);
+    expect(files.has(localPath)).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(writeBinary).not.toHaveBeenCalled();
+  });
+
+  it('reports a local collision during folder sync without marking the file synced', async () => {
+    const { vault, files } = fakeVault(); files.add('dir/personal.md');
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const n = node('dir/personal.md');
+    expect(await eng.applyFolderSync(node('dir', true), [{ ...n.meta!, path: n.path, isFolder: false }]))
+      .toEqual({ failed: [n.path] });
+    expect(state.isSynced(n.path)).toBe(false);
+    expect(state.folderState('dir')).not.toBe('checked');
+    expect(files.has(n.path)).toBe(true);
+  });
+
+  it('does not replace tracking for a different Drive item at the same path', async () => {
+    const { vault, files } = fakeVault(); files.add('personal.md');
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const old: MirrorEntry = { driveId: 'OLD', mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true };
+    await index.set('personal.md', old);
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.syncFile(node('personal.md'))).rejects.toThrow('already exists locally');
+    expect(index.get('personal.md')).toEqual(old);
+    expect(state.isSynced('personal.md')).toBe(false);
+  });
+});
+
+describe('SyncEngine cancellation preserves local changes', () => {
+  it.each(['text', 'binary', 'pending'])('keeps %s changes made while a later file is downloading', async (kind) => {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const token = new CancelToken();
+    const firstPath = kind === 'binary' ? 'dir/a.png' : 'dir/a.md';
+    const first = node(firstPath, false, 'A');
+    if (kind === 'binary') first.meta!.mimeType = 'image/png';
+    const second = node('dir/b.md', false, 'B');
+    const remoteBinary = new Uint8Array([1, 2]).buffer;
+    const editedBinary = new Uint8Array([7, 8]).buffer;
+    let pending = false;
+    const drive = driveText('remote');
+    vi.spyOn(drive, 'readBinary').mockResolvedValue(remoteBinary);
+    vi.spyOn(drive, 'readText').mockImplementation(async (id) => {
+      if (id === 'B') {
+        if (kind === 'binary') await vault.writeBinary(firstPath, editedBinary);
+        else if (kind === 'text') await vault.writeText(firstPath, 'local edit');
+        else pending = true;
+        token.cancel();
+      }
+      return 'remote';
+    });
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { hasPending: (p) => pending && p === firstPath });
+    const plan = [first, second].map((n) => ({ ...n.meta!, path: n.path, isFolder: false }));
+    const failure: unknown = await engine.applyFolderSync(node('dir', true), plan, token).catch((error: unknown) => error);
+    expect(files.has(firstPath)).toBe(true);
+    expect(state.isSynced(firstPath)).toBe(true);
+    expect(index.get(firstPath)?.driveId).toBe('A');
+    if (kind === 'binary') expect(await vault.readBinary(firstPath)).toEqual(editedBinary);
+    else expect(written[firstPath]).toBe(kind === 'text' ? 'local edit' : 'remote');
+    expect(files.has('dir/b.md')).toBe(false);
+    expect(state.isSynced('dir/b.md')).toBe(false);
+    expect(index.has('dir/b.md')).toBe(false);
+    expect(state.folderState('dir')).toBe('partial');
+    expect(state.isUnderFullFolder('dir')).toBe(false);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/Cancelled.*kept/);
+  });
+});
+
+describe('SyncEngine active transfer safety', () => {
+  it('refuses working-root cleanup while a pull is active on a selected path', async () => {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    await vault.writeText('n.md', 'base');
+    await index.set('n.md', { driveId: 'OLD_SHARED_ID', mimeType: 'text/plain', isFolder: false,
+      hydrated: true, pinned: true, headRevisionId: 'r1', syncedHash: hashContent('base') });
+    await state.setFileSynced('n.md', true);
+    const locks = new PathLocks();
+    let release!: (content: string) => void;
+    let started!: () => void;
+    const downloading = new Promise<void>((resolve) => { started = resolve; });
+    const drive = driveText('base');
+    vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r2' });
+    vi.spyOn(drive, 'readText').mockImplementation(async () => {
+      started(); return new Promise<string>((resolve) => { release = resolve; });
+    });
+    const pull = new PullManager({ index, state, vault, drive, locks });
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { hasPending: (p) => locks.busy(p) });
+    const refreshing = pull.refreshFile('n.md'); await downloading;
+    await expect(engine.unsyncAll()).rejects.toThrow('Cannot free');
+    expect(files.has('n.md')).toBe(true);
+    expect(written['n.md']).toBe('base');
+    expect(index.get('n.md')?.driveId).toBe('OLD_SHARED_ID');
+    release('remote'); await refreshing; await Promise.resolve();
+    await engine.unsyncAll();
+    expect(files.has('n.md')).toBe(false);
+  });
+});
+
+describe('SyncEngine safe eviction', () => {
+  it.each(['file', 'folder', 'all'])('refuses %s eviction before deleting any dirty or pending files', async (operation) => {
+    for (const problem of ['text', 'binary', 'pending', 'untracked', 'baseline', 'native']) {
+      const { vault, files } = fakeVault();
+      const index = new MirrorIndex(adapters()); await index.load();
+      const state = new SelectiveSyncState(adapters()); await state.load();
+      const clean = 'dir/a.md';
+      const target = problem === 'binary' ? 'dir/z.png' : 'dir/z.md';
+      await vault.writeText(clean, 'base');
+      await index.set(clean, { driveId: 'A', mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent('base') });
+      const mimeType = problem === 'binary' ? 'image/png' : problem === 'native' ? 'application/vnd.google-apps.document' : 'text/plain';
+      const content = ['text', 'binary', 'native'].includes(problem) ? 'local edit' : 'base';
+      if (problem === 'binary') await vault.writeBinary(target, new TextEncoder().encode(content).buffer);
+      else await vault.writeText(target, content);
+      if (problem !== 'untracked') await index.set(target, {
+        driveId: 'Z', mimeType, isFolder: false, hydrated: true, pinned: true,
+        syncedHash: problem === 'baseline' ? undefined : hashContent('base'),
+        md5Checksum: md5(new TextEncoder().encode('base').buffer),
+      });
+      await state.setFolderFull('dir', [clean, target], [], true);
+      const drive = driveText('base');
+      const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+        { hasPending: (p: string) => problem === 'pending' && p === target });
+      const run = operation === 'file' ? eng.unsyncFile(target) : operation === 'folder' ? eng.unsyncFolder(node('dir', true)) : eng.unsyncAll();
+      await expect(run, `${operation}: ${problem}`).rejects.toThrow('Cannot free');
+      expect(files.has(clean), problem).toBe(true);
+      expect(files.has(target), problem).toBe(true);
+      expect(state.isSynced(clean), problem).toBe(true);
+      expect(state.isSynced(target), problem).toBe(true);
+      expect(state.folderState('dir'), problem).toBe('checked');
+    }
+  });
+
+  it('rechecks later files if local edits arrive after the batch preflight', async () => {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    for (const path of ['dir/a.md', 'dir/z.md']) {
+      await vault.writeText(path, 'base');
+      await index.set(path, { driveId: path, mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent('base') });
+      await state.setFileSynced(path, true);
+    }
+    const remove = vault.remove.bind(vault);
+    vi.spyOn(vault, 'remove').mockImplementation(async (path) => {
+      await remove(path);
+      if (path === 'dir/a.md') await vault.writeText('dir/z.md', 'new edit');
+    });
+    const drive = driveText('base');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(eng.unsyncFolder(node('dir', true))).rejects.toThrow('Cannot free');
+    expect(files.has('dir/z.md')).toBe(true);
+    expect(written['dir/z.md']).toBe('new edit');
+    expect(state.isSynced('dir/z.md')).toBe(true);
+  });
+
+  it.each(['text', 'binary', 'native'])('allows freeing verified clean %s content', async (kind) => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = kind === 'binary' ? 'file.png' : 'file.md';
+    const mimeType = kind === 'binary' ? 'image/png' : kind === 'native' ? 'application/vnd.google-apps.document' : 'text/plain';
+    const content = 'verified';
+    if (kind === 'binary') await vault.writeBinary(path, new TextEncoder().encode(content).buffer);
+    else await vault.writeText(path, content);
+    await index.set(path, { driveId: 'F', mimeType, isFolder: false, hydrated: true, pinned: true,
+      syncedHash: hashContent(content), md5Checksum: md5(new TextEncoder().encode(content).buffer) });
+    await state.setFileSynced(path, true);
+    const drive = driveText(content);
+    await new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state).unsyncFile(path);
+    expect(files.has(path)).toBe(false);
+    expect(state.isSynced(path)).toBe(false);
+    expect(index.has(path)).toBe(false);
+  });
+});
+
 describe('SyncEngine', () => {
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])('retries an incomplete download before marking it synced (folder=%s, binary=%s)', async (folder, binary) => {
+    const { vault, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const buffer = new Uint8Array([1, 2, 3]).buffer;
+    const textRead = vi.spyOn(drive, 'readText').mockRejectedValueOnce(new Error('offline')).mockResolvedValue('remote');
+    const binaryRead = vi.spyOn(drive, 'readBinary').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(buffer);
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    const file = node(binary ? 'dir/file.png' : 'dir/file.md');
+    if (binary) file.meta!.mimeType = 'image/png';
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const run = () => folder
+      ? engine.applyFolderSync(node('dir', true), [{ ...file.meta!, path: file.path, isFolder: false }])
+      : engine.syncFile(file);
+    if (folder) expect(await run()).toEqual({ failed: [file.path] });
+    else await expect(run()).rejects.toThrow('offline');
+    expect(state.isSynced(file.path)).toBe(false);
+    await run();
+    expect(index.get(file.path)?.hydrated).toBe(true);
+    expect(state.isSynced(file.path)).toBe(true);
+    if (binary) {
+      expect(binaryRead).toHaveBeenCalledTimes(2);
+      expect(binaryWrite).toHaveBeenCalledWith(file.path, buffer);
+    } else {
+      expect(textRead).toHaveBeenCalledTimes(2);
+      expect(written[file.path]).toBe('remote');
+    }
+  });
+
+  it.each([false, true])('does not overwrite local edits in an incomplete stub on retry (binary=%s)', async (binary) => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    vi.spyOn(drive, 'readText').mockRejectedValue(new Error('offline'));
+    vi.spyOn(drive, 'readBinary').mockRejectedValue(new Error('offline'));
+    const file = node(binary ? 'file.png' : 'file.md');
+    if (binary) file.meta!.mimeType = 'image/png';
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    await expect(engine.syncFile(file)).rejects.toThrow('offline');
+    vi.spyOn(vault, 'readText').mockResolvedValue('local edit');
+    vi.spyOn(vault, 'readBinary').mockResolvedValue(new Uint8Array([7]).buffer);
+    const textWrite = vi.spyOn(vault, 'writeText');
+    const binaryWrite = vi.spyOn(vault, 'writeBinary');
+    await expect(engine.syncFile(file)).rejects.toThrow('local content');
+    expect(textWrite).not.toHaveBeenCalled();
+    expect(binaryWrite).not.toHaveBeenCalled();
+    expect(state.isSynced(file.path)).toBe(false);
+  });
+
+  it('does not recreate a tombstoned folder through fresh remote descendants in an ancestor sync', async () => {
+    const { vault, folders, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { isPendingDelete: id => id === 'DELETED_FOLDER' });
+    const nodes = [
+      { ...node('root/deleted', true, 'DELETED_FOLDER').meta!, path: 'root/deleted', isFolder: true },
+      { ...node('root/deleted/new', true, 'FRESH_FOLDER').meta!, path: 'root/deleted/new', isFolder: true },
+      { ...node('root/deleted/new/new.md', false, 'FRESH_FILE').meta!, path: 'root/deleted/new/new.md', isFolder: false },
+      { ...node('root/safe.md', false, 'SAFE').meta!, path: 'root/safe.md', isFolder: false },
+    ];
+    const result = await eng.applyFolderSync(node('root', true), nodes);
+    expect(folders.has('root/deleted')).toBe(false);
+    expect(folders.has('root/deleted/new')).toBe(false);
+    expect(files.has('root/deleted/new/new.md')).toBe(false);
+    expect(index.has('root/deleted/new')).toBe(false);
+    expect(index.has('root/deleted/new/new.md')).toBe(false);
+    expect(state.isSynced('root/deleted/new/new.md')).toBe(false);
+    expect(state.folderState('root')).not.toBe('checked');
+    expect(result.failed).toContain('root/deleted');
+    expect(files.has('root/safe.md')).toBe(true);
+  });
+
+  it('does not recreate an item whose Drive deletion is still pending', async () => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const eng = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { isPendingDelete: () => true });
+    await expect(eng.syncFile(node('deleted.md'))).rejects.toThrow('Deletion is pending');
+    expect(files.has('deleted.md')).toBe(false);
+    expect(state.isSynced('deleted.md')).toBe(false);
+  });
+
   it('syncFile materializes + hydrates + marks as synchronized', async () => {
     const { vault, folders, written } = fakeVault();
     const index = new MirrorIndex(adapters()); await index.load();
@@ -203,7 +498,8 @@ describe('SyncEngine', () => {
     const state = new SelectiveSyncState(adapters()); await state.load();
     const hydrator = new Hydrator(vault, index, driveText('DEPUIS DRIVE'));
     const eng = new SyncEngine(vault, index, hydrator, driveText('DEPUIS DRIVE'), state);
-    await eng.syncFile(node('personal.md'));
+    await expect(eng.syncFile(node('personal.md'))).rejects.toThrow('already exists locally');
+    expect(state.isSynced('personal.md')).toBe(false);
     expect(written['personal.md']).toBeUndefined(); // Drive content NOT written on top
   });
 
@@ -338,7 +634,8 @@ describe('SyncEngine', () => {
     const dirNode = node('dir', true, 'dir-id');
     const plan = await eng.planFolderSync(dirNode);
     // a.md is already present/synchronized from a previous attempt
-    await eng.syncFile({ ...node('dir/a.md'), id: 'f1' });
+    const previous = node('dir/a.md', false, 'f1');
+    await eng.syncFile(previous);
     expect(state.fileState('dir/a.md')).toBe('checked');
     // 2nd attempt: cancelled right after materializing b.md (new this time)
     const token = new CancelToken();
@@ -413,9 +710,11 @@ describe('SyncEngine', () => {
     const dirNode = node('dir', true, 'dir-id');
     await eng.syncFile(node('dir/synced.md', false, 'f1'));
     files.add('dir/personal.md'); // user file never synchronized by the plugin
+    await index.set('dir', { driveId: 'DIR', mimeType: 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true });
     await eng.unsyncFolder(dirNode);
     expect(files.has('dir/synced.md')).toBe(false); // removed (was synchronized)
     expect(files.has('dir/personal.md')).toBe(true);    // preserved (never tracked)
+    expect(index.paths().some((p) => p === 'dir' || p.startsWith('dir/'))).toBe(false);
     expect(folders.has('dir')).toBe(true);            // folder kept because not empty
   });
 
@@ -511,4 +810,243 @@ describe('SyncEngine', () => {
     expect(files.has('Mon Rapport.md')).toBe(false);
     expect(state.fileState('Mon Rapport.md')).toBe('unchecked');
   });
+});
+
+describe('SyncEngine root-transition lifecycle', () => {
+  it('verifies native-file root membership before any local content or tracking changes', async () => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const write = vi.spyOn(vault, 'writeText'); const create = vi.spyOn(vault, 'createFolder');
+    const verifyNativeTarget = vi.fn(async () => { throw new Error('outside chosen folder'); });
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { verifyNativeTarget });
+    const native = node('nested/doc', false, 'OUTSIDE'); native.meta!.mimeType = 'application/vnd.google-apps.document';
+    await expect(engine.syncFile(native)).rejects.toThrow('outside chosen folder');
+    expect(verifyNativeTarget).toHaveBeenCalledWith('OUTSIDE'); expect(write).not.toHaveBeenCalled(); expect(create).not.toHaveBeenCalled();
+    expect(index.paths()).toEqual([]); expect(state.allSynced()).toEqual([]);
+  });
+
+  it('drains a delayed native-link write before cleanup and rebinding the same path', async () => {
+    const { vault, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote'); let changing = false;
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { canRun: () => !changing });
+    const native = node('doc', false, 'OLD'); native.meta!.mimeType = 'application/vnd.google-apps.document';
+    let began!: () => void; let release!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const original = vault.writeText.bind(vault);
+    vi.spyOn(vault, 'writeText').mockImplementationOnce(async (path, text) => { began(); await new Promise<void>(resolve => { release = resolve; }); await original(path, text); });
+    const syncing = engine.syncFile(native); await started; changing = true;
+    let drained = false;
+    const transition = (async () => { await engine.whenIdle(); drained = true; await engine.unsyncAll(); changing = false; })();
+    await Promise.resolve(); expect(drained).toBe(false); expect(index.has('doc.md')).toBe(false);
+    release(); await Promise.all([syncing, transition]);
+    expect(index.has('doc.md')).toBe(false);
+    const replacement = node('doc', false, 'NEW'); replacement.meta!.mimeType = 'application/vnd.google-apps.document';
+    await engine.syncFile(replacement);
+    expect(index.get('doc.md')?.driveId).toBe('NEW'); expect(written['doc.md']).toContain('/NEW/edit');
+  });
+
+  it('blocks new manual work during a root change while allowing unsyncAll cleanup', async () => {
+    const { vault } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const subtree = vi.spyOn(drive, 'subtree'); const create = vi.spyOn(vault, 'createFolder'); const write = vi.spyOn(vault, 'writeText'); const remove = vi.spyOn(vault, 'remove');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { canRun: () => false });
+    for (const attempt of [() => engine.syncFile(node('a.md')), () => engine.unsyncFile('a.md'), () => engine.planFolderSync(node('dir', true)),
+      () => engine.applyFolderSync(node('dir', true), []), () => engine.unsyncFolder(node('dir', true))]) {
+      await expect(attempt()).rejects.toThrow('Working folder is changing');
+    }
+    await engine.whenIdle(); await engine.unsyncAll();
+    expect(subtree).not.toHaveBeenCalled(); expect(create).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+    expect(index.paths()).toEqual([]);
+  });
+});
+
+
+describe('attachment cleanup', () => {
+  async function fixture(pending = false) {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const readBinary = vi.spyOn(drive, 'readBinary').mockResolvedValue(new Uint8Array([1, 2]).buffer);
+    const evict = vi.fn((path: string) => vault.remove(path));
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, {
+      notesOnlyAutomaticDownloads: true, evictLocalFile: evict, hasPending: () => pending,
+    });
+    for (const path of ['note.md', 'board.canvas', 'view.base', 'data.txt', 'image.png']) {
+      const file = node(path);
+      file.meta!.mimeType = path.endsWith('.png') ? 'image/png' : 'application/octet-stream';
+      if (path.endsWith('.txt')) file.meta!.mimeType = 'text/plain';
+      await engine.syncFile(file);
+    }
+    return { vault, files, written, index, state, drive, readBinary, engine, evict };
+  }
+
+  it('evicts attachments only, preserves notes and never mutates Drive', async () => {
+    const f = await fixture();
+    const update = vi.spyOn(f.drive, 'updateBinary');
+    expect(await f.engine.freeAttachments()).toBe(2);
+    expect([...f.files].sort()).toEqual(['board.canvas', 'note.md', 'view.base']);
+    expect(f.state.allSynced().sort()).toEqual(['board.canvas', 'note.md', 'view.base']);
+    expect(f.index.has('image.png')).toBe(false);
+    expect(f.evict.mock.calls.map(call => call[0])).toEqual(['data.txt', 'image.png']);
+    expect(update).not.toHaveBeenCalled();
+    await f.engine.syncFileAutomatically(node('data.txt'));
+    expect(f.files.has('data.txt')).toBe(false);
+  });
+
+  it.each(['dirty text', 'dirty binary', 'pending'])('preserves the entire batch when an attachment has %s changes', async kind => {
+    const f = await fixture(kind === 'pending');
+    if (kind === 'dirty text') f.written['data.txt'] = 'local edit';
+    if (kind === 'dirty binary') await f.vault.writeBinary('image.png', new Uint8Array([9]).buffer);
+    await expect(f.engine.freeAttachments()).rejects.toThrow(/Cannot free/);
+    expect(f.evict).not.toHaveBeenCalled();
+    expect(f.files.has('data.txt')).toBe(true);
+    expect(f.files.has('image.png')).toBe(true);
+    expect(f.state.isSynced('image.png')).toBe(true);
+  });
+
+  it('continues refreshing manually downloaded binary attachments', async () => {
+    const f = await fixture();
+    const next = new Uint8Array([3, 4]).buffer;
+    vi.spyOn(f.drive, 'getRevision').mockResolvedValue({ headRevisionId: 'new', md5Checksum: md5(next) });
+    f.readBinary.mockResolvedValue(next);
+    const pull = new PullManager({ vault: f.vault, index: f.index, drive: f.drive, state: f.state });
+    expect(await pull.refreshFile('image.png')).toBe('pulled');
+    expect(await f.vault.readBinary('image.png')).toEqual(next);
+  });
+});
+
+
+describe('Canvas/Base baseline compatibility', () => {
+  it.each(['canvas', 'base'])('keeps an existing MD5-only .%s file syncing without a false conflict', async extension => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = `existing.${extension}`;
+    const original = new TextEncoder().encode('{"original":true}').buffer;
+    const next = new TextEncoder().encode('{"remote":true}').buffer;
+    await vault.writeBinary(path, original);
+    await index.set(path, { driveId: 'existing', mimeType: 'application/octet-stream', isFolder: false,
+      hydrated: true, pinned: true, md5Checksum: md5(original), headRevisionId: 'old' });
+    await state.setFileSynced(path, true);
+    const drive = driveText('unexpected text download');
+    const binaryRead = vi.spyOn(drive, 'readBinary').mockResolvedValue(next);
+    vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'new', md5Checksum: md5(next) });
+    const updateText = vi.spyOn(drive, 'updateText');
+    const updateBinary = vi.spyOn(drive, 'updateBinary');
+    const onConflict = vi.fn();
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const file = node(path, false, 'existing'); file.meta!.mimeType = 'application/octet-stream';
+    await expect(engine.syncFileAutomatically(file)).resolves.toBeUndefined();
+    const pull = new PullManager({ vault, index, drive, state, onConflict });
+    expect(await pull.refreshFile(path)).toBe('pulled');
+    expect(await vault.readBinary(path)).toEqual(next);
+    expect(binaryRead).toHaveBeenCalledTimes(1);
+    expect(onConflict).not.toHaveBeenCalled();
+    expect(updateText).not.toHaveBeenCalled();
+    expect(updateBinary).not.toHaveBeenCalled();
+    expect([...files]).toEqual([path]);
+    expect(index.get(path)?.md5Checksum).toBe(md5(next));
+  });
+});
+
+describe('edits during the final eviction check', () => {
+  it.each(['file', 'bulk', 'folder', 'all'])('preserves text and binary edits during %s cleanup', async operation => {
+    for (const binary of [false, true]) {
+      const { vault, files } = fakeVault();
+      const index = new MirrorIndex(adapters()); await index.load();
+      const state = new SelectiveSyncState(adapters()); await state.load();
+      const path = binary ? 'dir/image.png' : 'dir/data.txt';
+      const base = new TextEncoder().encode('base').buffer;
+      const edit = new TextEncoder().encode('unsynced edit').buffer;
+      if (binary) await vault.writeBinary(path, base); else await vault.writeText(path, 'base');
+      await index.set(path, { driveId: 'file', mimeType: binary ? 'image/png' : 'text/plain', isFolder: false,
+        hydrated: true, pinned: true, syncedHash: hashContent('base'), md5Checksum: md5(base) });
+      await state.setFileSynced(path, true);
+      let pending = false; let reads = 0;
+      const change = () => { if (++reads === (operation === 'file' ? 1 : 2)) pending = true; return pending; };
+      if (binary) {
+        const read = vault.readBinary.bind(vault);
+        vi.spyOn(vault, 'readBinary').mockImplementation(async p => {
+          const snapshot = await read(p);
+          if (change()) await vault.writeBinary(p, edit);
+          return snapshot;
+        });
+      } else {
+        const read = vault.readText.bind(vault);
+        vi.spyOn(vault, 'readText').mockImplementation(async p => {
+          const snapshot = await read(p);
+          if (change()) await vault.writeText(p, 'unsynced edit');
+          return snapshot;
+        });
+      }
+      const evict = vi.fn((p: string) => vault.remove(p));
+      const drive = driveText('base');
+      const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+        { hasPending: () => pending, evictLocalFile: evict });
+      const result = operation === 'file' ? engine.unsyncFile(path) : operation === 'bulk' ? engine.freeAttachments()
+        : operation === 'folder' ? engine.unsyncFolder(node('dir', true)) : engine.unsyncAll();
+      await expect(result).rejects.toThrow('Cannot free');
+      expect(evict).not.toHaveBeenCalled();
+      expect(files.has(path)).toBe(true);
+      expect(state.isSynced(path)).toBe(true);
+      expect(index.has(path)).toBe(true);
+    }
+  });
+
+  it.each(['replace', 'mutate'])('refuses eviction if a baseline changes during its read (%s)', async kind => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = 'data.txt';
+    await vault.writeText(path, 'base');
+    const entry: MirrorEntry = { driveId: 'old', mimeType: 'text/plain', isFolder: false, hydrated: true,
+      pinned: true, syncedHash: hashContent('base') };
+    await index.set(path, entry); await state.setFileSynced(path, true);
+    vi.spyOn(vault, 'readText').mockImplementation(async () => {
+      if (kind === 'replace') await index.set(path, { ...entry, driveId: 'new' });
+      else await index.setRevision(path, 'new-revision');
+      return 'base';
+    });
+    const evict = vi.fn((p: string) => vault.remove(p));
+    const drive = driveText('base');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { evictLocalFile: evict });
+    await expect(engine.unsyncFile(path)).rejects.toThrow('Cannot free');
+    expect(evict).not.toHaveBeenCalled();
+    expect(files.has(path)).toBe(true);
+    expect(state.isSynced(path)).toBe(true);
+  });
+});
+
+
+it('rechecks pending edits between the completed content check and eviction', async () => {
+  const { vault, files, written } = fakeVault();
+  const index = new MirrorIndex(adapters()); await index.load();
+  const state = new SelectiveSyncState(adapters()); await state.load();
+  const path = 'data.txt';
+  await vault.writeText(path, 'base');
+  await index.set(path, { driveId: 'file', mimeType: 'text/plain', isFolder: false, hydrated: true,
+    pinned: true, syncedHash: hashContent('base') });
+  await state.setFileSynced(path, true);
+  let pending = false;
+  vi.spyOn(vault, 'readText').mockImplementation(async () => {
+    // Schedule an edit after the safety check resumes but before its caller resumes.
+    queueMicrotask(() => queueMicrotask(() => { pending = true; written[path] = 'new edit'; }));
+    return 'base';
+  });
+  const evict = vi.fn((p: string) => vault.remove(p));
+  const drive = driveText('base');
+  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+    { hasPending: () => pending, evictLocalFile: evict });
+  await expect(engine.unsyncFile(path)).rejects.toThrow('Cannot free');
+  expect(evict).not.toHaveBeenCalled();
+  expect(files.has(path)).toBe(true);
+  expect(written[path]).toBe('new edit');
+  expect(state.isSynced(path)).toBe(true);
 });

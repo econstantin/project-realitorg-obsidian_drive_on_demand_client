@@ -1,22 +1,65 @@
 # Drive on Demand
 
-**Your Google Drive inside Obsidian, on every device, iPhone and iPad included.**
+**Automatic two-way sync between an Obsidian vault and one Google Drive folder.**
 
-Browse your whole Drive from a side panel, keep only what you need on the device, and edit it: changes go both ways automatically.
-
-**Free for now.** No payment, no account other than Google.
+Choose a working folder once. New files and subfolders added through Drive appear
+in Obsidian, and new vault files are uploaded at the corresponding relative path.
+The vault's configuration and plugin credentials remain excluded from normal sync.
 
 ## Get started
 
-1. **Install**: Settings → Community plugins → Browse → search **Drive on Demand** → Install → Enable.
-2. **Connect**: Settings → Drive on Demand → **Connect my account**, sign in with Google, then copy the address of the page Google sends you to (it starts with `http://127.0.0.1` and does not load) and paste it in the plugin.
-3. **Open the panel**: tap the cloud icon in the ribbon.
-4. **Use it**:
-   - Tap a file to open it. If it is only on the drive, it downloads first.
-   - Long-press (mobile) or right-click (desktop) a file or folder to keep it offline or free up space.
-   - Notes you create in a folder that exists on the drive are uploaded automatically.
+1. Install and enable the custom build in a test vault.
+2. In **Settings → Drive on Demand → Connect my account**, sign in with Google
+   and approve Drive access. The desktop callback returns automatically; no link
+   copying or per-file approval is needed.
+3. Choose a **working folder** in the plugin's folder picker. Use a disposable
+   folder for the first trial. No content transfers occur until a folder is chosen.
+4. Open the Drive panel. Discovery of the chosen folder is recursive, runs on
+   startup/reconnect and periodically (every 15 seconds by default). Change **Drive polling interval**
+   in settings to choose 10, 15, 30, 60, 120 or 300 seconds without reloading. **Sync now** also
+   discovers remote additions and local files whose creation events were missed.
 
-The banner at the top of the panel always tells you where things stand: up to date, changes waiting to be sent, offline, or what to do if something fails.
+The entire vault maps to that working folder, so new local notes (including notes
+at the vault root) upload automatically after it is chosen. Do not use a vault
+containing unrelated private notes. Existing local path collisions are preserved
+and reported instead of being silently adopted or overwritten.
+
+**Permission boundary:** Google grants the `drive` OAuth scope, which is broader
+than one folder. Google does not offer a recursive chosen-folder scope. The plugin
+checks current ancestry before content transfers and mutations, and refuses
+operations outside the chosen root or mutations of the root itself. The picker
+and change tracking read metadata outside that folder as needed. Google cannot
+atomically combine an ancestry check with a later file operation, so another
+client moving an item between those requests remains an API-level race.
+
+No individual authorization is required for new files created through Drive or
+other applications inside the chosen folder. The earlier per-file experiment is
+not used by this build. Direct sign-in requires Obsidian desktop. iOS sign-in uses a personal Cloud Run authentication service and has passed
+a live iPhone trial. See [Cloud Run setup](docs/setup-cloud-run.md).
+This build requires Obsidian 1.9.0 or later. Desktop upgrades offer an explicit
+local credential import; do not copy plugin `data.json` between devices.
+
+## Mobile storage
+
+On iOS and Android, automatic discovery downloads only `.md`, `.canvas` and `.base`
+files, plus small Google document link notes. Other files remain visible in the
+Drive panel without downloading their contents. Tap a file to download and open it,
+or use **Make available offline** on a file or folder to download it explicitly.
+Downloaded attachments continue syncing, and locally created files still upload.
+Opening a note does not automatically fetch its missing attachments.
+
+Desktop keeps downloading all file types automatically. This policy is selected
+from the current device, so using mobile does not change desktop behavior.
+**Sync now** and repair also respect the mobile policy.
+
+Existing mobile files stay on the device until you choose to remove their copies.
+Use **Settings → Drive on Demand → Mobile storage → Free local attachments** to
+remove synced attachments in bulk, or **Free up local space** in a file's details.
+Cleanup refuses files with local changes or pending transfers. On mobile, verified
+synced copies are removed directly instead of moved into the vault trash, releasing
+storage while preserving the Drive originals. Automatic scans do not download
+freed attachments again; tap them to download again when needed. Copies already
+in Obsidian's trash are not removed by this action.
 
 ## Status marks
 
@@ -31,26 +74,48 @@ The banner at the top of the panel always tells you where things stand: up to da
 
 - **Two-way sync**: edits, new files, renames, moves and deletions follow in both directions, PDFs and images included.
 - **Works offline**: changes made without a connection are sent when you are back online.
-- **Never loses data**: deletions go to a trash (Drive's or the vault's). If a file changed on both sides, the drive version is kept aside, and you choose which to keep from the conflicts screen.
+- **Conflict protection**: observed conflicting edits produce a local conflict copy. Every uploaded file revision is also retained in Drive, so simultaneous plugin uploads remain recoverable through Drive's **Manage versions**. Duplicate names stop discovery with an error instead of selecting one identity.
+- **Deletion protection**: remote deletions pause when local files or descendants have unsent edits. Queued local deletions compare the original content baseline and use a conditional per-file metadata update. Changed remote files are preserved and downloaded again. Folder containers remain on Drive, protecting children created during deletion.
 - **Repair**: one tap checks every synced item against the drive and sets everything straight.
 - **Google Docs, Sheets and Slides**: synced as link notes that open the native editor.
-- **Working folder**: use any Drive sub-folder as the root of your vault.
+- **Working folder**: use one chosen Drive folder as the root of your vault, with recursive automatic discovery.
 - **English and French**, following your Obsidian language.
+
+Drive permits at most **200 retained revisions per file**, and those revisions use storage. At that limit an upload may fail and remain pending; review retained versions in Drive before retrying. Retaining revisions does not merge simultaneous edits or guarantee an immediate local conflict copy for a write that races another upload. The concurrency changes still require a live desktop/iPhone trial before using this fork as the main vault's only sync service.
 
 ## Network use and privacy
 
-The plugin talks to Google only:
+File transfers go directly to Google. Authentication has two paths:
 
-- **Google sign-in** (`accounts.google.com`, `oauth2.googleapis.com`), to connect your account and renew your access. Sign-in happens on your device: after allowing access, Google sends your browser to a local address (`http://127.0.0.1…`) that does not load; you paste that address back into the plugin. The settings show these steps, and **Learn more** explains why.
+- **Google sign-in** (`accounts.google.com`, `oauth2.googleapis.com`), to connect your account and renew your access. Sign-in happens on your device: Google returns to a temporary listener bound to `127.0.0.1` on a system-assigned port. The listener verifies the request and closes after the callback, cancellation, or timeout.
 - **Google Drive API** (`googleapis.com`), to list, download and upload the files you choose.
+- **Personal HTTPS authentication service**, only when configured: handles OAuth
+  code exchange and refresh for mobile, using its server-side Web client secret.
+  The service transiently processes tokens; files are not sent to it.
 
-No server of ours is involved: your files, tokens and notes stay between your device and Google. No telemetry, no ads. Details: [Privacy policy](PRIVACY.md).
+Direct desktop authentication needs no service. The optional mobile flow depends
+on the service you configure. No telemetry, no ads. Details: [Privacy policy](PRIVACY.md).
 
 Connections made before 1.11.0 used a sign-in server that is now shut down: reconnect once from the settings.
 
 **Account**: a Google account is required.
 
-**Advanced**: connect your own Google Cloud project (no 100-user cap): [docs/setup-byo.md](docs/setup-byo.md).
+Each vault is linked to one Google account. Disconnecting does not change that owner;
+use the original account to reconnect, or a separate vault for another account.
+When upgrading from a version that did not record the account owner, local notes are
+kept and the old sync metadata is backed up locally. Reconnect and choose the working folder to sync.
+
+**Upgrading from the per-file experiment:** incompatible tokens and virtual-root
+sync metadata are retired before sync starts; recovery metadata and local notes
+are preserved. Reconnect and choose a working folder. The vault remains tied to
+its original Google account.
+
+A Google block can persist even with the correct callback. See
+[connection troubleshooting](docs/setup-byo.md#troubleshoot-a-google-block).
+
+**Advanced**: connect your own Google Cloud project: [docs/setup-byo.md](docs/setup-byo.md).
+
+Future work and evaluation criteria: [enhancement opportunities](docs/enhancement-roadmap.md).
 
 ## Build from source
 

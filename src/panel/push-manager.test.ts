@@ -241,8 +241,56 @@ describe('PushManager', () => {
       vi.spyOn(drive, 'readBinary').mockResolvedValue(bin('drive'));
       const conflicts: string[] = [];
       const pm = new PushManager({ vault, drive, index, state, now: () => 'L', onConflict: (_p, cp) => conflicts.push(cp) });
-      return { pm, index, updateBinary, writes, conflicts };
+      return { pm, index, state, vault, drive, updateBinary, writes, conflicts };
     }
+
+    it('recovers an edited PDF after restart loses its debounce timer', async () => {
+      const t = await setupBin('annotated', { headRevisionId: 'r1', md5Checksum: md5(bin('base')) });
+      t.pm.onModify('doc.pdf');
+      t.pm.dispose(); // A restart loses the in-memory debounce queue.
+      const restarted = new PushManager({ vault: t.vault, drive: t.drive, index: t.index, state: t.state });
+      await restarted.pushDirty();
+      expect(t.updateBinary).toHaveBeenCalledWith('D', bin('annotated'), 'application/pdf');
+      expect(t.index.get('doc.pdf')?.md5Checksum).toBe(md5(bin('annotated')));
+      expect(t.index.get('doc.pdf')?.headRevisionId).toBe('r9');
+    });
+
+    it('startup binary recovery preserves a remote version when both sides changed', async () => {
+      const t = await setupBin('annotated', { headRevisionId: 'r2', md5Checksum: md5(bin('drive')) });
+      await t.pm.pushDirty();
+      expect(t.conflicts).toEqual(['doc (conflit L).pdf']);
+      expect(t.writes).toEqual(['doc (conflit L).pdf']);
+      expect(t.updateBinary).toHaveBeenCalledWith('D', bin('annotated'), 'application/pdf');
+    });
+
+    it('failed startup recovery is persisted and retried from the outbox', async () => {
+      const { OutboxStore } = await import('./outbox');
+      const storage = ad();
+      const outbox = new OutboxStore(storage); await outbox.load();
+      const t = await setupBin('annotated', { headRevisionId: 'r1', md5Checksum: md5(bin('base')) });
+      t.updateBinary.mockRejectedValueOnce(new Error('offline'));
+      const pm = new PushManager({ vault: t.vault, drive: t.drive, index: t.index, state: t.state, outbox });
+      await pm.pushDirty();
+      expect(outbox.all()).toEqual(['doc.pdf']);
+      const restored = new OutboxStore(storage); await restored.load();
+      await new PushManager({ vault: t.vault, drive: t.drive, index: t.index, state: t.state, outbox: restored }).flushPending();
+      expect(t.updateBinary).toHaveBeenCalledTimes(2);
+      expect(restored.all()).toEqual([]);
+    });
+
+    it.each(['unchanged', 'unhydrated', 'missing baseline', 'native', 'pending', 'missing local file'])('startup recovery skips a binary that is %s', async (reason) => {
+      const t = await setupBin(reason === 'unchanged' ? 'base' : 'annotated', { headRevisionId: 'r1' });
+      const e = t.index.get('doc.pdf')!;
+      if (reason === 'unhydrated') await t.index.set('doc.pdf', { ...e, hydrated: false });
+      if (reason === 'missing baseline') await t.index.set('doc.pdf', { ...e, md5Checksum: undefined });
+      if (reason === 'native') await t.index.set('doc.pdf', { ...e, mimeType: 'application/vnd.google-apps.document' });
+      if (reason === 'pending') t.pm.onModify('doc.pdf');
+      if (reason === 'missing local file') vi.spyOn(t.vault, 'exists').mockResolvedValue(false);
+      await t.pm.pushDirty();
+      expect(t.updateBinary).not.toHaveBeenCalled();
+      expect(t.writes).toEqual([]);
+      t.pm.dispose();
+    });
 
     it('PDF modified here, drive unchanged: pushed byte for byte', async () => {
       const t = await setupBin('annotated', { headRevisionId: 'r1', md5Checksum: md5(bin('base')) });
@@ -266,5 +314,41 @@ describe('PushManager', () => {
       expect(t.writes).toEqual(['doc (conflit L).pdf']);
       expect(t.updateBinary).toHaveBeenCalled();
     });
+  });
+});
+
+describe('independent devices interleaving writes', () => {
+  it.each(['text', 'binary'])('retains both %s revisions when both devices read the same predecessor', async kind => {
+    const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+    let reads = 0; let release!: () => void;
+    const bothRead = new Promise<void>(resolve => { release = resolve; });
+    const versions: { content: string; retained: boolean }[] = [];
+    const http: HttpFn = async request => {
+      let data: object;
+      if (request.method === 'PATCH') {
+        const content = typeof request.body === 'string' ? request.body : new TextDecoder().decode(request.body);
+        versions.push({ content, retained: new URL(request.url).searchParams.get('keepRevisionForever') === 'true' });
+        data = { headRevisionId: `r${versions.length}`, md5Checksum: md5(bytes(content)) };
+      } else {
+        if (++reads === 2) release();
+        await bothRead; // both clients see r0 before either can upload
+        data = { headRevisionId: 'r0', md5Checksum: md5(bytes('base')) };
+      }
+      return { status: 200, text: JSON.stringify(data), json: <T>() => data as T };
+    };
+    const clients = await Promise.all(['alpha', 'beta'].map(async content => {
+      const index = new MirrorIndex(ad()); await index.load();
+      const path = kind === 'text' ? 'n.md' : 'n.pdf';
+      await index.set(path, ENTRY({ headRevisionId: 'r0', syncedHash: hashContent('base'),
+        mimeType: kind === 'text' ? 'text/markdown' : 'application/pdf', md5Checksum: md5(bytes('base')) }));
+      const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced(path, true);
+      const vault = { ...vaultReturning(content), readBinary: async () => bytes(content) };
+      return { path, index, push: new PushManager({ vault, drive: new DriveClient(http, async () => 'AT'), index, state }) };
+    }));
+    await Promise.all(clients.map(client => client.push.flush(client.path)));
+    // A last-writer-wins head is unavoidable without a verified media CAS. The
+    // losing upload remains a durable revision, rather than purgeable history.
+    expect(versions.filter(version => version.retained).map(version => version.content).sort()).toEqual(['alpha', 'beta']);
+    expect(new Set(clients.map(client => client.index.get(client.path)?.headRevisionId)).size).toBe(2);
   });
 });

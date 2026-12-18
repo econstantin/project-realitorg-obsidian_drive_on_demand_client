@@ -6,7 +6,7 @@ import { hashContent } from '../util/content-hash';
 import { md5 } from '../util/md5';
 import { untrackPaths } from '../mirror/reindex';
 import { isText, type Hydrator } from '../mirror/hydrator';
-import { DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
 import type { TreeNode } from './tree-model';
 import type { CancelToken } from '../util/cancel-token';
@@ -231,6 +231,7 @@ export class SyncEngine {
     token?: CancelToken,
     onFileDone?: (path: string) => void,
   ): Promise<{ failed: string[] }> {
+    assertUniqueDrivePaths(nodes);
     if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
     // Exclude the entire deleted subtree, including children created remotely after

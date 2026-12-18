@@ -78,7 +78,11 @@ export class CreateManager {
   private async childId(parentDriveId: string, name: string, wantFolder: boolean): Promise<string | undefined> {
     const kids = await this.opts.drive.children(parentDriveId);
     const target = toNfc(name);
-    return kids.find((k) => toNfc(k.name) === target && isDriveFolder(k.mimeType) === wantFolder)?.id;
+    const matches = kids.filter(k => toNfc(k.name).toLowerCase() === target.toLowerCase());
+    if (matches.length > 1 || matches.some(k => isDriveFolder(k.mimeType) !== wantFolder)) {
+      throw new Error(`Ambiguous Drive path: ${name}. Rename the duplicate items in Drive; local and remote contents are preserved.`);
+    }
+    return matches[0]?.id;
   }
 
   /** Current selection, not cached Drive metadata, grants automatic-upload permission. */

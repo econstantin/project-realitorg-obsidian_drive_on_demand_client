@@ -111,7 +111,7 @@ export interface RemoteChangeSyncOptions {
  *     folders not synced yet too; moved out of the working root → like a deletion;
  *   - content modified → pulled;
  *   - deleted, trashed or no longer accessible → vault `.trash`, unless
- *     local changes were not pushed yet (the file is then only forgotten).
+ *     local changes were not pushed yet (deletion is deferred as a conflict).
  *  Only downloads new Drive files under a fully synced folder.
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
@@ -420,13 +420,14 @@ export class RemoteChangeSync {
   }
 
   /** Items gone from the drive found by the last repair, approved by the user: vault `.trash`
-   *  (unpushed edits kept, only forgotten). */
+   *  (unpushed edits stay tracked and block removal). */
   private async trashPendingNow(): Promise<number> {
-    const paths = this.pendingRemovals;
-    this.pendingRemovals = [];
+    const paths = [...this.pendingRemovals];
     for (const p of paths) {
-      if (!this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
+      await this.assertRemovalSafe(p);
+      await this.opts.vault.trashToVault(p);
       await untrackPaths(this.opts.index, this.opts.state, p);
+      this.pendingRemovals = this.pendingRemovals.filter(path => path !== p);
     }
     if (paths.length > 0) this.opts.onRemoteChanges?.();
     return paths.length;
@@ -616,13 +617,36 @@ export class RemoteChangeSync {
     }
   }
 
+  /** Recompute from disk, including descendants: debounce/outbox state alone is
+   * insufficient after restart. Untracked local children are user content too. */
+  private async assertRemovalSafe(path: string): Promise<void> {
+    const under = (p: string) => p === path || p.startsWith(path + '/');
+    const paths = new Set([path, ...this.opts.index.paths().filter(under), ...(this.opts.localFiles?.() ?? []).map(f => f.path).filter(under)]);
+    for (const p of paths) {
+      if (this.opts.hasPendingPush?.(p)) throw new LocalSyncError(`Deletion conflict: local edits are waiting to upload: ${p}`);
+      const entry = this.opts.index.get(p);
+      if (entry?.isFolder || this.opts.vault.exists && !(await this.opts.vault.exists(p))) continue;
+      const vault = this.opts.vault;
+      if (!vault.readText || !vault.readBinary) throw new LocalSyncError(`Cannot verify local edits before deletion: ${p}`);
+      const unchanged = entry && (!entry.hydrated
+        ? (await vault.readBinary(p)).byteLength === 0
+        : (isText(entry.mimeType, p)
+        ? entry.syncedHash && hashContent(await vault.readText(p)) === entry.syncedHash
+        : entry.md5Checksum && md5(await vault.readBinary(p)) === entry.md5Checksum));
+      if (!unchanged) throw new LocalSyncError(`Deletion conflict: local edits are preserved at ${p}. Save them elsewhere or resolve the deletion before retrying.`);
+    }
+  }
+
   private async applyRemovals(paths: string[], onFailure?: (path: string, error: unknown) => void): Promise<void> {
     if (paths.length === 0) return;
     const propagate =
       paths.length <= MASS_DELETE_THRESHOLD || ((await this.opts.confirmMassDelete?.(paths.length)) ?? false);
     for (const p of paths) {
       try {
-        if (propagate && !this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
+        if (propagate) {
+          await this.assertRemovalSafe(p);
+          await this.opts.vault.trashToVault(p);
+        }
         await untrackPaths(this.opts.index, this.opts.state, p);
       } catch (error) {
         if (!onFailure || isNetworkError(error)) throw error;

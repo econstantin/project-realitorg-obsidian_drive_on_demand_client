@@ -1,5 +1,6 @@
 import { FolderScope, type FolderGuard, type ScopeMetadata } from './folder-scope';
 import type { HttpFn, HttpRequest } from '../http';
+import { toNfc } from '../util/nfc';
 import type { CancelToken } from '../util/cancel-token';
 
 const API = 'https://www.googleapis.com/drive/v3';
@@ -39,6 +40,25 @@ export function localName(driveName: string, mimeType: string): string {
 function q(query: string): string {
   return encodeURIComponent(query).replace(/'/g, '%27');
 }
+
+/** Drive permits duplicate names; one vault path cannot represent multiple IDs.
+ * Reject the whole plan before materializing either identity or its descendants. */
+export function assertUniqueDrivePaths(nodes: DriveNode[]): void {
+  const paths = new Map<string, string>();
+  for (const node of nodes) {
+    const path = toNfc(localName(node.path, node.mimeType)).toLowerCase();
+    const previous = paths.get(path);
+    if (previous && previous !== node.id) throw new Error(`Ambiguous Drive path: ${node.path}. Rename the duplicate items in Drive; both identities have been preserved.`);
+    paths.set(path, node.id);
+  }
+}
+
+export interface DeleteBaseline {
+  headRevisionId?: string;
+  md5Checksum?: string;
+}
+
+export class DeletionConflictError extends Error {}
 
 export interface DriveClientOptions {
   syncRoot: () => string | null;
@@ -196,6 +216,7 @@ export class DriveClient {
       }
     };
     await walk(folderId, parentPath);
+    assertUniqueDrivePaths(nodes);
     return nodes;
   }
 
@@ -206,7 +227,7 @@ export class DriveClient {
   async updateText(fileId: string, content: string): Promise<string | undefined> {
     const guard = await this.authorize(fileId, { edit: true });
     const res = await this.request({
-      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=headRevisionId`,
+      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&keepRevisionForever=true&fields=headRevisionId`,
       method: 'PATCH',
       headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
       body: content,
@@ -219,7 +240,7 @@ export class DriveClient {
   async updateBinary(fileId: string, data: ArrayBuffer, mimeType: string): Promise<{ headRevisionId?: string; md5Checksum?: string }> {
     const guard = await this.authorize(fileId, { edit: true });
     const res = await this.request({
-      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&fields=headRevisionId,md5Checksum`,
+      url: `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&keepRevisionForever=true&fields=headRevisionId,md5Checksum`,
       method: 'PATCH',
       headers: { 'Content-Type': mimeType || 'application/octet-stream' },
       body: data,
@@ -245,7 +266,7 @@ export class DriveClient {
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
       `--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${content}\r\n--${boundary}--`;
     const res = await this.request({
-      url: `${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId`,
+      url: `${UPLOAD}/files?uploadType=multipart&keepRevisionForever=true&fields=id,headRevisionId`,
       method: 'POST',
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,
@@ -275,7 +296,7 @@ export class DriveClient {
     body.set(new Uint8Array(data), preamble.length);
     body.set(epilogue, preamble.length + data.byteLength);
     const res = await this.request({
-      url: `${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId,md5Checksum`,
+      url: `${UPLOAD}/files?uploadType=multipart&keepRevisionForever=true&fields=id,headRevisionId,md5Checksum`,
       method: 'POST',
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body: body.buffer,
@@ -338,18 +359,30 @@ export class DriveClient {
     return j.trashed ? { gone: true } : { gone: false, parents: j.parents ?? [], name: j.name };
   }
 
-  /** Moves a file or folder to the Drive trash (recoverable for 30 days), never a
-   *  permanent deletion. Already gone (404): nothing to do. */
-  async trashFile(fileId: string): Promise<void> {
+  /** Trash one file only if its captured content baseline still matches. Missing
+   * baselines/ETags and changed files fail closed. Folders are never trashed here. */
+  async trashFile(fileId: string, baseline: DeleteBaseline): Promise<void> {
     const guard = this.scope?.capture();
     if (guard && await this.scope!.authorize(guard, fileId, id => this.rawMetadata(id, guard), { edit: true, allowGone: true }) === 'gone') return;
-    const res = await this.request({
-      url: `${API}/files/${encodeURIComponent(fileId)}?fields=id`,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trashed: true }),
+    // v2 exposes the file ETag. Use it only for a metadata PATCH, never assume
+    // a media upload or a folder ETag protects changes to descendant content.
+    const url = `https://www.googleapis.com/drive/v2/files/${encodeURIComponent(fileId)}`;
+    const current = await this.request({ url: `${url}?fields=etag,headRevisionId,md5Checksum,mimeType,labels/trashed` }, guard);
+    if (current.status === 404) return;
+    if (current.status !== 200) throw new Error(`Drive deletion metadata ${current.status}`);
+    const meta = current.json<{ etag?: string; headRevisionId?: string; md5Checksum?: string; mimeType?: string; labels?: { trashed?: boolean } }>();
+    if (meta.labels?.trashed) return;
+    const matches = baseline.md5Checksum ? meta.md5Checksum === baseline.md5Checksum
+      : baseline.headRevisionId && meta.headRevisionId === baseline.headRevisionId;
+    if (!matches || !meta.etag || meta.etag.startsWith('W/') || isFolder(meta.mimeType ?? '')) {
+      throw new DeletionConflictError('Deletion conflict: remote content changed or has no confirmed baseline. The Drive item was preserved.');
+    }
+    const result = await this.request({ url: `${url}?fields=id`, method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'If-Match': meta.etag },
+      body: JSON.stringify({ labels: { trashed: true } }),
     }, guard);
-    if (res.status !== 200 && res.status !== 404) throw new Error(`Drive trashFile ${res.status}: ${res.text}`);
+    if (result.status === 412) throw new DeletionConflictError('Deletion conflict: the Drive item changed during deletion and was preserved.');
+    if (result.status !== 200 && result.status !== 404) throw new Error(`Drive guarded deletion ${result.status}`);
   }
 
   /** Moves and/or renames a Drive file/folder: attaches it to `addParentId`

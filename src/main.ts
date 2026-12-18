@@ -179,6 +179,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       confirmMass: (count) => confirmModal(this.app, t('delete.confirmDrive', { count }), t('delete.confirmButton')),
       onError: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
       onDone: () => refreshPanels(),
+      onConflict: (p, e) => new Notice(t('delete.driveError', { path: p, error: errorText(e) })),
     });
     await deleteRelay.load();
     const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, {
@@ -373,7 +374,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         if (failed.length > 0) throw new LocalSyncError(`${t('activity.downloadFailed')}: ${failed.join(', ')}`);
       },
       onRemoteChanges: refreshPanels,
-      hasPendingPush: (p) => outbox.all().some((q) => q === p || q.startsWith(p + '/')),
+      hasPendingPush: (p) => push.hasPending(p) || locks.busy(p),
       confirmMassDelete: (count) =>
         confirmModal(this.app, t('delete.confirmLocal', { count }), t('delete.confirmButton')),
       localFiles: () => this.app.vault.getFiles().map((f) => ({ path: toNfc(f.path), size: f.stat.size })),

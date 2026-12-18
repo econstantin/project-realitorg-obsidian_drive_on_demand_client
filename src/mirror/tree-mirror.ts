@@ -1,5 +1,5 @@
 import { normalizePath } from 'obsidian';
-import type { DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, type DriveNode } from '../drive/drive-client';
 import type { MirrorIndex, MirrorEntry } from './mirror-index';
 
 export interface VaultOps {
@@ -81,6 +81,7 @@ export class TreeMirror {
   ) {}
 
   async sync(nodes: DriveNode[]): Promise<{ created: number; skipped: number }> {
+    assertUniqueDrivePaths(nodes);
     // folders first, from shallowest to deepest, so that parents exist
     const ordered = [...nodes].sort((a, b) => {
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;

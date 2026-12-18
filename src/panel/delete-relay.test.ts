@@ -18,7 +18,7 @@ async function setup(extra: Partial<LocalDeleteRelayOptions> = {}) {
   await index.set('dir/a.md', fileEntry('A'));
   await index.set('dir/b.md', fileEntry('B'));
   await state.setFolderFull('dir', ['dir/a.md', 'dir/b.md'], [], true);
-  const drive = { trashFile: vi.fn(async () => {}) };
+  const drive = { trashFile: vi.fn(async (_id: string, _baseline?: { headRevisionId?: string; md5Checksum?: string }) => {}) };
   const removals = new RecentRemovals();
   const confirmMass = vi.fn(async () => true);
   const relay = new LocalDeleteRelay({
@@ -56,20 +56,19 @@ describe('LocalDeleteRelay', () => {
     const { relay, drive, index, state } = await setup();
     relay.onDelete('dir/a.md');
     await relay.flush();
-    expect(drive.trashFile).toHaveBeenCalledWith('A');
+    expect(drive.trashFile).toHaveBeenCalledWith('A', { headRevisionId: undefined, md5Checksum: undefined });
     expect(index.has('dir/a.md')).toBe(false);
     expect(state.isSynced('dir/a.md')).toBe(false);
     expect(state.folderState('dir')).toBe('checked');
   });
 
-  it('deleted folder (one event per item) → a single Drive trash, of the folder', async () => {
+  it('deleted folder → guarded file deletions, preserving the remote container', async () => {
     const { relay, drive, index } = await setup();
     relay.onDelete('dir/a.md');
     relay.onDelete('dir/b.md');
     relay.onDelete('dir');
     await relay.flush();
-    expect(drive.trashFile).toHaveBeenCalledTimes(1);
-    expect(drive.trashFile).toHaveBeenCalledWith('DIR');
+    expect(drive.trashFile.mock.calls.map(c => c[0])).toEqual(['A', 'B']);
     expect(index.paths()).toEqual([]);
   });
 
@@ -172,4 +171,61 @@ describe('deletion durability boundaries', () => {
     expect(first.state.isSynced('dir/a.md')).toBe(true);
     expect(first.relay.pendingCount()).toBe(0);
   });
+});
+
+describe('deletion versus edits on another device', () => {
+  it('persists the original baseline across restart, cancels a conflicted deletion, and permits rediscovery', async () => {
+    const { DeletionConflictError } = await import('../drive/drive-client');
+    const adapter = ad();
+    const first = await setup({ adapter, drive: { trashFile: async () => { throw new Error('offline'); } } });
+    await first.index.set('dir/a.md', { ...fileEntry('A'), headRevisionId: 'r1', md5Checksum: 'base' });
+    first.relay.onDelete('dir/a.md');
+    await expect(first.relay.flush()).rejects.toThrow('offline');
+    // Another device edits while this device is offline. A newer mirror entry
+    // must not replace the baseline captured when deletion was requested.
+    await first.index.set('dir/a.md', { ...fileEntry('A'), headRevisionId: 'r2', md5Checksum: 'edited' });
+    const onConflict = vi.fn();
+    const trashFile = vi.fn(async () => { throw new DeletionConflictError('remote edit'); });
+    const next = new LocalDeleteRelay({ adapter, index: first.index, state: first.state,
+      drive: { trashFile }, isPluginRemoval: () => false, confirmMass: async () => true, onConflict });
+    await next.load(); await next.flush();
+    expect(trashFile).toHaveBeenCalledWith('A', { headRevisionId: 'r1', md5Checksum: 'base' });
+    expect(onConflict).toHaveBeenCalledWith('dir/a.md', expect.any(DeletionConflictError));
+    expect(next.isPending('A')).toBe(false);
+    expect(first.index.has('dir/a.md')).toBe(false); // the current remote version can be downloaded
+    expect((await adapter.load()).deletions).toEqual([]);
+  });
+
+  it('never recursively trashes a folder, including children created after its snapshot', async () => {
+    const t = await setup();
+    t.relay.onDelete('dir');
+    // New remote children are intentionally not in the tombstone. Deleting the
+    // parent would trash them too, regardless of its metadata revision.
+    await t.index.set('dir/new.md', fileEntry('NEW'));
+    await t.relay.flush();
+    expect(t.drive.trashFile.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
+    expect(t.index.get('dir/new.md')?.driveId).toBe('NEW');
+  });
+
+  it('records per-file success before retrying a partially deleted folder', async () => {
+    let fail = true;
+    const calls: string[] = [];
+    const drive = { trashFile: async (id: string) => { calls.push(id); if (id === 'B' && fail) throw new Error('offline'); } };
+    const adapter = ad(); const t = await setup({ drive, adapter });
+    t.relay.onDelete('dir'); await expect(t.relay.flush()).rejects.toThrow('offline');
+    const next = new LocalDeleteRelay({ adapter, index: t.index, state: t.state, drive,
+      isPluginRemoval: () => false, confirmMass: async () => true });
+    await next.load(); fail = false; await next.flush();
+    expect(calls).toEqual(['A', 'B', 'B']); expect(next.pendingCount()).toBe(0);
+  });
+});
+
+
+it('requires mass-delete approval for a single folder containing more than ten files', async () => {
+  const confirmMass = vi.fn(async () => false);
+  const t = await setup({ confirmMass });
+  for (let n = 0; n < 11; n++) await t.index.set(`dir/n${n}.md`, fileEntry(`N${n}`));
+  t.relay.onDelete('dir'); await t.relay.flush();
+  expect(confirmMass).toHaveBeenCalledWith(13); // two existing files plus eleven new ones
+  expect(t.drive.trashFile).not.toHaveBeenCalled();
 });

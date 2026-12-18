@@ -3,6 +3,8 @@ import { RemoteChangeSync, type RemoteChangeSyncOptions } from './remote-change-
 import { MirrorIndex, type MirrorEntry } from '../mirror/mirror-index';
 import { SelectiveSyncState } from './selective-sync-state';
 import type { PersistAdapter } from '../auth/token-store';
+import { hashContent } from '../util/content-hash';
+import { md5 } from '../util/md5';
 import { LocalSyncError } from '../util/local-sync-error';
 
 function ad() {
@@ -10,7 +12,7 @@ function ad() {
   const a: PersistAdapter = { async load() { return raw; }, async save(d) { Object.keys(raw).forEach((k) => delete raw[k]); Object.assign(raw, d); } };
   return { a, raw };
 }
-const fileEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true });
+const fileEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent(''), md5Checksum: md5(new ArrayBuffer(0)) });
 const folderEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true });
 
 type Change = { fileId: string; removed: boolean; name?: string; parents?: string[] };
@@ -33,7 +35,8 @@ async function setup(
   const index = new MirrorIndex(ad().a); await index.load();
   const state = new SelectiveSyncState(ad().a); await state.load();
   await seed(index, state);
-  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async (_path: string) => {}) };
+  const vault = { rename: vi.fn(async () => {}), trashToVault: vi.fn(async (_path: string) => {}),
+    readText: async () => '', readBinary: async () => new ArrayBuffer(0) };
   const pull = { refreshFile: vi.fn(async () => 'pulled') };
   const resyncFullFolder = vi.fn(async () => {});
   const onRemoteChanges = vi.fn();
@@ -253,13 +256,13 @@ describe('RemoteChangeSync', () => {
     expect(index.has('inbox/note.md')).toBe(false);
   });
 
-  it('reconcileOrphans: unpushed local changes → kept, no longer tracked', async () => {
+  it('reconcileOrphans: unpushed local changes → kept as a visible conflict', async () => {
     const { rcs, vault, index } = await setup([], async (i, s) => {
       await i.set('dir', folderEntry('DIR')); await i.set('dir/gone.md', fileEntry('GONE1')); await s.setFileSynced('dir/gone.md', true);
     }, 'CUR', { hasPendingPush: () => true });
-    await rcs.reconcileOrphans(['dir/gone.md']);
+    await expect(rcs.reconcileOrphans(['dir/gone.md'])).rejects.toThrow('Deletion conflict');
     expect(vault.trashToVault).not.toHaveBeenCalled();
-    expect(index.has('dir/gone.md')).toBe(false);
+    expect(index.has('dir/gone.md')).toBe(true);
   });
 
   it('Drive changes, even untracked → the panel is notified; no change → nothing', async () => {
@@ -333,16 +336,16 @@ describe('RemoteChangeSync', () => {
     expect(state.isSynced('dir/note.md')).toBe(false);
   });
 
-  it('remote deletion of a file with unpushed local changes → kept locally, no longer tracked', async () => {
+  it('remote deletion of a file with unpushed local changes → kept locally as a visible conflict', async () => {
     const { rcs, vault, index } = await setup(
       [{ fileId: 'FILE', removed: true }],
       async (i, s) => { await i.set('dir/note.md', fileEntry('FILE')); await s.setFileSynced('dir/note.md', true); },
       'CUR',
       { hasPendingPush: (p) => p === 'dir/note.md' },
     );
-    await rcs.scan();
+    await expect(rcs.scan()).rejects.toThrow('Deletion conflict');
     expect(vault.trashToVault).not.toHaveBeenCalled();
-    expect(index.get('dir/note.md')).toBeUndefined();
+    expect(index.get('dir/note.md')?.driveId).toBe('FILE');
   });
 
   it('folder deleted on Drive with its content → a single send to .trash (the folder)', async () => {
@@ -647,5 +650,60 @@ describe('working-folder transition drain', () => {
     expect(switched).toBe(true); expect(f.index.get('note.md')?.driveId).toBe('NEW_ROOT_FILE');
     expect(contents.get('note.md')).toBe('new content');
     expect(f.vault.trashToVault).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('remote deletion versus local edits', () => {
+  it.each(['text', 'binary', 'missing baseline', 'unhydrated'])('keeps %s edits after restart without an outbox entry', async (kind) => {
+    const path = kind === 'binary' ? 'a.pdf' : 'a.md';
+    const t = await setup([{ fileId: 'A', removed: true }], async (i, s) => {
+      await i.set(path, { ...fileEntry('A'), hydrated: kind !== 'unhydrated', syncedHash: kind === 'missing baseline' ? undefined : 'baseline',
+        mimeType: kind === 'binary' ? 'application/pdf' : 'text/markdown', md5Checksum: 'baseline' });
+      await s.setFileSynced(path, true);
+    }, 'CUR', { vault: { rename: async () => {}, trashToVault: vi.fn(), exists: async () => true,
+      readText: async () => 'offline edit', readBinary: async () => new Uint8Array([1, 2]).buffer } });
+    await expect(t.rcs.scan()).rejects.toThrow(/local.*edit|conflict/i);
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- this is a mock assertion
+    expect(t.opts.vault.trashToVault).not.toHaveBeenCalled();
+    expect(t.index.has(path)).toBe(true);
+    expect(t.raw.pendingChanges).toHaveLength(1);
+  });
+
+  it('keeps a folder when a descendant is still in the push debounce queue', async () => {
+    const t = await setup([{ fileId: 'DIR', removed: true }], async (i, s) => {
+      await i.set('dir', folderEntry('DIR')); await i.set('dir/a.md', fileEntry('A'));
+      await s.setFileSynced('dir/a.md', true);
+    }, 'CUR', { hasPendingPush: p => p === 'dir/a.md' });
+    await expect(t.rcs.scan()).rejects.toThrow(/local.*edit|conflict/i);
+    expect(t.vault.trashToVault).not.toHaveBeenCalled(); expect(t.index.has('dir/a.md')).toBe(true);
+  });
+});
+
+
+describe('remote removal safety boundaries', () => {
+  it('preserves untracked local descendants when their remote parent is deleted', async () => {
+    const trashToVault = vi.fn();
+    const t = await setup([{ fileId: 'DIR', removed: true }], async i => { await i.set('dir', folderEntry('DIR')); }, 'CUR', {
+      localFiles: () => [{ path: 'dir/new.md', size: 5 }],
+      vault: { rename: async () => {}, trashToVault, exists: async () => true,
+        readText: async () => 'local', readBinary: async () => new ArrayBuffer(5) },
+    });
+    await expect(t.rcs.scan()).rejects.toThrow('Deletion conflict');
+    expect(trashToVault).not.toHaveBeenCalled(); expect(t.index.has('dir')).toBe(true);
+  });
+
+  it('keeps approved removals retryable when local edits temporarily block them', async () => {
+    let dirty = true;
+    const t = await setup([], async (i, s) => {
+      for (let n = 0; n < 11; n++) {
+        await i.set(`n${n}.md`, fileEntry(`GONE${n}`)); await s.setFileSynced(`n${n}.md`, true);
+      }
+    }, 'CUR', { hasPendingPush: () => dirty });
+    const repair = await t.rcs.repair(); expect(repair.removalPending).toBe(11);
+    await expect(t.rcs.trashPending()).rejects.toThrow('Deletion conflict');
+    expect(t.vault.trashToVault).not.toHaveBeenCalled();
+    dirty = false; expect(await t.rcs.trashPending()).toBe(11);
+    expect(t.index.paths()).toEqual([]);
   });
 });

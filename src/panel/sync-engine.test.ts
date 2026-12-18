@@ -865,3 +865,188 @@ describe('SyncEngine root-transition lifecycle', () => {
     expect(index.paths()).toEqual([]);
   });
 });
+
+
+describe('attachment cleanup', () => {
+  async function fixture(pending = false) {
+    const { vault, files, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote');
+    const readBinary = vi.spyOn(drive, 'readBinary').mockResolvedValue(new Uint8Array([1, 2]).buffer);
+    const evict = vi.fn((path: string) => vault.remove(path));
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, {
+      notesOnlyAutomaticDownloads: true, evictLocalFile: evict, hasPending: () => pending,
+    });
+    for (const path of ['note.md', 'board.canvas', 'view.base', 'data.txt', 'image.png']) {
+      const file = node(path);
+      file.meta!.mimeType = path.endsWith('.png') ? 'image/png' : 'application/octet-stream';
+      if (path.endsWith('.txt')) file.meta!.mimeType = 'text/plain';
+      await engine.syncFile(file);
+    }
+    return { vault, files, written, index, state, drive, readBinary, engine, evict };
+  }
+
+  it('evicts attachments only, preserves notes and never mutates Drive', async () => {
+    const f = await fixture();
+    const update = vi.spyOn(f.drive, 'updateBinary');
+    expect(await f.engine.freeAttachments()).toBe(2);
+    expect([...f.files].sort()).toEqual(['board.canvas', 'note.md', 'view.base']);
+    expect(f.state.allSynced().sort()).toEqual(['board.canvas', 'note.md', 'view.base']);
+    expect(f.index.has('image.png')).toBe(false);
+    expect(f.evict.mock.calls.map(call => call[0])).toEqual(['data.txt', 'image.png']);
+    expect(update).not.toHaveBeenCalled();
+    await f.engine.syncFileAutomatically(node('data.txt'));
+    expect(f.files.has('data.txt')).toBe(false);
+  });
+
+  it.each(['dirty text', 'dirty binary', 'pending'])('preserves the entire batch when an attachment has %s changes', async kind => {
+    const f = await fixture(kind === 'pending');
+    if (kind === 'dirty text') f.written['data.txt'] = 'local edit';
+    if (kind === 'dirty binary') await f.vault.writeBinary('image.png', new Uint8Array([9]).buffer);
+    await expect(f.engine.freeAttachments()).rejects.toThrow(/Cannot free/);
+    expect(f.evict).not.toHaveBeenCalled();
+    expect(f.files.has('data.txt')).toBe(true);
+    expect(f.files.has('image.png')).toBe(true);
+    expect(f.state.isSynced('image.png')).toBe(true);
+  });
+
+  it('continues refreshing manually downloaded binary attachments', async () => {
+    const f = await fixture();
+    const next = new Uint8Array([3, 4]).buffer;
+    vi.spyOn(f.drive, 'getRevision').mockResolvedValue({ headRevisionId: 'new', md5Checksum: md5(next) });
+    f.readBinary.mockResolvedValue(next);
+    const pull = new PullManager({ vault: f.vault, index: f.index, drive: f.drive, state: f.state });
+    expect(await pull.refreshFile('image.png')).toBe('pulled');
+    expect(await f.vault.readBinary('image.png')).toEqual(next);
+  });
+});
+
+
+describe('Canvas/Base baseline compatibility', () => {
+  it.each(['canvas', 'base'])('keeps an existing MD5-only .%s file syncing without a false conflict', async extension => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = `existing.${extension}`;
+    const original = new TextEncoder().encode('{"original":true}').buffer;
+    const next = new TextEncoder().encode('{"remote":true}').buffer;
+    await vault.writeBinary(path, original);
+    await index.set(path, { driveId: 'existing', mimeType: 'application/octet-stream', isFolder: false,
+      hydrated: true, pinned: true, md5Checksum: md5(original), headRevisionId: 'old' });
+    await state.setFileSynced(path, true);
+    const drive = driveText('unexpected text download');
+    const binaryRead = vi.spyOn(drive, 'readBinary').mockResolvedValue(next);
+    vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'new', md5Checksum: md5(next) });
+    const updateText = vi.spyOn(drive, 'updateText');
+    const updateBinary = vi.spyOn(drive, 'updateBinary');
+    const onConflict = vi.fn();
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const file = node(path, false, 'existing'); file.meta!.mimeType = 'application/octet-stream';
+    await expect(engine.syncFileAutomatically(file)).resolves.toBeUndefined();
+    const pull = new PullManager({ vault, index, drive, state, onConflict });
+    expect(await pull.refreshFile(path)).toBe('pulled');
+    expect(await vault.readBinary(path)).toEqual(next);
+    expect(binaryRead).toHaveBeenCalledTimes(1);
+    expect(onConflict).not.toHaveBeenCalled();
+    expect(updateText).not.toHaveBeenCalled();
+    expect(updateBinary).not.toHaveBeenCalled();
+    expect([...files]).toEqual([path]);
+    expect(index.get(path)?.md5Checksum).toBe(md5(next));
+  });
+});
+
+describe('edits during the final eviction check', () => {
+  it.each(['file', 'bulk', 'folder', 'all'])('preserves text and binary edits during %s cleanup', async operation => {
+    for (const binary of [false, true]) {
+      const { vault, files } = fakeVault();
+      const index = new MirrorIndex(adapters()); await index.load();
+      const state = new SelectiveSyncState(adapters()); await state.load();
+      const path = binary ? 'dir/image.png' : 'dir/data.txt';
+      const base = new TextEncoder().encode('base').buffer;
+      const edit = new TextEncoder().encode('unsynced edit').buffer;
+      if (binary) await vault.writeBinary(path, base); else await vault.writeText(path, 'base');
+      await index.set(path, { driveId: 'file', mimeType: binary ? 'image/png' : 'text/plain', isFolder: false,
+        hydrated: true, pinned: true, syncedHash: hashContent('base'), md5Checksum: md5(base) });
+      await state.setFileSynced(path, true);
+      let pending = false; let reads = 0;
+      const change = () => { if (++reads === (operation === 'file' ? 1 : 2)) pending = true; return pending; };
+      if (binary) {
+        const read = vault.readBinary.bind(vault);
+        vi.spyOn(vault, 'readBinary').mockImplementation(async p => {
+          const snapshot = await read(p);
+          if (change()) await vault.writeBinary(p, edit);
+          return snapshot;
+        });
+      } else {
+        const read = vault.readText.bind(vault);
+        vi.spyOn(vault, 'readText').mockImplementation(async p => {
+          const snapshot = await read(p);
+          if (change()) await vault.writeText(p, 'unsynced edit');
+          return snapshot;
+        });
+      }
+      const evict = vi.fn((p: string) => vault.remove(p));
+      const drive = driveText('base');
+      const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+        { hasPending: () => pending, evictLocalFile: evict });
+      const result = operation === 'file' ? engine.unsyncFile(path) : operation === 'bulk' ? engine.freeAttachments()
+        : operation === 'folder' ? engine.unsyncFolder(node('dir', true)) : engine.unsyncAll();
+      await expect(result).rejects.toThrow('Cannot free');
+      expect(evict).not.toHaveBeenCalled();
+      expect(files.has(path)).toBe(true);
+      expect(state.isSynced(path)).toBe(true);
+      expect(index.has(path)).toBe(true);
+    }
+  });
+
+  it.each(['replace', 'mutate'])('refuses eviction if a baseline changes during its read (%s)', async kind => {
+    const { vault, files } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const path = 'data.txt';
+    await vault.writeText(path, 'base');
+    const entry: MirrorEntry = { driveId: 'old', mimeType: 'text/plain', isFolder: false, hydrated: true,
+      pinned: true, syncedHash: hashContent('base') };
+    await index.set(path, entry); await state.setFileSynced(path, true);
+    vi.spyOn(vault, 'readText').mockImplementation(async () => {
+      if (kind === 'replace') await index.set(path, { ...entry, driveId: 'new' });
+      else await index.setRevision(path, 'new-revision');
+      return 'base';
+    });
+    const evict = vi.fn((p: string) => vault.remove(p));
+    const drive = driveText('base');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { evictLocalFile: evict });
+    await expect(engine.unsyncFile(path)).rejects.toThrow('Cannot free');
+    expect(evict).not.toHaveBeenCalled();
+    expect(files.has(path)).toBe(true);
+    expect(state.isSynced(path)).toBe(true);
+  });
+});
+
+
+it('rechecks pending edits between the completed content check and eviction', async () => {
+  const { vault, files, written } = fakeVault();
+  const index = new MirrorIndex(adapters()); await index.load();
+  const state = new SelectiveSyncState(adapters()); await state.load();
+  const path = 'data.txt';
+  await vault.writeText(path, 'base');
+  await index.set(path, { driveId: 'file', mimeType: 'text/plain', isFolder: false, hydrated: true,
+    pinned: true, syncedHash: hashContent('base') });
+  await state.setFileSynced(path, true);
+  let pending = false;
+  vi.spyOn(vault, 'readText').mockImplementation(async () => {
+    // Schedule an edit after the safety check resumes but before its caller resumes.
+    queueMicrotask(() => queueMicrotask(() => { pending = true; written[path] = 'new edit'; }));
+    return 'base';
+  });
+  const evict = vi.fn((p: string) => vault.remove(p));
+  const drive = driveText('base');
+  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+    { hasPending: () => pending, evictLocalFile: evict });
+  await expect(engine.unsyncFile(path)).rejects.toThrow('Cannot free');
+  expect(evict).not.toHaveBeenCalled();
+  expect(files.has(path)).toBe(true);
+  expect(written[path]).toBe('new edit');
+  expect(state.isSynced(path)).toBe(true);
+});

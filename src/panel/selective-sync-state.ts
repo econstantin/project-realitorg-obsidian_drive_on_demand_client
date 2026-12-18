@@ -91,6 +91,15 @@ export class SelectiveSyncState {
     await this.persist();
   }
 
+  /** A filtered discovery cannot claim the entire subtree is available offline.
+   * Keep individual files tracked, including manually downloaded attachments. */
+  async markFolderPartial(folderPath: string): Promise<void> {
+    const np = toNfc(folderPath);
+    for (const f of [...this.full]) if (f === np || f.startsWith(np + '/')) this.full.delete(f);
+    this.demoteAncestors(np);
+    await this.persist();
+  }
+
   async setFolderFull(
     folderPath: string,
     filesUnder: string[],

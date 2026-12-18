@@ -12,7 +12,7 @@ import type { WorkingRoot } from './working-root';
 
 function adapter(): PersistAdapter { let data: Record<string, unknown> = {}; return { load: async () => data, save: async d => { data = d; } }; }
 const node = (path: string, isFolder = false): DriveNode => ({ id: `id:${path}`, name: path.split('/').pop()!, path, isFolder, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/plain', modifiedTime: 't', headRevisionId: 'r' });
-async function fixture() {
+async function fixture(mobile = false) {
   setConfigDir('.obsidian');
   let root: WorkingRoot | null = { id: 'ROOT', name: 'chosen' };
   const content = new Map<string, string>(); const folders = new Set<string>(); let plan: DriveNode[] = [];
@@ -34,10 +34,10 @@ async function fixture() {
   vi.spyOn(drive, 'createDriveFolder').mockImplementation(async (_parentId, name) => ({ id: `uploaded:${name}` }));
   const index = new MirrorIndex(adapter()); await index.load();
   const state = new SelectiveSyncState(adapter()); await state.load();
-  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { notesOnlyAutomaticDownloads: mobile });
   const create = new CreateManager({ vault, index, state, drive, rootId: () => root!.id, autoUpload: () => Boolean(root) });
   const sync = new FolderRootSync({ root: () => root, drive, engine, create, vault });
-  return { sync, index, state, content, folders, subtree, uploads, setPlan: (nodes: DriveNode[]) => { plan = nodes; }, setRoot: (next: WorkingRoot | null) => { root = next; } };
+  return { sync, engine, index, state, content, folders, subtree, uploads, setPlan: (nodes: DriveNode[]) => { plan = nodes; }, setRoot: (next: WorkingRoot | null) => { root = next; } };
 }
 
 describe('chosen-folder recursive discovery', () => {
@@ -87,5 +87,78 @@ describe('concurrent creation discovery', () => {
     await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive path');
     expect(f.content.get('note.md')).toBe('local'); expect(f.index.paths()).toEqual([]);
     expect(f.uploads).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('mobile automatic downloads', () => {
+  it('downloads notes at every depth while leaving attachments on Drive across repeated scans', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('note.MD'), node('board.canvas'), node('view.base'), node('movie.mp4'),
+      node('docs', true), node('docs/deep', true), node('docs/deep/note.md'),
+      node('docs/deep/manual.pdf'), node('docs/data.txt')]);
+    await f.sync.sync();
+    await f.sync.sync();
+    expect([...f.content.keys()].sort()).toEqual(['board.canvas', 'docs/deep/note.md', 'note.MD', 'view.base']);
+    expect(f.state.folderState('docs')).toBe('partial');
+    expect(f.state.isUnderFullFolder('docs/deep')).toBe(false);
+    expect(f.index.has('movie.mp4')).toBe(false);
+    expect(f.index.has('docs/deep/manual.pdf')).toBe(false);
+  });
+
+  it('allows a manual attachment download and does not redownload it after freeing space, including after restart', async () => {
+    const f = await fixture(true);
+    const attachment = node('docs/data.txt');
+    f.setPlan([node('docs', true), node('docs/note.md'), attachment]);
+    await f.sync.sync();
+    expect(f.content.has(attachment.path)).toBe(false);
+    await f.engine.syncFile({ ...attachment, meta: attachment });
+    await f.sync.sync();
+    expect(f.content.get(attachment.path)).toBe('remote');
+    await f.engine.unsyncFile(attachment.path);
+    await f.state.load();
+    await f.sync.sync();
+    expect(f.content.has(attachment.path)).toBe(false);
+    expect(f.content.get('docs/note.md')).toBe('remote');
+  });
+
+  it('allows explicitly downloading a whole folder but keeps new attachments on demand', async () => {
+    const f = await fixture(true);
+    const folder = node('docs', true);
+    const attachment = node('docs/data.txt');
+    await f.engine.applyFolderSync({ ...folder, meta: folder }, [attachment]);
+    expect(f.state.folderState('docs')).toBe('checked');
+    f.setPlan([folder, attachment, node('docs/new.txt'), node('docs/new.md')]);
+    await f.sync.sync();
+    expect(f.content.get(attachment.path)).toBe('remote');
+    expect(f.content.has('docs/new.txt')).toBe(false);
+    expect(f.content.get('docs/new.md')).toBe('remote');
+    expect(f.state.folderState('docs')).toBe('partial');
+  });
+
+  it('automatically creates small Google link notes without downloading their content', async () => {
+    const f = await fixture(true);
+    f.setPlan([{ ...node('Google document'), mimeType: 'application/vnd.google-apps.document' }]);
+    await f.sync.sync();
+    expect(f.content.get('Google document.md')).toContain('https://docs.google.com/document/');
+    expect(f.state.isSynced('Google document.md')).toBe(true);
+    expect(await f.engine.freeAttachments()).toBe(0);
+  });
+
+  it('continues uploading local attachments and notes on mobile', async () => {
+    const f = await fixture(true);
+    f.content.set('local.txt', 'attachment');
+    f.content.set('local.md', 'note');
+    await f.sync.sync();
+    expect(f.uploads.mock.calls.map(call => call[1])).toEqual(['local.txt', 'local.md']);
+  });
+
+  it('keeps automatic attachment downloads on desktop', async () => {
+    const f = await fixture(false);
+    f.setPlan([node('data.txt'), node('docs', true), node('docs/data.txt')]);
+    await f.sync.sync();
+    expect(f.content.get('data.txt')).toBe('remote');
+    expect(f.content.get('docs/data.txt')).toBe('remote');
+    expect(f.state.folderState('docs')).toBe('checked');
   });
 });

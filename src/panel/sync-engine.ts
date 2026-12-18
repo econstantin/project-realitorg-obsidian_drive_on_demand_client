@@ -29,7 +29,17 @@ export function googleNativeLabel(mimeType: string): string {
   return 'Google Drive';
 }
 
+/** Download eligibility only; transfer formats and existing baselines stay unchanged.
+ * Native Google documents are small link notes, not downloaded attachments. */
+function isNote(path: string, mimeType: string): boolean {
+  return /\.(md|canvas|base)$/i.test(path) || isGoogleNative(mimeType);
+}
+
 export interface SyncEngineOptions {
+  /** Device policy: mobile discovery downloads notes, explicit panel actions download anything. */
+  notesOnlyAutomaticDownloads?: boolean;
+  /** Remove verified local copies without retaining their bytes in the vault trash. */
+  evictLocalFile?: (path: string) => Promise<void>;
   /** Admit new panel operations only while the current root is stable. */
   canRun?: () => boolean;
   /** Native link notes do not download content, so verify their remote membership explicitly. */
@@ -66,6 +76,14 @@ export class SyncEngine {
   syncFile(node: TreeNode, token?: CancelToken): Promise<void> {
     return this.run(() => this.doSyncFile(node, token));
   }
+  syncFileAutomatically(node: TreeNode, token?: CancelToken): Promise<void> {
+    return this.run(async () => {
+      token?.throwIfCancelled();
+      if (!this.options.notesOnlyAutomaticDownloads || (node.meta && isNote(node.path, node.meta.mimeType))) {
+        await this.doSyncFile(node, token);
+      }
+    });
+  }
   unsyncFile(path: string, token?: CancelToken): Promise<void> {
     return this.run(() => this.doUnsyncFile(path, token));
   }
@@ -75,27 +93,59 @@ export class SyncEngine {
   applyFolderSync(node: TreeNode, nodes: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[] }> {
     return this.run(() => this.doApplyFolderSync(node, nodes, token, onFileDone));
   }
+  applyFolderSyncAutomatically(node: TreeNode, nodes: DriveNode[], token?: CancelToken): Promise<{ failed: string[] }> {
+    return this.run(() => this.doApplyFolderSync(node, nodes, token, undefined, true));
+  }
+
+  /** Explicit cleanup only. Validate the entire batch before removing any content. */
+  freeAttachments(token?: CancelToken): Promise<number> {
+    return this.run(async () => {
+      const paths = this.state.allSynced().filter(path => {
+        const entry = this.index.get(path);
+        return !isNote(path, entry?.mimeType ?? '');
+      });
+      await this.assertSafeToEvict(paths, token);
+      for (const path of paths) await this.doUnsyncFile(path, token);
+      return paths.length;
+    });
+  }
+
   unsyncFolder(node: TreeNode, token?: CancelToken): Promise<void> {
     return this.run(() => this.doUnsyncFolder(node, token));
   }
 
-  /** Check the complete batch before removing any file, then recheck each deletion. */
-  private async assertSafeToEvict(paths: string[], token?: CancelToken): Promise<void> {
+  /** Validate content against a stable baseline. The returned guard rechecks the
+   * same identity and pending state synchronously at the point of eviction. */
+  private async assertSafeToEvict(paths: string[], token?: CancelToken): Promise<() => void> {
+    const guards: (() => void)[] = [];
     for (const path of paths) {
       token?.throwIfCancelled();
       if (!(await this.vault.exists(path))) continue;
-      if (this.options.hasPending?.(path)) {
-        throw new Error(`Cannot free ${path}: a transfer is active or changes are waiting to upload. Wait for synchronization to finish.`);
-      }
       const entry = this.index.get(path);
       if (!entry || entry.isFolder || !entry.hydrated) {
         throw new Error(`Cannot free ${path}: local content has no confirmed sync baseline.`);
       }
-      const unchanged = isText(entry.mimeType, path) || isGoogleNative(entry.mimeType)
-        ? Boolean(entry.syncedHash) && hashContent(await this.vault.readText(path)) === entry.syncedHash
-        : Boolean(entry.md5Checksum) && md5(await this.vault.readBinary(path)) === entry.md5Checksum;
+      // MirrorIndex setters mutate entries in place, so identity alone is insufficient.
+      const baseline = { ...entry };
+      const verify = () => {
+        token?.throwIfCancelled();
+        if (this.options.hasPending?.(path)) {
+          throw new Error(`Cannot free ${path}: a transfer is active or changes are waiting to upload. Wait for synchronization to finish.`);
+        }
+        if (this.index.get(path) !== entry || (Object.keys({ ...baseline, ...entry }) as (keyof MirrorEntry)[]).some(key => entry[key] !== baseline[key])) {
+          throw new Error(`Cannot free ${path}: its sync baseline changed. Try again after synchronization finishes.`);
+        }
+      };
+      verify();
+      const unchanged = isText(baseline.mimeType, path) || isGoogleNative(baseline.mimeType)
+        ? Boolean(baseline.syncedHash) && hashContent(await this.vault.readText(path)) === baseline.syncedHash
+        : Boolean(baseline.md5Checksum) && md5(await this.vault.readBinary(path)) === baseline.md5Checksum;
+      // A read can return an earlier snapshot while an edit or transfer happens.
+      verify();
       if (!unchanged) throw new Error(`Cannot free ${path}: local content has not been uploaded. Sync it first.`);
+      guards.push(verify);
     }
+    return () => { for (const verify of guards) verify(); };
   }
 
   private async pruneEmptyParents(path: string): Promise<void> {
@@ -212,10 +262,15 @@ export class SyncEngine {
     await this.state.setFileSynced(localPath, true);
   }
 
+  private removeLocalCopy(path: string, verify: () => void): Promise<void> {
+    verify();
+    return this.options.evictLocalFile ? this.options.evictLocalFile(path) : this.vault.remove(path);
+  }
+
   private async doUnsyncFile(path: string, token?: CancelToken): Promise<void> {
     token?.throwIfCancelled();
-    await this.assertSafeToEvict([path], token);
-    await this.vault.remove(path);
+    const verify = await this.assertSafeToEvict([path], token);
+    await this.removeLocalCopy(path, verify);
     await this.state.setFileSynced(path, false);
     await this.index.delete(path);
     await this.pruneEmptyParents(path);
@@ -230,6 +285,7 @@ export class SyncEngine {
     nodes: DriveNode[],
     token?: CancelToken,
     onFileDone?: (path: string) => void,
+    automatic = false,
   ): Promise<{ failed: string[] }> {
     assertUniqueDrivePaths(nodes);
     if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
@@ -257,7 +313,10 @@ export class SyncEngine {
         driveId: f.id, mimeType: f.mimeType, isFolder: true, hydrated: true, pinned: true,
       });
     }
-    const files = nodes.filter((n) => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
+    const candidates = nodes.filter((n) => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
+    const notesOnly = automatic && this.options.notesOnlyAutomaticDownloads;
+    const files = candidates.filter(n => !notesOnly || isNote(n.path, n.mimeType));
+    const cloudOnly = candidates.some(n => notesOnly && !isNote(n.path, n.mimeType) && !this.state.isSynced(n.path));
     const newlyCreatedThisRun: string[] = [];
     const succeeded: string[] = [];
     const failed: string[] = [...blockedFolders];
@@ -294,14 +353,15 @@ export class SyncEngine {
       // run stay intact
       const kept: string[] = [];
       for (const p of newlyCreatedThisRun) {
+        let verify: () => void;
         try {
           // The download is cancelled, not permission to discard edits made meanwhile.
-          await this.assertSafeToEvict([p]);
+          verify = await this.assertSafeToEvict([p]);
         } catch {
           kept.push(p); // Keep individual sync tracking so pending edits can still upload.
           continue;
         }
-        await this.vault.remove(p);
+        await this.removeLocalCopy(p, verify);
         await this.state.setFileSynced(p, false);
         await this.index.delete(p);
         await this.pruneEmptyParents(p);
@@ -314,7 +374,8 @@ export class SyncEngine {
     // only mark the folder "complete" if ALL files succeeded —
     // otherwise its tri-state stays "partial" (some files are synchronized
     // individually, but not all of them), which honestly reflects reality.
-    if (failed.length === 0) {
+    if (cloudOnly) await this.state.markFolderPartial(node.path);
+    if (failed.length === 0 && !cloudOnly) {
       await this.state.setFolderFull(node.path, succeeded, folders.map((f) => f.path), true);
     }
     return { failed };
@@ -328,8 +389,8 @@ export class SyncEngine {
     await this.assertSafeToEvict(paths, token);
     for (const p of paths) {
       token?.throwIfCancelled();
-      await this.assertSafeToEvict([p], token);
-      await this.vault.remove(p);
+      const verify = await this.assertSafeToEvict([p], token);
+      await this.removeLocalCopy(p, verify);
       await this.state.setFileSynced(p, false);
       await this.index.delete(p);
       await this.pruneEmptyParents(p);
@@ -343,8 +404,8 @@ export class SyncEngine {
     await this.assertSafeToEvict(files, token);
     for (const p of files) {
       token?.throwIfCancelled();
-      await this.assertSafeToEvict([p], token);
-      await this.vault.remove(p);
+      const verify = await this.assertSafeToEvict([p], token);
+      await this.removeLocalCopy(p, verify);
       await this.state.setFileSynced(p, false);
       await this.index.delete(p);
       await this.pruneEmptyParents(p);

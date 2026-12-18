@@ -1,5 +1,5 @@
 import { errorText } from './util/error-text';
-import { App, PluginSettingTab, Setting, Notice, type ButtonComponent, type SettingDefinitionItem } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, Platform, type ButtonComponent, type SettingDefinitionItem } from 'obsidian';
 import { CancelToken, isCancelledError } from './util/cancel-token';
 import type GoogleDriveFodPlugin from './main';
 import { t } from './i18n';
@@ -226,6 +226,18 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
         },
       },
       {
+        name: t('settings.mobileDownloads'),
+        desc: t('settings.mobileDownloadsDesc'),
+        visible: () => this.connected && Platform.isMobile,
+        build: setting => this.buildLongAction(
+          setting,
+          t('settings.freeAttachments'),
+          async (_onProgress, token) => t('settings.freeAttachmentsDone', { count: await this.plugin.freeMobileAttachments(token) }),
+          undefined,
+          'panel.error',
+        ),
+      },
+      {
         name: t('settings.drivePollingName'),
         desc: t('settings.drivePollingDesc'),
         visible: () => this.connected,
@@ -371,6 +383,7 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
     label: string,
     run: (onProgress: (done: number, total: number) => void, token: CancelToken) => Promise<string>,
     confirmMsg?: string,
+    errorKey = 'settings.vaultError',
   ): void {
     let token: CancelToken | null = null;
     let cancelBtn: ButtonComponent | null = null;
@@ -387,7 +400,7 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
           }, token);
           new Notice(msg);
         } catch (e) {
-          new Notice(isCancelledError(e) ? t('settings.cancelled') : t('settings.vaultError', { error: errorText(e) }));
+          new Notice(isCancelledError(e) ? t('settings.cancelled') : t(errorKey, { error: errorText(e) }));
         } finally {
           token = null;
           b.setDisabled(false).setButtonText(label);

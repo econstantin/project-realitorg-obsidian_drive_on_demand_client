@@ -247,3 +247,31 @@ describe('ObsidianVaultOps.rename', () => {
     expect(fake.tracked.has(nfd)).toBe(false);
   });
 });
+
+
+it('rechecks remote-removal safety after the adapter existence request settles', async () => {
+  const { RemoteChangeSync } = await import('../panel/remote-change-sync');
+  const { MirrorIndex } = await import('./mirror-index');
+  const { SelectiveSyncState } = await import('../panel/selective-sync-state');
+  const { hashContent } = await import('../util/content-hash');
+  const adapter = () => { let data: Record<string, unknown> = {}; return { load: async () => data, save: async (d: Record<string, unknown>) => { data = d; } }; };
+  const fake = fakeObsidian(); const marked = vi.fn();
+  const ops = new ObsidianVaultOps(fake.vault as never, async () => {}, undefined, marked);
+  await ops.writeText('note.md', 'base');
+  const index = new MirrorIndex(adapter()); await index.load();
+  await index.set('note.md', { driveId: 'FILE', mimeType: 'text/plain', isFolder: false,
+    hydrated: true, pinned: true, syncedHash: hashContent('base') });
+  const state = new SelectiveSyncState(adapter()); await state.load(); await state.setFileSynced('note.md', true);
+  let pending = false;
+  vi.spyOn(fake.adapter, 'exists').mockImplementation(async () => {
+    fake.disk.set('note.md', 'edited during existence check'); pending = true; return true;
+  });
+  const trash = vi.spyOn(fake.adapter, 'trashLocal');
+  const sync = new RemoteChangeSync({ index, state, vault: ops, hasPendingPush: () => pending,
+    rootId: () => 'ROOT', adapter: adapter(), pull: { refreshFile: async () => {} },
+    drive: { fileStatus: async () => ({ gone: true }), getRootFolderId: async () => 'ROOT',
+      getStartPageToken: async () => 'token', listChanges: async () => ({ changes: [] }) } });
+  await expect(sync.reconcileOrphans(['note.md'])).rejects.toThrow('Deletion conflict');
+  expect(trash).not.toHaveBeenCalled(); expect(marked).not.toHaveBeenCalled();
+  expect(fake.disk.get('note.md')).toBe('edited during existence check'); expect(index.has('note.md')).toBe(true);
+});

@@ -28,12 +28,19 @@ This branch changes only sync reliability and its documentation/tests.
   individually and retain remote containers, so newly created descendants cannot
   be recursively trashed. Empty folders may consequently reappear locally.
 
+Removal validation captures local changes and descendant membership, then rechecks
+both after disk reads and immediately before the vault adapter's trash call.
+Shared path locks cover removal through untracking. Queued remote deletions prefer
+the captured revision over a potentially stale text checksum, with checksum-only
+fallback for older baselines. Success and conflict cancellation share one durable
+cleanup path.
+
 ## Reliability verification, 2026-12-17
 
 Local tests cover independent-client interleaving for text/binary writes and file/
 folder creation, deletion baselines across restart, a conditional-delete rejection,
 partial folder-delete retries, and local debounce/restart/binary deletion conflicts.
-Verification on the current main baseline: 627 plugin tests and 7 inherited
+Verification on the current main baseline: 641 plugin tests and 7 inherited
 authentication-service tests passed, plus type-check and production build.
 Lint passed with eight existing warnings.
 The tests simulate provider behavior; they do not establish live server guarantees.

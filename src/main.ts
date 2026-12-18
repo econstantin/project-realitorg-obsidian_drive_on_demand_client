@@ -141,6 +141,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const workingRoot = new WorkingRootStore(keyedAdapter(this.data, 'workingRoot'));
     await workingRoot.load();
     let changingRoot = false;
+    let localChangeVersion = 0;
     const browseDrive = new DriveClient(obsidianHttp, () => this.auth.getAccessToken());
     this.drive = new DriveClient(obsidianHttp, () => this.auth.getAccessToken(), 'root', {
       syncRoot: () => workingRoot.get()?.id ?? null,
@@ -310,6 +311,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     });
     pendingCount = () => push.pendingCount() + deleteRelay.pendingCount();
     this.registerEvent(this.app.vault.on('modify', (file) => {
+      localChangeVersion++;
       push.onModify(toNfc(file.path));
       statusStore.update({ pending: pendingCount() });
     }));
@@ -364,6 +366,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       }
     };
     const remoteSync = new RemoteChangeSync({
+      locks, localChangeVersion: () => localChangeVersion,
       canRun: () => !changingRoot && workingRoot.isCustom(),
       drive: this.drive, index: this.index, state: syncState, vault: vaultOps, pull,
       rootId: () => workingRoot.rootId(),
@@ -374,7 +377,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         if (failed.length > 0) throw new LocalSyncError(`${t('activity.downloadFailed')}: ${failed.join(', ')}`);
       },
       onRemoteChanges: refreshPanels,
-      hasPendingPush: (p) => push.hasPending(p) || locks.busy(p),
+      hasPendingPush: (p) => push.hasPending(p),
       confirmMassDelete: (count) =>
         confirmModal(this.app, t('delete.confirmLocal', { count }), t('delete.confirmButton')),
       localFiles: () => this.app.vault.getFiles().map((f) => ({ path: toNfc(f.path), size: f.stat.size })),
@@ -492,11 +495,13 @@ export default class GoogleDriveFodPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.vault.on('create', (file) => {
+          localChangeVersion++;
           if (changingRoot || !workingRoot.isCustom()) return;
           void create.handleCreate(toNfc(file.path), file instanceof TFolder).catch((e) => new Notice(t('main.createError', { error: errorText(e) })));
         }),
       );
       this.registerEvent(this.app.vault.on('delete', (file) => {
+        localChangeVersion++;
         if (changingRoot || !workingRoot.isCustom()) return;
         deleteRelay.onDelete(toNfc(file.path));
         statusStore.update({ pending: pendingCount() });
@@ -504,6 +509,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       // Local move / rename (dragging a file into a synced folder, etc.)
       this.registerEvent(
         this.app.vault.on('rename', (file, oldPath) => {
+          localChangeVersion++;
           if (changingRoot || !workingRoot.isCustom()) return;
           if (pluginMoved.delete(toNfc(file.path))) return;
           void this.handleLocalRename(create, file, oldPath).catch((e) => new Notice(t('main.createError', { error: errorText(e) })));

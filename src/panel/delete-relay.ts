@@ -134,6 +134,12 @@ export class LocalDeleteRelay {
     }
   }
 
+  private async complete(record: PendingDelete): Promise<void> {
+    await this.forget(record);
+    for (const item of record.items) this.records.delete(item.driveId);
+    await this.persist();
+  }
+
   private async apply(): Promise<void> {
     const roots = topLevel([...this.records.values()].map(r => r.path));
     const records = [...this.records.values()].filter(r => roots.includes(r.path));
@@ -163,15 +169,11 @@ export class LocalDeleteRelay {
           item.deleted = true;
           await this.persist(); // partial success survives a lost connection/restart
         }
-        await this.forget(r);
-        for (const item of r.items) this.records.delete(item.driveId);
-        await this.persist();
+        await this.complete(r);
       } catch (e) {
         if (e instanceof DeletionConflictError) {
           // Release the tombstone so the newer remote version can return locally.
-          await this.forget(r);
-          for (const item of r.items) this.records.delete(item.driveId);
-          await this.persist();
+          await this.complete(r);
           this.opts.onConflict?.(r.path, e);
           continue;
         }

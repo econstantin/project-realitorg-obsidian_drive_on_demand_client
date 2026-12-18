@@ -372,8 +372,10 @@ export class DriveClient {
     if (current.status !== 200) throw new Error(`Drive deletion metadata ${current.status}`);
     const meta = current.json<{ etag?: string; headRevisionId?: string; md5Checksum?: string; mimeType?: string; labels?: { trashed?: boolean } }>();
     if (meta.labels?.trashed) return;
-    const matches = baseline.md5Checksum ? meta.md5Checksum === baseline.md5Checksum
-      : baseline.headRevisionId && meta.headRevisionId === baseline.headRevisionId;
+    // Text uploads/pulls advance the revision without refreshing cached MD5.
+    // A captured revision is authoritative; checksum is only a legacy fallback.
+    const matches = baseline.headRevisionId ? meta.headRevisionId === baseline.headRevisionId
+      : baseline.md5Checksum && meta.md5Checksum === baseline.md5Checksum;
     if (!matches || !meta.etag || meta.etag.startsWith('W/') || isFolder(meta.mimeType ?? '')) {
       throw new DeletionConflictError('Deletion conflict: remote content changed or has no confirmed baseline. The Drive item was preserved.');
     }

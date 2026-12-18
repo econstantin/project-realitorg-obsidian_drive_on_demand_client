@@ -454,3 +454,26 @@ describe('guarded deletion', () => {
     expect(http).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe('deletion baseline precedence', () => {
+  it('accepts a matching revision even when a text upload left a stale checksum', async () => {
+    const http = vi.fn<HttpFn>(async request => res(200, request.method ? { id: 'F' } :
+      { etag: '"r2"', headRevisionId: 'r2', md5Checksum: 'new-content', mimeType: 'text/plain' }));
+    await new DriveClient(http, token).trashFile('F', { headRevisionId: 'r2', md5Checksum: 'old-content' });
+    expect(http.mock.calls[1][0].headers?.['If-Match']).toBe('"r2"');
+  });
+
+  it('rejects an intervening revision even if its checksum matches stale metadata', async () => {
+    const http = vi.fn<HttpFn>(async () => res(200, { etag: '"r3"', headRevisionId: 'r3', md5Checksum: 'old-content', mimeType: 'text/plain' }));
+    await expect(new DriveClient(http, token).trashFile('F', { headRevisionId: 'r2', md5Checksum: 'old-content' })).rejects.toThrow('Deletion conflict');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a checksum-only baseline when no revision was captured', async () => {
+    const http = vi.fn<HttpFn>(async request => res(200, request.method ? { id: 'F' } :
+      { etag: '"r2"', md5Checksum: 'content', mimeType: 'application/pdf' }));
+    await new DriveClient(http, token).trashFile('F', { md5Checksum: 'content' });
+    expect(http.mock.calls[1][0].method).toBe('PATCH');
+  });
+});

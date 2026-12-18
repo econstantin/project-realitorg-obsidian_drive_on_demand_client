@@ -229,3 +229,33 @@ it('requires mass-delete approval for a single folder containing more than ten f
   expect(confirmMass).toHaveBeenCalledWith(13); // two existing files plus eleven new ones
   expect(t.drive.trashFile).not.toHaveBeenCalled();
 });
+
+it('propagates deletion after editing and pushing a downloaded note without a false conflict', async () => {
+  const { DriveClient } = await import('../drive/drive-client');
+  const { PushManager } = await import('./push-manager');
+  const { hashContent } = await import('../util/content-hash');
+  const { md5 } = await import('../util/md5');
+  const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+  let remote = 'downloaded'; let revision = 'r1'; let trashed = false;
+  const drive = new DriveClient(async request => {
+    if (request.method === 'PATCH') {
+      if (request.url.includes('/upload/')) { remote = request.body as string; revision = 'r2'; }
+      else trashed = true;
+    }
+    const data = { id: 'A', headRevisionId: revision, md5Checksum: md5(bytes(remote)),
+      etag: '"current"', mimeType: 'text/markdown', labels: { trashed } };
+    return { status: 200, text: JSON.stringify(data), json: <T>() => data as T };
+  }, async () => 'fixture-token');
+  const onConflict = vi.fn();
+  const t = await setup({ drive, onConflict });
+  await t.index.set('dir/a.md', { ...fileEntry('A'), syncedHash: hashContent(remote),
+    headRevisionId: revision, md5Checksum: md5(bytes(remote)) });
+  const vault = { readText: async () => 'edited', readBinary: async () => bytes('edited'), exists: async () => true,
+    writeText: async () => {}, writeBinary: async () => {}, createFolder: async () => {}, createStub: async () => {},
+    remove: async () => {}, rename: async () => {}, isEmptyFolder: () => false, listChildren: () => [] };
+  await new PushManager({ vault, drive, index: t.index, state: t.state }).flush('dir/a.md');
+  expect(remote).toBe('edited'); expect(t.index.get('dir/a.md')?.headRevisionId).toBe('r2');
+  t.relay.onDelete('dir/a.md'); await t.relay.flush();
+  expect(trashed).toBe(true); expect(onConflict).not.toHaveBeenCalled();
+  expect(t.index.has('dir/a.md')).toBe(false); expect(t.relay.pendingCount()).toBe(0);
+});

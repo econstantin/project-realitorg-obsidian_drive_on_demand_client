@@ -97,6 +97,29 @@ export class SyncEngine {
     return this.run(() => this.doApplyFolderSync(node, nodes, token, undefined, true));
   }
 
+  /** Apply one fully validated directory listing. Unlike recursive manual sync,
+   * a cancelled discovery keeps completed downloads and does not mark unvisited
+   * child directories as fully available offline. */
+  syncFolderChildrenAutomatically(node: TreeNode, children: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[] }> {
+    return this.run(() => this.doApplyFolderSync(node, children, token, onFileDone, true, true));
+  }
+
+  completeFolderChildrenAutomatically(node: TreeNode, children: DriveNode[], token?: CancelToken): Promise<void> {
+    return this.run(async () => {
+      token?.throwIfCancelled();
+      if (isIgnored(node.path) || this.options.isPendingDelete?.(node.id)) return;
+      const folder = this.index.get(node.path);
+      if (!folder?.isFolder || folder.driveId !== node.id) return;
+      const complete = children.filter(n => !isIgnored(n.path)).every(n => {
+        const path = isGoogleNative(n.mimeType) ? SyncEngine.googleNativeLocalPath(n.path) : n.path;
+        const entry = this.index.get(path);
+        return entry?.driveId === n.id && entry.hydrated && entry.isFolder === n.isFolder
+          && (n.isFolder ? this.state.folderState(path) === 'checked' : this.state.isSynced(path));
+      });
+      if (complete) await this.state.setFolderFull(node.path, [], [], true);
+    });
+  }
+
   /** Explicit cleanup only. Validate the entire batch before removing any content. */
   freeAttachments(token?: CancelToken): Promise<number> {
     return this.run(async () => {
@@ -286,10 +309,18 @@ export class SyncEngine {
     token?: CancelToken,
     onFileDone?: (path: string) => void,
     automatic = false,
+    incremental = false,
   ): Promise<{ failed: string[] }> {
     assertUniqueDrivePaths(nodes);
     if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
+    if (incremental) {
+      for (const folder of [node, ...nodes.filter(n => n.isFolder)]) {
+        const entry = this.index.get(folder.path);
+        if (entry && (!entry.isFolder || entry.driveId !== folder.id)) throw new Error(`Folder identity changed: ${folder.path}`);
+      }
+      await this.state.markFolderIncomplete(node.path);
+    }
     // Exclude the entire deleted subtree, including children created remotely after
     // the tombstone snapshot. Checking only each child's ID would resurrect it.
     const blockedFolders = nodes.filter(n => n.isFolder && this.options.isPendingDelete?.(n.id)).map(n => n.path);
@@ -347,6 +378,7 @@ export class SyncEngine {
         token?.throwIfCancelled();
       }
     } catch (e) {
+      if (incremental) throw e; // completed discovery downloads remain usable after interruption
       // only a real cancellation (throwIfCancelled, outside the per-file try
       // above) can reach this catch — we undo only what was created
       // DURING this attempt, files already synchronized by a previous
@@ -374,6 +406,13 @@ export class SyncEngine {
     // only mark the folder "complete" if ALL files succeeded —
     // otherwise its tri-state stays "partial" (some files are synchronized
     // individually, but not all of them), which honestly reflects reality.
+    if (incremental) {
+      // Progress counts checked files, including attachments left on Drive by policy.
+      if (notesOnly) {
+        for (const file of candidates.filter(n => !isNote(n.path, n.mimeType))) onFileDone?.(file.path);
+      }
+      return { failed };
+    }
     if (cloudOnly) await this.state.markFolderPartial(node.path);
     if (failed.length === 0 && !cloudOnly) {
       await this.state.setFolderFull(node.path, succeeded, folders.map((f) => f.path), true);

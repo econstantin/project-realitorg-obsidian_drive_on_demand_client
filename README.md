@@ -19,6 +19,18 @@ The vault's configuration and plugin credentials remain excluded from normal syn
    in settings to choose 10, 15, 30, 60, 120 or 300 seconds without reloading. **Sync now** also
    discovers remote additions and local files whose creation events were missed.
 
+Initial discovery validates each folder's complete listing, then downloads eligible
+files before scanning the remaining folders. Notes can appear while the rest of a
+large vault is still being discovered. **See activity** and the Drive panel show
+folders scanned, files checked, and the current folder or file. The folder count
+can grow as subfolders are found; it is not a fixed-total download percentage.
+Overlapping discovery requests share the running scan. Completed downloads and
+their sync baselines survive cancellation or restart; an unfinished scan resumes
+by discovering again without replacing those copies. Ambiguous names block the
+affected listing before its files are downloaded, while independent folders can
+continue. An incomplete or ambiguous remote scan does not authorize the discovery
+pass's final local-upload sweep. Content transfers still verify current ancestry.
+
 The entire vault maps to that working folder, so new local notes (including notes
 at the vault root) upload automatically after it is chosen. Do not use a vault
 containing unrelated private notes. Existing local path collisions are preserved

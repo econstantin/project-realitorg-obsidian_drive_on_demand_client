@@ -101,6 +101,14 @@ describe('SelectiveSyncState', () => {
     expect(s.fileState('a/b/d.md')).toBe('checked');
   });
 
+  it('invalidates a directory and its ancestors without losing completed descendants', async () => {
+    const { adapter } = mem(); const state = new SelectiveSyncState(adapter); await state.load();
+    await state.setFolderFull('a', ['a/b/c/note.md'], ['a/b', 'a/b/c'], true);
+    await state.markFolderIncomplete('a/b');
+    expect(state.folderState('a')).toBe('partial'); expect(state.folderState('a/b')).toBe('partial');
+    expect(state.folderState('a/b/c')).toBe('checked'); expect(state.isSynced('a/b/c/note.md')).toBe(true);
+  });
+
   it('allSynced lists all synced files', async () => {
     const { adapter } = mem();
     const s = new SelectiveSyncState(adapter); await s.load();

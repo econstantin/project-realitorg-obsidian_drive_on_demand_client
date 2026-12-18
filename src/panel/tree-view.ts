@@ -91,7 +91,7 @@ export class DriveTreeView extends ItemView {
     else if (running && line.tone !== 'error') {
       line = running.paused
         ? { tone: 'warn', text: t('band.paused', { title: running.title }) }
-        : { tone: 'busy', text: running.total > 0 ? t('band.job', { title: running.title, done: running.done, total: running.total }) : running.title };
+        : { tone: 'busy', text: running.total > 0 ? t('band.job', { title: running.title, done: running.done, total: running.total }) : running.progressText ? `${running.title} · ${running.progressText}` : running.title };
     } else if (awaiting?.action && line.tone === 'ok') {
       line = { tone: 'warn', text: awaiting.action.label };
     }

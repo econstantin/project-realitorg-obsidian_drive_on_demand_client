@@ -8,8 +8,10 @@ The plugin is published by **Real-IT.org (Loïc Bertrand)**, France.
 ## Summary
 
 - The plugin runs **on your device** inside Obsidian.
-- **Everything happens between your device and Google.** Your notes, your files and
-  your Google tokens are **never sent to a server of ours.**
+- File contents travel directly between your device and Google. Direct desktop
+  authentication also talks directly to Google. If you configure the optional
+  personal HTTPS authentication service, that trusted service processes OAuth codes
+  and tokens during sign-in and refresh. It does not receive vault file contents.
 - No telemetry, no analytics, no advertising. We do **not** sell or share any data.
 
 ## Google user data the plugin accesses
@@ -41,8 +43,17 @@ Desktop sign-in uses Google's OAuth authorization code flow with PKCE in the
 system browser. A temporary HTTP listener bound only to `127.0.0.1` receives the
 callback on a system-assigned port. It validates state and closes on completion,
 cancellation or timeout. Codes are exchanged directly with Google for tokens.
-There is no remote sign-in server or manual copy/paste step. New mobile sign-in is
-not supported by this flow.
+There is no remote service in this direct desktop flow.
+
+Mobile requires an explicitly configured personal HTTPS authentication service,
+using a separate Web OAuth client. The service holds its client secret and an
+AES-GCM sealing key. It returns a short-lived encrypted ticket through an Obsidian
+URI; Google tokens are delivered over HTTPS only after device-proof validation.
+Refresh tokens are stored on-device but pass through this service during refresh.
+The service implementation has no durable token database or application request
+logging. Platform callback request logging must be excluded before live use, as
+described in [the setup guide](docs/setup-cloud-run.md). The operator controls the
+hosting and logging configuration. Live Google/iOS behavior remains unverified.
 
 The incompatible per-file experiment's tokens and sync metadata are retired before
 sync managers load. Notes and local metadata backups are preserved. Disconnecting
@@ -51,15 +62,31 @@ Google account permissions.
 
 ## What is stored on your device
 
-In the plugin's data file (`data.json`), on your device only:
+In Obsidian's vault-specific device local storage (requires Obsidian 1.8.7):
 
 - your Google **refresh token**, stored with reversible obfuscation (not encryption), and its verified permission scope, used to obtain short-lived access tokens;
+- custom desktop OAuth credentials, when configured;
+- personal service origin/access key and pending PKCE transactions;
+- a random installation identifier used to reject another device's sync ledger.
+
+These APIs do not establish an encryption or Keychain guarantee. Local storage
+failures do not fall back to writing credentials into vault files.
+
+In the plugin's data file (`data.json`), excluded from plugin Drive transfers:
+
 - the Google Drive account identifier used to prevent mixing two accounts in one vault;
 - your **selective-sync state** (which files and folders you chose to sync);
 - a **mirror index** and a **cached copy of your Drive folder tree** (names, ids,
   revision ids), to work offline and avoid downloading twice.
 
-Removing the plugin and its folder deletes this data.
+Removing the plugin folder deletes file-backed state but does not remove device
+local storage. Disconnect and remove the personal service configuration locally
+before uninstalling. Google Account permissions can revoke the grant.
+
+Legacy desktop credentials remain in the old file until explicitly imported with
+**Import this desktop's connection**. Import moves them to local storage and removes
+the file copies. Mobile never imports them. Untagged legacy desktop ledgers are
+adopted on first load; tagged ledgers copied from another device are rejected.
 
 Older sync metadata without an account identifier is kept in a local backup and is
 not reused for synchronization. Local notes are preserved.

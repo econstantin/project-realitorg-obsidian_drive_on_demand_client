@@ -38,6 +38,8 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
   private chosenMode: Mode = 'default';
   private enteredClientId = '';
   private enteredClientSecret = '';
+  private enteredBrokerUrl = '';
+  private enteredBrokerKey = '';
 
   constructor(app: App, private plugin: GoogleDriveFodPlugin) {
     super(app, plugin);
@@ -118,6 +120,8 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
     this.chosenMode = byo ? 'self-hosted' : 'default';
     this.enteredClientId = byo?.clientId ?? '';
     this.enteredClientSecret = '';
+    this.enteredBrokerUrl = this.plugin.getBrokerConfig()?.url ?? '';
+    this.enteredBrokerKey = '';
   }
 
   /** Re-evaluates the displayed rows (mode, save bar) without redrawing everything. */
@@ -173,6 +177,40 @@ export class DriveOnDemandSettingTab extends PluginSettingTab {
               this.refreshDisplay();
             });
           });
+        },
+      },
+      {
+        name: t('settings.legacyImport'),
+        desc: t('settings.legacyImportDesc'),
+        visible: () => this.plugin.hasLegacyDesktopCredentials(),
+        build: setting => {
+          setting.addButton(button => button.setButtonText(t('settings.legacyImport')).onClick(() => {
+            void this.plugin.importLegacyDesktopCredentials().then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
+        },
+      },
+      {
+        name: t('settings.brokerUrl'),
+        desc: t('settings.brokerDesc'),
+        build: setting => {
+          setting.addText(text => text.setValue(this.enteredBrokerUrl).setPlaceholder('https://…run.app').onChange(value => { this.enteredBrokerUrl = value; }));
+        },
+      },
+      {
+        name: t('settings.brokerKey'),
+        desc: t('settings.brokerKeyDesc'),
+        build: setting => {
+          setting.addText(text => {
+            text.inputEl.type = 'password';
+            text.setPlaceholder(this.plugin.getBrokerConfig() ? '••••••••' : '').onChange(value => { this.enteredBrokerKey = value; });
+          });
+          setting.addButton(button => button.setButtonText(t('settings.save')).onClick(() => {
+            const accessKey = this.enteredBrokerKey.trim() || this.plugin.getBrokerConfig()?.accessKey || '';
+            void this.plugin.setBrokerConfig({ url: this.enteredBrokerUrl, accessKey }).then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
+          if (this.plugin.getBrokerConfig()) setting.addButton(button => button.setButtonText(t('settings.brokerRemove')).onClick(() => {
+            void this.plugin.setBrokerConfig(null).then(() => this.refresh()).catch(error => new Notice(errorText(error)));
+          }));
         },
       },
       {

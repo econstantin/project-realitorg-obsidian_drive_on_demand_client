@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!package.json
+!service.mjs
+!server.mjs

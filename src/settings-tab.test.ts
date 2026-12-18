@@ -13,6 +13,8 @@ function fakePlugin(options: { connected?: boolean; byo?: { clientId: string; cl
     isConnected: async () => options.connected ?? false,
     accountEmail: async () => 'me@example.com',
     getByoConfig: () => options.byo ?? null,
+    getBrokerConfig: () => null,
+    hasLegacyDesktopCredentials: () => false,
     getWorkingRootName: () => null,
     getDrivePollingIntervalSeconds: () => 15,
     setDrivePollingIntervalSeconds: async () => {},
@@ -42,7 +44,7 @@ describe('DriveOnDemandSettingTab.getSettingDefinitions', () => {
   it('disconnected: account and mode only', async () => {
     const tab = await openTab();
     const names = visibleNames(tab.getSettingDefinitions() as Definition[]);
-    expect(names).toEqual(['Compte', 'Mode de connexion']);
+    expect(names).toEqual(['Compte', 'Mode de connexion', 'Service d’authentification HTTPS', 'Clé d’accès au service']);
   });
 
   it('connected: adds sync, the working folder and the vault settings', async () => {

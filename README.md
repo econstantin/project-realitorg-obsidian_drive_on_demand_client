@@ -34,7 +34,10 @@ client moving an item between those requests remains an API-level race.
 
 No individual authorization is required for new files created through Drive or
 other applications inside the chosen folder. The earlier per-file experiment is
-not used by this build. New sign-in currently requires Obsidian desktop.
+not used by this build. Direct sign-in requires Obsidian desktop. iOS sign-in uses a personal Cloud Run authentication service and has passed
+a live iPhone trial. See [Cloud Run setup](docs/setup-cloud-run.md).
+This build requires Obsidian 1.9.0 or later. Desktop upgrades offer an explicit
+local credential import; do not copy plugin `data.json` between devices.
 
 ## Status marks
 
@@ -57,12 +60,16 @@ not used by this build. New sign-in currently requires Obsidian desktop.
 
 ## Network use and privacy
 
-The plugin talks to Google only:
+File transfers go directly to Google. Authentication has two paths:
 
 - **Google sign-in** (`accounts.google.com`, `oauth2.googleapis.com`), to connect your account and renew your access. Sign-in happens on your device: Google returns to a temporary listener bound to `127.0.0.1` on a system-assigned port. The listener verifies the request and closes after the callback, cancellation, or timeout.
 - **Google Drive API** (`googleapis.com`), to list, download and upload the files you choose.
+- **Personal HTTPS authentication service**, only when configured: handles OAuth
+  code exchange and refresh for mobile, using its server-side Web client secret.
+  The service transiently processes tokens; files are not sent to it.
 
-No server of ours is involved: your files, tokens and notes stay between your device and Google. No telemetry, no ads. Details: [Privacy policy](PRIVACY.md).
+Direct desktop authentication needs no service. The optional mobile flow depends
+on the service you configure. No telemetry, no ads. Details: [Privacy policy](PRIVACY.md).
 
 Connections made before 1.11.0 used a sign-in server that is now shut down: reconnect once from the settings.
 

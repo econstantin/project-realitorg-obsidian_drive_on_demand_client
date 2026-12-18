@@ -19,6 +19,54 @@ function jsonResponse(status: number, body: unknown): HttpResponse {
 
 const DEVICE = { clientId: 'dev-id', clientSecret: 'dev-secret' };
 
+describe('broker token refresh dispatch', () => {
+  it('blocks background refresh until legacy credentials and tokens finish moving', async () => {
+    const store = memoryStore(); const http = vi.fn<HttpFn>(async () => jsonResponse(200, { access_token: 'fixture-access', expires_in: 3600 }));
+    const auth = new ObsidianDriveAuth({ store, http, deviceCredentials: DEVICE });
+    let release!: () => void; let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const importing = auth.importStoredSession(async () => {
+      await store.setRefresh('fixture-refresh', 'device'); entered();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await started; const reading = auth.getAccessToken();
+    await Promise.resolve(); expect(http).not.toHaveBeenCalled();
+    release(); await importing; expect(await reading).toBe('fixture-access');
+  });
+  it('invalidates a migration before disconnect clears the session', async () => {
+    const store = memoryStore(); const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE });
+    let release!: () => void; let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const importing = auth.importStoredSession(async current => {
+      entered(); await new Promise<void>(resolve => { release = resolve; });
+      expect(current()).toBe(false);
+    });
+    await started; const disconnecting = auth.disconnect(); release();
+    await expect(importing).rejects.toThrow('cancelled'); await disconnecting;
+    expect(await store.getRefresh()).toBeNull();
+  });
+  it('refreshes broker tokens only through the broker even with desktop credentials configured', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture-refresh', 'broker', 'https://www.googleapis.com/auth/drive');
+    const http = vi.fn<HttpFn>();
+    const brokerRefresh = vi.fn(async () => ({ accessToken: 'fixture-access', expiresIn: 3600 }));
+    const auth = new ObsidianDriveAuth({ store, http, brokerRefresh, deviceCredentials: DEVICE, byoCredentials: () => DEVICE, requiredScope: 'https://www.googleapis.com/auth/drive' });
+    expect(await auth.getAccessToken()).toBe('fixture-access'); expect(http).not.toHaveBeenCalled();
+    expect(brokerRefresh).toHaveBeenCalledWith('fixture-refresh');
+  });
+  it('retains a broker refresh token during an intermediary outage', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture-refresh', 'broker');
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE,
+      brokerRefresh: async () => { throw new Error('Authentication service request failed (502)'); } });
+    await expect(auth.getAccessToken()).rejects.toThrow('502'); expect(await store.getRefresh()).toBe('fixture-refresh');
+  });
+  it('forgets a revoked broker token while preserving the reconnect signal', async () => {
+    const store = memoryStore(); await store.setRefresh('fixture-refresh', 'broker');
+    const auth = new ObsidianDriveAuth({ store, http: vi.fn<HttpFn>(), deviceCredentials: DEVICE,
+      brokerRefresh: async () => { throw new Error('Google token invalid_grant'); } });
+    await expect(auth.getAccessToken()).rejects.toThrow('NEED_INTERACTIVE_AUTH'); expect(await store.getRefresh()).toBeNull();
+  });
+});
+
 function sentParams(http: HttpFn): URLSearchParams {
   const call = (http as unknown as { mock: { calls: Array<[{ url: string; body: string }]> } }).mock.calls[0][0];
   expect(call.url).toBe('https://oauth2.googleapis.com/token');

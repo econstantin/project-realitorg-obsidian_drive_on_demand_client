@@ -41,8 +41,11 @@ Google returns an authorization code. Do not disable account protections.
    Then choose the working folder in Obsidian. Use a disposable folder and empty
    test vault first; all new notes inside that vault will sync to it.
 
-The secret and refresh token are stored in the plugin's local data file with
-reversible obfuscation, not encryption. Each vault remains bound to one account.
+New credentials and refresh tokens are stored in vault-specific device local
+storage with reversible obfuscation, not encryption. Upgrading desktop installations
+can explicitly import their old credentials; mobile cannot import desktop state.
+For iOS, use the separate [personal Cloud Run service](setup-cloud-run.md), rather
+than entering desktop or Web client credentials on mobile. Each vault remains bound to one account.
 If you installed the per-file experiment, reconnect after this upgrade; notes are
 preserved and the old sync metadata is archived locally.
 

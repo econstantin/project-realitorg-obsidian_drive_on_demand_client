@@ -12,7 +12,7 @@ import type { WorkingRoot } from './working-root';
 import { CancelToken } from '../util/cancel-token';
 
 function adapter(): PersistAdapter { let data: Record<string, unknown> = {}; return { load: async () => data, save: async d => { data = d; } }; }
-const node = (path: string, isFolder = false): DriveNode => ({ id: `id:${path}`, name: path.split('/').pop()!, path, isFolder, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/plain', modifiedTime: 't', headRevisionId: 'r' });
+const node = (path: string, isFolder = false): DriveNode => ({ id: `id:${path}`, name: path.split('/').pop()!, path, isFolder, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/plain', modifiedTime: 't', headRevisionId: 'r', size: '6' });
 async function fixture(mobile = false) {
   setConfigDir('.obsidian');
   let root: WorkingRoot | null = { id: 'ROOT', name: 'chosen' };
@@ -296,5 +296,135 @@ describe('incremental discovery safety', () => {
     expect(results.every(r => r.status === 'rejected')).toBe(true);
     expect(f.children).toHaveBeenCalledOnce(); expect(f.content.size).toBe(0);
     expect(f.onStart).toHaveBeenCalledOnce(); expect(f.onFinish).toHaveBeenCalledOnce();
+  });
+});
+
+describe('bounded content prefetch', () => {
+  it('retries a failed prefetched read without replacing completed notes', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('notes', true), ...Array.from({ length: 4 }, (_, i) => node(`notes/${i}.md`))]);
+    let failed = false;
+    f.readText.mockImplementation(async id => {
+      if (id === 'id:notes/2.md' && !failed) { failed = true; throw new Error('temporary read failure'); }
+      return 'remote';
+    });
+    await expect(f.sync.sync()).rejects.toThrow('notes/2.md');
+    expect(f.content.get('notes/1.md')).toBe('remote');
+    expect(f.content.has('notes/2.md')).toBe(false);
+    expect(f.uploads).not.toHaveBeenCalled();
+    await f.sync.sync();
+    expect(f.content.get('notes/2.md')).toBe('remote');
+    expect(f.state.isSynced('notes/2.md')).toBe(true);
+    expect(f.readText.mock.calls.filter(([id]) => id === 'id:notes/1.md')).toHaveLength(1);
+  });
+
+  it('does not apply prefetched content after the working root changes', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('notes', true), ...Array.from({ length: 5 }, (_, i) => node(`notes/${i}.md`))]);
+    let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const parallel = new Promise<void>(r => { started = r; });
+    let active = 0;
+    f.readText.mockImplementation(async id => {
+      if (id === 'id:notes/0.md') return 'remote';
+      active++; if (active === 4) started(); await gate; return 'remote';
+    });
+    const first = f.sync.sync().then(() => undefined, error => error as unknown);
+    await parallel;
+    f.setRoot({ id: 'OTHER', name: 'other' });
+    const next = f.sync.sync();
+    await Promise.resolve();
+    expect(f.children.mock.calls.some(([id]) => id === 'OTHER')).toBe(false);
+    release(); expect(await first).toBeInstanceOf(Error); await next;
+    expect(f.content.get('notes/0.md')).toBe('remote');
+    expect(f.content.has('notes/1.md')).toBe(false);
+  });
+
+  it('drains reads on cancellation and leaves completed files available for retry', async () => {
+    const f = await fixture(true); const cancel = new CancelToken();
+    f.setPlan([node('notes', true), ...Array.from({ length: 5 }, (_, i) => node(`notes/${i}.md`))]);
+    let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const parallel = new Promise<void>(r => { started = r; });
+    let active = 0;
+    f.readText.mockImplementation(async id => {
+      if (id === 'id:notes/0.md') return 'remote';
+      active++; if (active === 4) started(); await gate; return 'remote';
+    });
+    const running = f.sync.sync(cancel).then(() => undefined, error => error as unknown);
+    await parallel; cancel.cancel();
+    let idle = false; const drained = f.sync.whenIdle().then(() => { idle = true; });
+    await Promise.resolve(); expect(idle).toBe(false);
+    release(); expect(await running).toBeInstanceOf(Error); await drained;
+    expect(f.content.get('notes/0.md')).toBe('remote');
+    expect(f.content.has('notes/1.md')).toBe(false);
+    f.readText.mockResolvedValue('remote'); await f.sync.sync();
+    expect(f.content.get('notes/4.md')).toBe('remote');
+    expect(f.state.isSynced('notes/4.md')).toBe(true);
+  });
+
+  it('overlaps independent downloads while preserving a local file created during a read', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('notes', true), ...Array.from({ length: 6 }, (_, i) => node(`notes/${i}.md`))]);
+    let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const parallel = new Promise<void>(r => { started = r; });
+    let active = 0; let peak = 0;
+    f.readText.mockImplementation(async id => {
+      if (id === 'id:notes/0.md') return 'remote';
+      active++; peak = Math.max(peak, active); if (active === 4) started();
+      await gate; active--; return 'remote';
+    });
+    const run = f.sync.sync().then(() => undefined, error => error as unknown);
+    await parallel;
+    f.content.set('notes/2.md', 'local edit');
+    release();
+    expect(await run).toBeInstanceOf(Error);
+    expect(peak).toBe(4);
+    expect(f.content.get('notes/2.md')).toBe('local edit');
+    expect(f.content.get('notes/5.md')).toBe('remote');
+    expect(f.state.isSynced('notes/2.md')).toBe(false);
+    expect(f.uploads).not.toHaveBeenCalled();
+  });
+});
+
+describe('bounded listing prefetch', () => {
+  it('isolates a prefetched ambiguous listing and does not upload after an incomplete inventory', async () => {
+    const f = await fixture();
+    const conflict = node('bad/same.md');
+    f.setPlan([node('a', true), node('bad', true), node('good', true),
+      conflict, { ...conflict, id: 'OTHER' }, node('good/safe.md')]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive path');
+    expect(f.content.get('good/safe.md')).toBe('remote');
+    expect(f.content.has('bad/same.md')).toBe(false);
+    expect(f.uploads).not.toHaveBeenCalled();
+  });
+
+  it('drains admitted listings before a new root starts', async () => {
+    const f = await fixture();
+    f.setPlan([node('a', true), node('b', true), node('c', true), node('d', true), node('e', true)]);
+    const original = f.children.getMockImplementation()!;
+    let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const parallel = new Promise<void>(r => { started = r; });
+    let active = 0; let peak = 0;
+    f.children.mockImplementation(async id => {
+      if (id !== 'ROOT' && id !== 'OTHER' && id !== 'id:a') {
+        active++; peak = Math.max(peak, active); if (active === 3) started();
+        await gate; active--;
+      }
+      return original(id);
+    });
+    const first = f.sync.sync().then(() => undefined, error => error as unknown);
+    await parallel;
+    f.setRoot({ id: 'OTHER', name: 'other' });
+    const next = f.sync.sync();
+    await Promise.resolve();
+    expect(f.children.mock.calls.some(([id]) => id === 'OTHER')).toBe(false);
+    release();
+    expect(await first).toBeInstanceOf(Error);
+    await next;
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(f.children.mock.calls.at(-1)?.[0]).toBe('OTHER');
   });
 });

@@ -11,6 +11,7 @@ export type CheckState = 'checked' | 'partial' | 'unchecked';
 export class SelectiveSyncState {
   private synced = new Set<string>();
   private full = new Set<string>();
+  private persistedSynced = new Set<string>();
 
   constructor(private adapter: PersistAdapter) {}
 
@@ -21,13 +22,16 @@ export class SelectiveSyncState {
     // normalize to NFC on load → migrates legacy NFD keys
     this.synced = new Set(Array.isArray(sf) ? (sf as string[]).map(toNfc) : []);
     this.full = new Set(Array.isArray(ff) ? (ff as string[]).map(toNfc) : []);
+    this.persistedSynced = new Set(this.synced);
   }
 
   private async persist(): Promise<void> {
     const d = await this.adapter.load();
-    d.syncedFiles = [...this.synced];
+    const synced = [...this.synced];
+    d.syncedFiles = synced;
     d.fullFolders = [...this.full];
     await this.adapter.save({ ...d });
+    this.persistedSynced = new Set(synced);
   }
 
   isSynced(path: string): boolean {
@@ -83,6 +87,7 @@ export class SelectiveSyncState {
   async setFileSynced(path: string, on: boolean): Promise<void> {
     const np = toNfc(path);
     if (on) {
+      if (this.synced.has(np) && this.persistedSynced.has(np)) return;
       this.synced.add(np);
     } else {
       this.synced.delete(np);

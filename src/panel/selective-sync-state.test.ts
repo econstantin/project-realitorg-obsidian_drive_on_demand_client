@@ -142,3 +142,23 @@ describe('SelectiveSyncState', () => {
     expect(s.isSynced(base.normalize('NFC'))).toBe(true);
   });
 });
+
+describe('durable unchanged selections', () => {
+  it('retries a failed save before treating a selection as already persisted', async () => {
+    let stored: Record<string, unknown> = {};
+    let fail = true;
+    let saves = 0;
+    const state = new SelectiveSyncState({
+      load: async () => structuredClone(stored),
+      save: async data => { saves++; if (fail) { fail = false; throw new Error('disk failure'); } stored = structuredClone(data); },
+    });
+    await state.load();
+    await expect(state.setFileSynced('note.md', true)).rejects.toThrow('disk failure');
+    await state.setFileSynced('note.md', true);
+    await state.setFileSynced('note.md', true);
+    expect(saves).toBe(2);
+    const restored = new SelectiveSyncState({ load: async () => stored, save: async () => {} });
+    await restored.load();
+    expect(restored.isSynced('note.md')).toBe(true);
+  });
+});

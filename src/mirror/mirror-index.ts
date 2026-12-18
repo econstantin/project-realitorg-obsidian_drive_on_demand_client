@@ -65,6 +65,21 @@ export class MirrorIndex {
     await this.persist();
   }
 
+  /** Commit the content baseline and hydrated flag together after the file write. */
+  async completeHydration(path: string, expected: MirrorEntry, baseline: { syncedHash: string } | { md5Checksum: string }): Promise<void> {
+    const np = toNfc(path);
+    const previous = this.entries[np];
+    if (previous !== expected || previous.hydrated) throw new Error(`Hydration target changed while writing: ${path}`);
+    const completed = { ...previous, ...baseline, hydrated: true };
+    this.entries[np] = completed;
+    try { await this.persist(); }
+    catch (error) {
+      // Do not undo a different entry installed while persistence was pending.
+      if (this.entries[np] === completed) this.entries[np] = previous;
+      throw error;
+    }
+  }
+
   async markHydrated(path: string): Promise<void> {
     const e = this.entries[toNfc(path)];
     if (!e) return;

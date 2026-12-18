@@ -1,4 +1,4 @@
-import { assertUniqueDrivePaths, isFolder, type DriveClient, type DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, isFolder, type DriveClient, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import { isIgnored } from '../mirror/tree-mirror';
 import type { VaultOps } from '../mirror/tree-mirror';
 import { CancelToken, CancelledError } from '../util/cancel-token';
@@ -90,11 +90,33 @@ export class FolderRootSync {
     const asTreeNode = (node: DriveNode): TreeNode => ({ ...node, meta: node });
     const directories: DirectoryListing[] = [{ id: root.id, path: '' }];
     const identities = new Map<string, string>([[root.id, '']]);
+    // Prefetch independent directory listings, but validate and apply them in
+    // discovery order. Each children() call retains its own live scope check.
+    const listings = new Map<DirectoryListing, Promise<{ ok: true; children: DriveMeta[] } | { ok: false; error: unknown }>>();
+    const running = new Set<Promise<void>>();
+    let nextListing = 0;
+    let consumed = 0;
+    let listingConcurrency = 1;
+    let stopping = false;
+    const prefetch = () => {
+      while (!stopping && !token.isCancelled && current() && ![...callers].some(c => c.isCancelled)
+        && running.size < listingConcurrency && nextListing < directories.length && nextListing < consumed + 4) {
+        const directory = directories[nextListing++];
+        const listing = this.options.drive.children(directory.id).then(
+          children => ({ ok: true as const, children }), (error: unknown) => ({ ok: false as const, error }),
+        );
+        listings.set(directory, listing);
+        const pending = listing.then(() => { running.delete(pending); if (listingConcurrency > 1) prefetch(); });
+        running.add(pending);
+      }
+    };
     try {
       token.throwIfCancelled();
       this.options.onStart?.(token);
+      prefetch();
       for (let i = 0; i < directories.length; i++) {
         const directory = directories[i];
+        consumed = i;
         const markFailed = () => {
           for (let entry: DirectoryListing | undefined = directory; entry; entry = entry.parent) entry.failed = true;
         };
@@ -102,8 +124,10 @@ export class FolderRootSync {
         report('listing', directory.path);
         try {
           // children() finishes ALL pages and retains its live ancestry checks.
-          const children = await this.options.drive.children(directory.id);
+          const listing = await listings.get(directory)!;
           token.throwIfCancelled();
+          if (!listing.ok) throw listing.error;
+          const children = listing.children;
           const nodes = children.map(meta => {
             // A Drive name is one path component. Separators could otherwise alias
             // a file discovered later, after an early download had already begun.
@@ -149,6 +173,8 @@ export class FolderRootSync {
           for (const node of directory.children.filter(n => n.isFolder)) {
             if (!failed.some(p => p === node.path || node.path.startsWith(p + '/'))) directories.push({ id: node.id, path: node.path, node, parent: directory });
           }
+          if (i > 0) listingConcurrency = 4;
+          prefetch();
         } catch (error) {
           token.throwIfCancelled();
           if (isNetworkError(error)) throw error;
@@ -157,6 +183,7 @@ export class FolderRootSync {
           // No items from an invalid/ambiguous sibling listing were applied.
           // Independent directories can still be discovered and downloaded.
         }
+        prefetch();
       }
       // Children finish before their parents can claim full offline availability.
       for (const directory of [...directories].reverse()) {
@@ -185,6 +212,10 @@ export class FolderRootSync {
     } catch (error) {
       this.options.onFinish?.(error, { ...progress });
       throw error;
+    } finally {
+      // A root transition must drain every admitted request before proceeding.
+      stopping = true;
+      await Promise.allSettled([...running]);
     }
   }
 }

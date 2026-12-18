@@ -14,7 +14,7 @@ import type { WorkingRoot } from './working-root';
 import { errorText } from '../util/error-text';
 
 const FOLDER = 'application/vnd.google-apps.folder';
-const item = (id: string, name: string, parent = 'ROOT', folder = false): DriveMeta => ({ id, name, parents: [parent], mimeType: folder ? FOLDER : 'text/markdown', modifiedTime: 't', headRevisionId: 'r' });
+const item = (id: string, name: string, parent = 'ROOT', folder = false): DriveMeta => ({ id, name, parents: [parent], mimeType: folder ? FOLDER : 'text/markdown', modifiedTime: 't', headRevisionId: 'r', size: '15' });
 const adapter = () => { let data = {}; return { load: async () => data, save: async (next: object) => { data = next; } }; };
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
 
@@ -118,6 +118,17 @@ describe('incremental discovery through the scoped Drive client', () => {
     await expect(f.sync.sync()).rejects.toThrow('outside the working folder');
     expect(f.files.get('note.md')).not.toBe('downloaded note');
     expect(f.requests.some(r => r.url.includes('alt=media'))).toBe(false);
+  });
+
+  it('does not fetch a prefetched note whose live ancestry moved outside the root', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('FIRST', 'first.md', 'DIR'), item('MOVED', 'moved.md', 'DIR')]);
+    f.before(async request => {
+      if (new URL(request.url).pathname.endsWith('/MOVED')) f.metas.get('MOVED')!.parents = ['OUTSIDE'];
+    });
+    await expect(f.sync.sync()).rejects.toThrow('moved.md');
+    expect(f.files.get('notes/first.md')).toBe('downloaded note');
+    expect(f.files.has('notes/moved.md')).toBe(false);
+    expect(f.requests.some(r => new URL(r.url).pathname.endsWith('/MOVED') && new URL(r.url).searchParams.get('alt') === 'media')).toBe(false);
   });
 
   it('rejects a delayed listing when the working-root object changes', async () => {

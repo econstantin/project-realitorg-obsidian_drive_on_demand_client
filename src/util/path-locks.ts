@@ -10,12 +10,19 @@ export class PathLocks {
   }
 
   run<T>(path: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.tails.get(path) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
+    return this.runMany([path], fn);
+  }
+
+  /** Reserve a whole removal subtree at once, before waiting on prior transfers. */
+  runMany<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
+    const keys = [...new Set(paths)];
+    const previous = keys.map(path => this.tails.get(path)).filter((tail): tail is Promise<unknown> => tail !== undefined);
+    const ready = previous.length === 1 ? previous[0] : previous.length ? Promise.all(previous) : Promise.resolve();
+    const next = ready.then(fn, fn);
     const tail = next.catch(() => undefined);
-    this.tails.set(path, tail);
+    for (const path of keys) this.tails.set(path, tail);
     void tail.then(() => {
-      if (this.tails.get(path) === tail) this.tails.delete(path);
+      for (const path of keys) if (this.tails.get(path) === tail) this.tails.delete(path);
     });
     return next;
   }

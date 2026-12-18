@@ -13,6 +13,7 @@ import { md5 } from '../util/md5';
 import { hashContent } from '../util/content-hash';
 import { isText } from '../mirror/hydrator';
 import { isConflictCopy } from './conflicts';
+import type { PathLocks } from '../util/path-locks';
 import { LocalSyncError } from '../util/local-sync-error';
 
 interface RemoteDrive {
@@ -44,7 +45,7 @@ interface RemotePull {
 interface RemoteVault {
   rename(oldPath: string, newPath: string): Promise<void>;
   /** To the vault's `.trash`, never a permanent deletion. */
-  trashToVault(path: string): Promise<void>;
+  trashToVault(path: string, assertSafe?: () => void): Promise<void>;
   isEmptyFolder?(path: string): boolean;
   remove?(path: string): Promise<void>;
   readBinary?(path: string): Promise<ArrayBuffer>;
@@ -78,6 +79,10 @@ export interface RepairOptions {
 export interface RemoteChangeSyncOptions {
   /** Pause admission of new local reconciliation jobs during working-folder transitions. */
   canRun?: () => boolean;
+  /** Shared with push/pull: transfers must not overlap removal or untracking. */
+  locks?: PathLocks;
+  /** Changes on this device invalidate asynchronous removal validation. */
+  localChangeVersion?: () => number;
   drive: RemoteDrive;
   index: MirrorIndex;
   state: SelectiveSyncState;
@@ -111,7 +116,7 @@ export interface RemoteChangeSyncOptions {
  *     folders not synced yet too; moved out of the working root → like a deletion;
  *   - content modified → pulled;
  *   - deleted, trashed or no longer accessible → vault `.trash`, unless
- *     local changes were not pushed yet (the file is then only forgotten).
+ *     local changes were not pushed yet (deletion is deferred as a conflict).
  *  Only downloads new Drive files under a fully synced folder.
  *  Complements the 5 s refresh of open notes. */
 export class RemoteChangeSync {
@@ -420,13 +425,12 @@ export class RemoteChangeSync {
   }
 
   /** Items gone from the drive found by the last repair, approved by the user: vault `.trash`
-   *  (unpushed edits kept, only forgotten). */
+   *  (unpushed edits stay tracked and block removal). */
   private async trashPendingNow(): Promise<number> {
-    const paths = this.pendingRemovals;
-    this.pendingRemovals = [];
+    const paths = [...this.pendingRemovals];
     for (const p of paths) {
-      if (!this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
-      await untrackPaths(this.opts.index, this.opts.state, p);
+      await this.removeLocal(p);
+      this.pendingRemovals = this.pendingRemovals.filter(path => path !== p);
     }
     if (paths.length > 0) this.opts.onRemoteChanges?.();
     return paths.length;
@@ -616,14 +620,60 @@ export class RemoteChangeSync {
     }
   }
 
+  private removalPaths(path: string): string[] {
+    const under = (p: string) => p === path || p.startsWith(path + '/');
+    return [...new Set([path, ...this.opts.index.paths().filter(under), ...(this.opts.localFiles?.() ?? []).map(f => f.path).filter(under)])];
+  }
+
+  /** Validate disk baselines and retain a guard for changes during asynchronous
+   * reads, including edits to descendants already checked earlier in the pass. */
+  private async prepareRemovalGuard(path: string): Promise<() => void> {
+    const paths = this.removalPaths(path);
+    const entries = new Map(paths.map(p => [p, JSON.stringify(this.opts.index.get(p))]));
+    const version = this.opts.localChangeVersion?.();
+    for (const p of paths) {
+      if (this.opts.hasPendingPush?.(p)) throw new LocalSyncError(`Deletion conflict: local edits are waiting to upload: ${p}`);
+      const entry = this.opts.index.get(p);
+      if (entry?.isFolder || this.opts.vault.exists && !(await this.opts.vault.exists(p))) continue;
+      const vault = this.opts.vault;
+      if (!vault.readText || !vault.readBinary) throw new LocalSyncError(`Cannot verify local edits before deletion: ${p}`);
+      const unchanged = entry && (!entry.hydrated
+        ? (await vault.readBinary(p)).byteLength === 0
+        : (isText(entry.mimeType, p)
+        ? entry.syncedHash && hashContent(await vault.readText(p)) === entry.syncedHash
+        : entry.md5Checksum && md5(await vault.readBinary(p)) === entry.md5Checksum));
+      if (!unchanged) throw new LocalSyncError(`Deletion conflict: local edits are preserved at ${p}. Save them elsewhere or resolve the deletion before retrying.`);
+    }
+    // This guard is synchronous and is called again by the vault adapter after
+    // its last asynchronous existence check, immediately before trashLocal.
+    return () => {
+      const current = this.removalPaths(path);
+      if (version !== this.opts.localChangeVersion?.() || current.length !== paths.length
+        || current.some(p => !entries.has(p) || entries.get(p) !== JSON.stringify(this.opts.index.get(p)))
+        || current.some(p => this.opts.hasPendingPush?.(p))) {
+        throw new LocalSyncError(`Deletion conflict: local edits or descendants changed while checking ${path}. Retry after synchronization.`);
+      }
+    };
+  }
+
+  private removeLocal(path: string): Promise<void> {
+    const remove = async () => {
+      const assertSafe = await this.prepareRemovalGuard(path);
+      assertSafe();
+      await this.opts.vault.trashToVault(path, assertSafe);
+      await untrackPaths(this.opts.index, this.opts.state, path);
+    };
+    return this.opts.locks ? this.opts.locks.runMany(this.removalPaths(path), remove) : remove();
+  }
+
   private async applyRemovals(paths: string[], onFailure?: (path: string, error: unknown) => void): Promise<void> {
     if (paths.length === 0) return;
     const propagate =
       paths.length <= MASS_DELETE_THRESHOLD || ((await this.opts.confirmMassDelete?.(paths.length)) ?? false);
     for (const p of paths) {
       try {
-        if (propagate && !this.opts.hasPendingPush?.(p)) await this.opts.vault.trashToVault(p);
-        await untrackPaths(this.opts.index, this.opts.state, p);
+        if (propagate) await this.removeLocal(p);
+        else await untrackPaths(this.opts.index, this.opts.state, p);
       } catch (error) {
         if (!onFailure || isNetworkError(error)) throw error;
         onFailure(p, error);

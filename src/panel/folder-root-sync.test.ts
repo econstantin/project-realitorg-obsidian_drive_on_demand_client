@@ -78,3 +78,14 @@ describe('chosen-folder recursive discovery', () => {
     await expect(f.sync.sync()).rejects.toThrow('Cancelled'); expect(f.content.size).toBe(0); expect(f.uploads).not.toHaveBeenCalled();
   });
 });
+
+describe('concurrent creation discovery', () => {
+  it.each([false, true])('preserves both same-path Drive IDs and local content (folder=%s)', async isFolder => {
+    const f = await fixture(); f.content.set('note.md', 'local');
+    const first = node(isFolder ? 'dir' : 'note.md', isFolder);
+    f.setPlan([first, { ...first, id: 'OTHER' }, ...(isFolder ? [node('dir/child.md')] : [])]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive path');
+    expect(f.content.get('note.md')).toBe('local'); expect(f.index.paths()).toEqual([]);
+    expect(f.uploads).not.toHaveBeenCalled();
+  });
+});

@@ -140,11 +140,15 @@ export class ObsidianVaultOps implements VaultOps {
 
   /** Like `remove`, but always to the vault's `.trash`, whatever the deletion preference:
    *  a deletion coming from Drive remains recoverable locally. */
-  async trashToVault(path: string): Promise<void> {
+  async trashToVault(path: string, assertSafe?: () => void): Promise<void> {
     const p = normalizePath(path);
     assertSafePath(p);
-    this.markRemoved?.(p);
-    if (await this.vault.adapter.exists(p)) await this.vault.adapter.trashLocal(p);
+    const exists = await this.vault.adapter.exists(p);
+    assertSafe?.();
+    if (exists) {
+      this.markRemoved?.(p);
+      await this.vault.adapter.trashLocal(p);
+    }
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {

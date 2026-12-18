@@ -1,3 +1,4 @@
+import { DeletionConflictError, type DeleteBaseline } from '../drive/drive-client';
 import type { PersistAdapter } from '../auth/token-store';
 import type { MirrorIndex } from '../mirror/mirror-index';
 import type { SelectiveSyncState } from './selective-sync-state';
@@ -43,7 +44,7 @@ export interface LocalDeleteRelayOptions {
   rootId?: () => string;
   index: MirrorIndex;
   state: SelectiveSyncState;
-  drive: { trashFile(fileId: string): Promise<void> };
+  drive: { trashFile(fileId: string, baseline: DeleteBaseline): Promise<void> };
   outbox?: { all(): string[]; remove(path: string): Promise<void> };
   isPluginRemoval: (path: string) => boolean;
   /** More than MASS_DELETE_THRESHOLD items: true if the user confirms. */
@@ -51,13 +52,15 @@ export interface LocalDeleteRelayOptions {
   delayMs?: number;
   onError?: (path: string, err: unknown) => void;
   onDone?: () => void;
+  /** A changed remote item cancels this deletion and is rediscovered normally. */
+  onConflict?: (path: string, err: unknown) => void;
 }
 
 /** Propagates to Drive a deletion made by the user in the vault: the tracked item
  *  goes to the Drive trash (recoverable for 30 days), never a permanent deletion.
  *  Events are batched (`delayMs`): deleting a folder emits one per file, and the
  *  confirmation threshold applies to the whole batch. */
-interface PendingDelete { path: string; driveId: string; root: string; approved: boolean; items: { path: string; driveId: string }[] }
+interface PendingDelete { path: string; driveId: string; root: string; approved: boolean; items: { path: string; driveId: string; isFolder?: boolean; headRevisionId?: string; md5Checksum?: string; deleted?: boolean }[] }
 
 export class LocalDeleteRelay {
   private records = new Map<string, PendingDelete>();
@@ -93,7 +96,8 @@ export class LocalDeleteRelay {
       const entry = this.opts.index.get(target);
       if (!entry || this.records.has(entry.driveId)) continue;
       const items = this.opts.index.paths().filter(p => p === target || p.startsWith(target + '/'))
-        .map(p => ({ path: p, driveId: this.opts.index.get(p)!.driveId }));
+        .map(p => { const e = this.opts.index.get(p)!; return { path: p, driveId: e.driveId,
+          isFolder: e.isFolder, headRevisionId: e.headRevisionId, md5Checksum: e.md5Checksum }; });
       this.records.set(entry.driveId, { path: target, driveId: entry.driveId, root: this.opts.rootId?.() ?? 'root', approved: false, items });
     }
     // Record the event immediately, rather than waiting for the debounce/network attempt.
@@ -130,12 +134,19 @@ export class LocalDeleteRelay {
     }
   }
 
+  private async complete(record: PendingDelete): Promise<void> {
+    await this.forget(record);
+    for (const item of record.items) this.records.delete(item.driveId);
+    await this.persist();
+  }
+
   private async apply(): Promise<void> {
     const roots = topLevel([...this.records.values()].map(r => r.path));
     const records = [...this.records.values()].filter(r => roots.includes(r.path));
     if (!records.length) return;
     const unapproved = records.filter(r => !r.approved);
-    const allowed = unapproved.length <= MASS_DELETE_THRESHOLD || await this.opts.confirmMass(unapproved.length);
+    const count = unapproved.reduce((sum, r) => sum + Math.max(1, r.items.filter(item => !item.isFolder).length), 0);
+    const allowed = count <= MASS_DELETE_THRESHOLD || await this.opts.confirmMass(count);
     if (!allowed) {
       for (const r of unapproved) {
         await this.forget(r);
@@ -149,11 +160,24 @@ export class LocalDeleteRelay {
     for (const r of records) {
       try {
         if (r.root !== (this.opts.rootId?.() ?? 'root')) throw new Error('Pending deletions belong to another working folder.');
-        await this.opts.drive.trashFile(r.driveId);
-        await this.forget(r);
-        for (const item of r.items) this.records.delete(item.driveId);
-        await this.persist();
-      } catch (e) { failure = e instanceof Error ? e : new Error('Drive deletion failed; pending deletions retained.'); this.opts.onError?.(r.path, e); }
+        // Never trash a folder recursively: neither its revision nor its ETag
+        // guards children edited or created by another device. Empty containers
+        // remain on Drive; delete only the captured files with per-file guards.
+        for (const item of r.items) {
+          if (item.isFolder || item.deleted) continue;
+          await this.opts.drive.trashFile(item.driveId, { headRevisionId: item.headRevisionId, md5Checksum: item.md5Checksum });
+          item.deleted = true;
+          await this.persist(); // partial success survives a lost connection/restart
+        }
+        await this.complete(r);
+      } catch (e) {
+        if (e instanceof DeletionConflictError) {
+          // Release the tombstone so the newer remote version can return locally.
+          await this.complete(r);
+          this.opts.onConflict?.(r.path, e);
+          continue;
+        }
+        failure = e instanceof Error ? e : new Error('Drive deletion failed; pending deletions retained.'); this.opts.onError?.(r.path, e); }
     }
     this.opts.onDone?.();
     if (failure) throw failure;

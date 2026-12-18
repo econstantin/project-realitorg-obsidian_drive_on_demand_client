@@ -329,7 +329,7 @@ describe('working-folder enforcement', () => {
     ['create text', (d, id) => d.createFile(id, 'private.md', 'private note')],
     ['create binary', (d, id) => d.createBinaryFile(id, 'private.png', new ArrayBuffer(1), 'image/png')],
     ['create folder', (d, id) => d.createDriveFolder(id, 'private')],
-    ['trash', (d, id) => d.trashFile(id)],
+    ['trash', (d, id) => d.trashFile(id, {})],
     ['move', (d, id) => d.moveFile(id, { addParentId: 'selected' })],
   ];
   it.each(operations)('blocks outside %s before any content/list/write request', async (_name, operation) => {
@@ -350,14 +350,14 @@ describe('working-folder enforcement', () => {
     expect(http.mock.calls.some(([req]) => req.method === 'PATCH')).toBe(true);
     http.mockClear(); items.newfile.parents = ['outside'];
     await expect(drive.readBinary('newfile')).rejects.toThrow('outside');
-    await expect(drive.trashFile('newfile')).rejects.toThrow('outside');
+    await expect(drive.trashFile('newfile', {})).rejects.toThrow('outside');
     expect(http.mock.calls.some(([req]) => req.method || req.url.includes('alt=media'))).toBe(false);
   });
   it('allows listing and creation under the selected root, while refusing root edits', async () => {
     const { drive, http } = fixture();
     await drive.children('selected'); await drive.createDriveFolder('selected', 'new folder');
     http.mockClear();
-    await expect(drive.trashFile('selected')).rejects.toThrow('itself');
+    await expect(drive.trashFile('selected', {})).rejects.toThrow('itself');
     await expect(drive.updateText('selected', 'x')).rejects.toThrow('itself');
     await expect(drive.moveFile('selected', { addParentId: 'child' })).rejects.toThrow('itself');
     expect(http).not.toHaveBeenCalled();
@@ -400,7 +400,7 @@ describe('working-folder enforcement', () => {
   });
   it('allows outside reconciliation metadata and acknowledges 404 without sending trash', async () => {
     const { drive, http } = fixture();
-    await drive.fileStatus('outside'); await drive.trashFile('missing');
+    await drive.fileStatus('outside'); await drive.trashFile('missing', {});
     expect(http.mock.calls.some(([req]) => req.method)).toBe(false);
   });
   it('keeps unscoped folder picker reads available before a folder is selected', async () => {
@@ -408,5 +408,72 @@ describe('working-folder enforcement', () => {
     await browse.children('root'); await browse.children('outside');
     expect(http).toHaveBeenCalledTimes(2);
     expect(new URL(http.mock.calls[0][0].url).searchParams.get('q')).toBe("'root' in parents and trashed=false");
+  });
+});
+
+
+describe('durable concurrent-write preservation', () => {
+  it.each(['text', 'binary'])('pins every uploaded %s revision in the upload request itself', async kind => {
+    const http = vi.fn<HttpFn>(async () => res(200, { headRevisionId: 'R' }));
+    const drive = new DriveClient(http, token);
+    if (kind === 'text') await drive.updateText('F', 'edit');
+    else await drive.updateBinary('F', new ArrayBuffer(1), 'application/pdf');
+    expect(new URL(http.mock.calls[0][0].url).searchParams.get('keepRevisionForever')).toBe('true');
+  });
+});
+
+describe('guarded deletion', () => {
+  it('does not trash content edited since the durable deletion snapshot', async () => {
+    const http = vi.fn<HttpFn>(async () => res(200, { etag: '"new"', headRevisionId: 'r2', mimeType: 'text/plain' }));
+    await expect(new DriveClient(http, token).trashFile('F', { headRevisionId: 'r1' })).rejects.toThrow('Deletion conflict');
+    expect(http.mock.calls.every(([request]) => !request.method)).toBe(true);
+  });
+
+  it('rejects a write racing between the baseline check and metadata PATCH', async () => {
+    let trashed = false;
+    const http = vi.fn<HttpFn>(async request => {
+      if (!request.method) return res(200, { etag: '"r1"', headRevisionId: 'r1', mimeType: 'text/plain' });
+      // Independent editor commits r2 after GET. A conditional metadata write fails.
+      if (request.headers?.['If-Match'] === '"r1"') return res(412, {});
+      trashed = true; return res(200, {});
+    });
+    await expect(new DriveClient(http, token).trashFile('F', { headRevisionId: 'r1' })).rejects.toThrow('Deletion conflict');
+    expect(trashed).toBe(false);
+    expect(http.mock.calls[1][0].body).toBe(JSON.stringify({ labels: { trashed: true } }));
+  });
+
+  it.each([{}, { headRevisionId: 'r1' }])('fails closed without a baseline or a strong ETag: %j', async baseline => {
+    const http = vi.fn<HttpFn>(async () => res(200, { headRevisionId: 'r1', mimeType: 'text/plain' }));
+    await expect(new DriveClient(http, token).trashFile('F', baseline)).rejects.toThrow('Deletion conflict');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('never treats a folder ETag as protection for its descendants', async () => {
+    const http = vi.fn<HttpFn>(async () => res(200, { etag: '"folder"', headRevisionId: 'r1', mimeType: 'application/vnd.google-apps.folder' }));
+    await expect(new DriveClient(http, token).trashFile('D', { headRevisionId: 'r1' })).rejects.toThrow('Deletion conflict');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('deletion baseline precedence', () => {
+  it('accepts a matching revision even when a text upload left a stale checksum', async () => {
+    const http = vi.fn<HttpFn>(async request => res(200, request.method ? { id: 'F' } :
+      { etag: '"r2"', headRevisionId: 'r2', md5Checksum: 'new-content', mimeType: 'text/plain' }));
+    await new DriveClient(http, token).trashFile('F', { headRevisionId: 'r2', md5Checksum: 'old-content' });
+    expect(http.mock.calls[1][0].headers?.['If-Match']).toBe('"r2"');
+  });
+
+  it('rejects an intervening revision even if its checksum matches stale metadata', async () => {
+    const http = vi.fn<HttpFn>(async () => res(200, { etag: '"r3"', headRevisionId: 'r3', md5Checksum: 'old-content', mimeType: 'text/plain' }));
+    await expect(new DriveClient(http, token).trashFile('F', { headRevisionId: 'r2', md5Checksum: 'old-content' })).rejects.toThrow('Deletion conflict');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a checksum-only baseline when no revision was captured', async () => {
+    const http = vi.fn<HttpFn>(async request => res(200, request.method ? { id: 'F' } :
+      { etag: '"r2"', md5Checksum: 'content', mimeType: 'application/pdf' }));
+    await new DriveClient(http, token).trashFile('F', { md5Checksum: 'content' });
+    expect(http.mock.calls[1][0].method).toBe('PATCH');
   });
 });

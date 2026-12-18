@@ -316,3 +316,39 @@ describe('PushManager', () => {
     });
   });
 });
+
+describe('independent devices interleaving writes', () => {
+  it.each(['text', 'binary'])('retains both %s revisions when both devices read the same predecessor', async kind => {
+    const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+    let reads = 0; let release!: () => void;
+    const bothRead = new Promise<void>(resolve => { release = resolve; });
+    const versions: { content: string; retained: boolean }[] = [];
+    const http: HttpFn = async request => {
+      let data: object;
+      if (request.method === 'PATCH') {
+        const content = typeof request.body === 'string' ? request.body : new TextDecoder().decode(request.body);
+        versions.push({ content, retained: new URL(request.url).searchParams.get('keepRevisionForever') === 'true' });
+        data = { headRevisionId: `r${versions.length}`, md5Checksum: md5(bytes(content)) };
+      } else {
+        if (++reads === 2) release();
+        await bothRead; // both clients see r0 before either can upload
+        data = { headRevisionId: 'r0', md5Checksum: md5(bytes('base')) };
+      }
+      return { status: 200, text: JSON.stringify(data), json: <T>() => data as T };
+    };
+    const clients = await Promise.all(['alpha', 'beta'].map(async content => {
+      const index = new MirrorIndex(ad()); await index.load();
+      const path = kind === 'text' ? 'n.md' : 'n.pdf';
+      await index.set(path, ENTRY({ headRevisionId: 'r0', syncedHash: hashContent('base'),
+        mimeType: kind === 'text' ? 'text/markdown' : 'application/pdf', md5Checksum: md5(bytes('base')) }));
+      const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced(path, true);
+      const vault = { ...vaultReturning(content), readBinary: async () => bytes(content) };
+      return { path, index, push: new PushManager({ vault, drive: new DriveClient(http, async () => 'AT'), index, state }) };
+    }));
+    await Promise.all(clients.map(client => client.push.flush(client.path)));
+    // A last-writer-wins head is unavoidable without a verified media CAS. The
+    // losing upload remains a durable revision, rather than purgeable history.
+    expect(versions.filter(version => version.retained).map(version => version.content).sort()).toEqual(['alpha', 'beta']);
+    expect(new Set(clients.map(client => client.index.get(client.path)?.headRevisionId)).size).toBe(2);
+  });
+});

@@ -1,4 +1,4 @@
-import type { DriveClient, DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, type DriveClient, type DriveNode } from '../drive/drive-client';
 import { isIgnored } from '../mirror/tree-mirror';
 import type { VaultOps } from '../mirror/tree-mirror';
 import { CancelToken, CancelledError } from '../util/cancel-token';
@@ -42,6 +42,7 @@ export class FolderRootSync {
     }();
     const nodes = await this.options.drive.subtree(root.id, '', token);
     token.throwIfCancelled();
+    assertUniqueDrivePaths(nodes);
     const failures: string[] = [];
     const asTreeNode = (node: DriveNode): TreeNode => ({ id: node.id, name: node.name, path: node.path, isFolder: node.isFolder, meta: node });
     for (const node of nodes.filter(n => !n.path.includes('/') && !isIgnored(n.path))) {

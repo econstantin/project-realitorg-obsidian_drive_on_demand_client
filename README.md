@@ -52,11 +52,14 @@ local credential import; do not copy plugin `data.json` between devices.
 
 - **Two-way sync**: edits, new files, renames, moves and deletions follow in both directions, PDFs and images included.
 - **Works offline**: changes made without a connection are sent when you are back online.
-- **Never loses data**: deletions go to a trash (Drive's or the vault's). If a file changed on both sides, the drive version is kept aside, and you choose which to keep from the conflicts screen.
+- **Conflict protection**: observed conflicting edits produce a local conflict copy. Every uploaded file revision is also retained in Drive, so simultaneous plugin uploads remain recoverable through Drive's **Manage versions**. Duplicate names stop discovery with an error instead of selecting one identity.
+- **Deletion protection**: remote deletions pause when local files or descendants have unsent edits. Queued local deletions compare the original content baseline and use a conditional per-file metadata update. Changed remote files are preserved and downloaded again. Folder containers remain on Drive, protecting children created during deletion.
 - **Repair**: one tap checks every synced item against the drive and sets everything straight.
 - **Google Docs, Sheets and Slides**: synced as link notes that open the native editor.
 - **Working folder**: use one chosen Drive folder as the root of your vault, with recursive automatic discovery.
 - **English and French**, following your Obsidian language.
+
+Drive permits at most **200 retained revisions per file**, and those revisions use storage. At that limit an upload may fail and remain pending; review retained versions in Drive before retrying. Retaining revisions does not merge simultaneous edits or guarantee an immediate local conflict copy for a write that races another upload. The concurrency changes still require a live desktop/iPhone trial before using this fork as the main vault's only sync service.
 
 ## Network use and privacy
 

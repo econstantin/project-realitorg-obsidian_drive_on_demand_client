@@ -26,6 +26,32 @@ describe('ActivityStore', () => {
     expect(cb).toHaveBeenCalled();
   });
 
+  it('retains Repair approvals through repeated discovery completions without growing ordinary history', () => {
+    const store = new ActivityStore();
+    const relink = vi.fn(); const trash = vi.fn();
+    store.start('Repair: relink').finish('Approval needed', { label: 'Sort 12 files', run: relink });
+    const relinkJob = store.awaiting()!;
+    store.start('Repair: trash').finish('Approval needed', { label: 'Trash 37 files', run: trash });
+    const trashJob = store.awaiting()!;
+    const active = store.start('Discovery still running');
+    for (let k = 0; k < 12; k++) store.start('Discovering Drive files').finish('Complete');
+
+    expect(store.awaiting()).toBe(trashJob);
+    expect(store.jobs()).toEqual(expect.arrayContaining([relinkJob, trashJob]));
+    expect(store.jobs().filter(j => j.state !== 'running' && !j.action)).toHaveLength(6);
+    expect(store.running()?.title).toBe('Discovery still running');
+    expect(relink).not.toHaveBeenCalled(); expect(trash).not.toHaveBeenCalled();
+
+    // Dismissing one approval must not dismiss the other or retain old history.
+    store.clearAction(trashJob);
+    expect(store.awaiting()).toBe(relinkJob); expect(store.jobs()).not.toContain(trashJob);
+    relinkJob.action!.run(); store.clearAction(relinkJob);
+    expect(relink).toHaveBeenCalledOnce(); expect(trash).not.toHaveBeenCalled();
+    expect(store.awaiting()).toBeUndefined(); expect(store.jobs()).not.toContain(relinkJob);
+    expect(store.jobs().filter(j => j.state !== 'running')).toHaveLength(6);
+    active.cancelled();
+  });
+
   it('renders live scan counts instead of Preparing while the final total is unknown', () => {
     const store = new ActivityStore(); const job = store.start('Discovery');
     job.progress(2, 0, 'projects/note.md', 'Scanning folders: 3/12 folders scanned · 2 files checked');

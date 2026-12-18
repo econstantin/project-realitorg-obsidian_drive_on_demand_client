@@ -73,9 +73,7 @@ export class ActivityStore {
     this.emit();
     const end = (patch: Partial<Job>) => {
       Object.assign(job, patch, { current: undefined, cancel: undefined, paused: false });
-      const finished = this.list.filter((j) => j.state !== 'running');
-      const drop = new Set(finished.slice(KEEP_FINISHED));
-      this.list = this.list.filter((j) => !drop.has(j));
+      this.pruneFinished();
       this.emit();
     };
     return {
@@ -100,7 +98,15 @@ export class ActivityStore {
   /** The user acted on (or dismissed) a pending action. */
   clearAction(job: Job): void {
     job.action = undefined;
+    this.pruneFinished();
     this.emit();
+  }
+
+  /** Pending approvals remain accessible until explicitly acted on or dismissed. */
+  private pruneFinished(): void {
+    const finished = this.list.filter(j => j.state !== 'running' && !j.action);
+    const drop = new Set(finished.slice(KEEP_FINISHED));
+    this.list = this.list.filter(j => !drop.has(j));
   }
 
   private emit(): void {

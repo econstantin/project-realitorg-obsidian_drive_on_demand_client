@@ -13,7 +13,7 @@ import type { TreeNode } from './tree-model';
 export interface FolderRootSyncOptions {
   root: () => WorkingRoot | null;
   drive: Pick<DriveClient, 'subtree'>;
-  engine: Pick<SyncEngine, 'syncFile' | 'applyFolderSync'>;
+  engine: Pick<SyncEngine, 'syncFileAutomatically' | 'applyFolderSyncAutomatically'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
 }
@@ -50,9 +50,9 @@ export class FolderRootSync {
       try {
         if (node.isFolder) {
           const descendants = nodes.filter(n => n.path.startsWith(node.path + '/'));
-          const result = await this.options.engine.applyFolderSync(asTreeNode(node), descendants, token);
+          const result = await this.options.engine.applyFolderSyncAutomatically(asTreeNode(node), descendants, token);
           failures.push(...result.failed);
-        } else await this.options.engine.syncFile(asTreeNode(node), token);
+        } else await this.options.engine.syncFileAutomatically(asTreeNode(node), token);
       } catch (error) {
         token.throwIfCancelled();
         failures.push(`${node.path}: ${errorText(error)}`);

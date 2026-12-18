@@ -81,6 +81,7 @@ function fakeObsidian() {
       f.path = np;
       tracked.set(np, f);
     },
+    delete: async (f: TFile | TFolder) => { disk.delete(f.path); tracked.delete(f.path); },
     trash: async (f: TFile | TFolder) => { disk.delete(f.path); tracked.delete(f.path); },
   };
 
@@ -274,4 +275,23 @@ it('rechecks remote-removal safety after the adapter existence request settles',
   await expect(sync.reconcileOrphans(['note.md'])).rejects.toThrow('Deletion conflict');
   expect(trash).not.toHaveBeenCalled(); expect(marked).not.toHaveBeenCalled();
   expect(fake.disk.get('note.md')).toBe('edited during existence check'); expect(index.has('note.md')).toBe(true);
+});
+
+it('evicts local file bytes without trash and marks removal before the delete event', async () => {
+  const f = fakeObsidian();
+  await f.vault.create('attachment.pdf', 'bytes');
+  const marked: string[] = [];
+  const trash = vi.fn(async () => {});
+  const deleted = vi.spyOn(f.vault, 'delete').mockImplementation(async file => {
+    expect(marked).toEqual(['attachment.pdf']);
+    f.disk.delete(file.path); f.tracked.delete(file.path);
+  });
+  const ops = new ObsidianVaultOps(f.vault as never, trash, undefined, path => marked.push(path));
+  await ops.evictFile('attachment.pdf');
+  expect(deleted).toHaveBeenCalledTimes(1);
+  expect(f.disk.has('attachment.pdf')).toBe(false);
+  expect(trash).not.toHaveBeenCalled();
+  await f.vault.createFolder('folder');
+  await expect(ops.evictFile('folder')).rejects.toThrow('Cannot evict a folder');
+  await expect(ops.evictFile('../escape')).rejects.toThrow('Unsafe path');
 });

@@ -98,6 +98,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
   private workingRootId!: () => string;
   /** Full manual sync triggered from the settings ("Sync now"). */
   private refreshAllFn!: (onProgress?: VsProgress, token?: CancelToken, auto?: boolean) => Promise<string>;
+  private freeAttachmentsFn!: (token?: CancelToken) => Promise<number>;
   readonly activity = new ActivityStore();
 
   async onload(): Promise<void> {
@@ -184,6 +185,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
     });
     await deleteRelay.load();
     const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, {
+      notesOnlyAutomaticDownloads: Platform.isMobile,
+      evictLocalFile: Platform.isMobile ? (path) => vaultOps.evictFile(path) : undefined,
       canRun: () => !changingRoot,
       verifyNativeTarget: (id) => this.drive.verifySyncTarget(id),
       isPendingDelete: (id) => deleteRelay.isPending(id),
@@ -345,7 +348,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         meta: { id: entry.driveId, name, mimeType: entry.mimeType, modifiedTime: entry.modifiedTime ?? '' },
       };
       const plan = await engine.planFolderSync(folderNode);
-      const res = await engine.applyFolderSync(folderNode, plan);
+      const res = await engine.applyFolderSyncAutomatically(folderNode, plan);
       return res.failed;
     };
 
@@ -364,6 +367,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const v = leaf.view;
         if (v instanceof DriveTreeView) void v.onRemoteChanges();
       }
+    };
+    this.freeAttachmentsFn = async (token) => {
+      try { return await engine.freeAttachments(token); }
+      finally { refreshPanels(); }
     };
     const remoteSync = new RemoteChangeSync({
       locks, localChangeVersion: () => localChangeVersion,
@@ -982,6 +989,12 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const blob = this.data.get();
     blob.prefs = { ...(blob.prefs as object | undefined), drivePollingSeconds: normalizeDrivePollSeconds(seconds) };
     await this.data.persist();
+  }
+
+  /** Mobile storage cleanup is always explicit and keeps the Drive originals. */
+  freeMobileAttachments(token?: CancelToken): Promise<number> {
+    if (!Platform.isMobile) return Promise.reject(new LocalSyncError('Attachment cleanup is only available on mobile.'));
+    return this.freeAttachmentsFn(token);
   }
 
   /** Full sync repair; returns the summary to display. */

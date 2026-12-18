@@ -39,6 +39,28 @@ a live iPhone trial. See [Cloud Run setup](docs/setup-cloud-run.md).
 This build requires Obsidian 1.9.0 or later. Desktop upgrades offer an explicit
 local credential import; do not copy plugin `data.json` between devices.
 
+## Mobile storage
+
+On iOS and Android, automatic discovery downloads only `.md`, `.canvas` and `.base`
+files, plus small Google document link notes. Other files remain visible in the
+Drive panel without downloading their contents. Tap a file to download and open it,
+or use **Make available offline** on a file or folder to download it explicitly.
+Downloaded attachments continue syncing, and locally created files still upload.
+Opening a note does not automatically fetch its missing attachments.
+
+Desktop keeps downloading all file types automatically. This policy is selected
+from the current device, so using mobile does not change desktop behavior.
+**Sync now** and repair also respect the mobile policy.
+
+Existing mobile files stay on the device until you choose to remove their copies.
+Use **Settings → Drive on Demand → Mobile storage → Free local attachments** to
+remove synced attachments in bulk, or **Free up local space** in a file's details.
+Cleanup refuses files with local changes or pending transfers. On mobile, verified
+synced copies are removed directly instead of moved into the vault trash, releasing
+storage while preserving the Drive originals. Automatic scans do not download
+freed attachments again; tap them to download again when needed. Copies already
+in Obsidian's trash are not removed by this action.
+
 ## Status marks
 
 | Mark | Meaning |

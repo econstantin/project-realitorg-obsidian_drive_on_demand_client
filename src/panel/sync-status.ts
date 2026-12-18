@@ -58,5 +58,5 @@ export function statusLine(s: SyncStatusSnapshot, now: number): StatusLine {
   if (s.busy) return { tone: 'busy', text: t('band.syncing') };
   if (s.pending > 0) return { tone: 'busy', text: t('band.pending', { count: s.pending }) };
   if (s.lastSyncAt !== undefined) return { tone: 'ok', text: t('band.upToDateAgo', { ago: ago(now - s.lastSyncAt) }) };
-  return { tone: 'ok', text: t('band.upToDate') };
+  return { tone: 'warn', text: t('band.waitingForSync') };
 }

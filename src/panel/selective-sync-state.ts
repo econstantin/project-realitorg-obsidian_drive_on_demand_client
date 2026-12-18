@@ -100,6 +100,14 @@ export class SelectiveSyncState {
     await this.persist();
   }
 
+  /** A directory listing is incomplete until its child directories have been
+   * checked. Preserve completed child selections and individual file baselines. */
+  async markFolderIncomplete(folderPath: string): Promise<void> {
+    this.full.delete(toNfc(folderPath));
+    this.demoteAncestors(folderPath);
+    await this.persist();
+  }
+
   async setFolderFull(
     folderPath: string,
     filesUnder: string[],

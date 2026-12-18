@@ -10,6 +10,11 @@ describe('statusLine', () => {
     expect(statusLine({ ...base, error: 'Drive 500', busy: true }, 0)).toMatchObject({ tone: 'error', action: 'retry' });
   });
 
+  it('does not claim the vault is up to date before the first successful scan', () => {
+    expect(statusLine(base, 0).tone).toBe('warn');
+    expect(statusLine(base, 0).text).not.toContain('Up to date');
+  });
+
   it('pending, then up to date with age', () => {
     expect(statusLine({ ...base, pending: 3 }, 0).tone).toBe('busy');
     const l = statusLine({ ...base, lastSyncAt: 0 }, 5 * 60_000);

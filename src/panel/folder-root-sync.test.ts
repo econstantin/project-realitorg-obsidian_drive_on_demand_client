@@ -9,6 +9,7 @@ import { DriveClient, type DriveNode } from '../drive/drive-client';
 import { setConfigDir, type VaultOps } from '../mirror/tree-mirror';
 import type { PersistAdapter } from '../auth/token-store';
 import type { WorkingRoot } from './working-root';
+import { CancelToken } from '../util/cancel-token';
 
 function adapter(): PersistAdapter { let data: Record<string, unknown> = {}; return { load: async () => data, save: async d => { data = d; } }; }
 const node = (path: string, isFolder = false): DriveNode => ({ id: `id:${path}`, name: path.split('/').pop()!, path, isFolder, mimeType: isFolder ? 'application/vnd.google-apps.folder' : 'text/plain', modifiedTime: 't', headRevisionId: 'r' });
@@ -25,19 +26,22 @@ async function fixture(mobile = false) {
       .filter(({ path }) => path.split('/').slice(0, -1).join('/') === parent).map(({ path, isFolder }) => ({ name: path.split('/').pop()!, isFolder })),
   };
   const drive = new DriveClient(async () => { throw new Error('unexpected HTTP'); }, async () => 'fixture');
-  const subtree = vi.spyOn(drive, 'subtree').mockImplementation(async () => plan);
-  vi.spyOn(drive, 'readText').mockResolvedValue('remote');
-  vi.spyOn(drive, 'children').mockImplementation(async id => plan.filter(n => {
+  const readText = vi.spyOn(drive, 'readText').mockResolvedValue('remote');
+  const children = vi.spyOn(drive, 'children').mockImplementation(async id => plan.filter(n => {
     const dir = n.path.split('/').slice(0, -1).join('/'); return (dir ? `id:${dir}` : 'ROOT') === id;
   }));
   const uploads = vi.spyOn(drive, 'createFile').mockImplementation(async (parentId, name) => ({ id: `uploaded:${parentId}/${name}`, headRevisionId: 'r' }));
   vi.spyOn(drive, 'createDriveFolder').mockImplementation(async (_parentId, name) => ({ id: `uploaded:${name}` }));
   const index = new MirrorIndex(adapter()); await index.load();
   const state = new SelectiveSyncState(adapter()); await state.load();
-  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { notesOnlyAutomaticDownloads: mobile });
+  const pendingDeletes = new Set<string>();
+  const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { notesOnlyAutomaticDownloads: mobile, isPendingDelete: id => pendingDeletes.has(id) });
   const create = new CreateManager({ vault, index, state, drive, rootId: () => root!.id, autoUpload: () => Boolean(root) });
-  const sync = new FolderRootSync({ root: () => root, drive, engine, create, vault });
-  return { sync, engine, index, state, content, folders, subtree, uploads, setPlan: (nodes: DriveNode[]) => { plan = nodes; }, setRoot: (next: WorkingRoot | null) => { root = next; } };
+  const onProgress = vi.fn();
+  const onStart = vi.fn();
+  const onFinish = vi.fn();
+  const sync = new FolderRootSync({ root: () => root, drive, engine, create, vault, onProgress, onStart, onFinish });
+  return { sync, engine, index, state, content, folders, children, uploads, readText, pendingDeletes, onProgress, onStart, onFinish, setPlan: (nodes: DriveNode[]) => { plan = nodes; }, setRoot: (next: WorkingRoot | null) => { root = next; } };
 }
 
 describe('chosen-folder recursive discovery', () => {
@@ -61,20 +65,33 @@ describe('chosen-folder recursive discovery', () => {
     await expect(f.sync.sync()).rejects.toThrow('collision.md'); expect(f.content.get('collision.md')).toBe('personal'); expect(f.content.get('safe.md')).toBe('remote');
   });
   it('does no API work until a folder is chosen', async () => {
-    const f = await fixture(); f.setRoot(null); await f.sync.sync(); expect(f.subtree).not.toHaveBeenCalled(); expect(f.uploads).not.toHaveBeenCalled();
+    const f = await fixture(); f.setRoot(null); await f.sync.sync(); expect(f.children).not.toHaveBeenCalled(); expect(f.uploads).not.toHaveBeenCalled();
   });
-  it('serializes concurrent discovery and lets a root transition await all queued work', async () => {
+  it('shares concurrent discovery and lets a root transition await the running pass', async () => {
     const f = await fixture(); let release!: () => void; let started!: () => void;
     const begun = new Promise<void>(resolve => { started = resolve; });
-    f.subtree.mockImplementationOnce(async () => { started(); await new Promise<void>(resolve => { release = resolve; }); return []; });
+    f.children.mockImplementationOnce(async () => { started(); await new Promise<void>(resolve => { release = resolve; }); return []; });
     const first = f.sync.sync(); const second = f.sync.sync(); await begun;
     let idle = false; const drained = f.sync.whenIdle().then(() => { idle = true; });
-    await Promise.resolve(); expect(idle).toBe(false); expect(f.subtree).toHaveBeenCalledTimes(1);
+    await Promise.resolve(); expect(idle).toBe(false); expect(f.children).toHaveBeenCalledTimes(1);
     release(); await Promise.all([first, second, drained]);
-    expect(idle).toBe(true); expect(f.subtree).toHaveBeenCalledTimes(2);
+    expect(idle).toBe(true); expect(f.children).toHaveBeenCalledTimes(1);
   });
-  it('refuses a late plan after the chosen root changes', async () => {
-    const f = await fixture(); f.subtree.mockImplementation(async () => { f.setRoot({ id: 'OTHER', name: 'other' }); return [node('late.md')]; });
+  it('drains the cancelled old root before running a queued new-root discovery', async () => {
+    const f = await fixture(); const original = f.children.getMockImplementation()!;
+    let release!: () => void; let started!: () => void;
+    const began = new Promise<void>(r => { started = r; });
+    f.children.mockImplementationOnce(async id => { started(); await new Promise<void>(r => { release = r; }); return original(id); });
+    const old = f.sync.sync().then(() => undefined, error => error as unknown); await began;
+    f.setRoot({ id: 'OTHER', name: 'other' }); const next = f.sync.sync();
+    let idle = false; const drained = f.sync.whenIdle().then(() => { idle = true; });
+    await Promise.resolve(); expect(idle).toBe(false); release();
+    expect(await old).toBeInstanceOf(Error); await Promise.all([next, drained]);
+    expect(f.children.mock.calls.map(c => c[0])).toEqual(['ROOT', 'OTHER']); expect(idle).toBe(true);
+    expect(f.content.size).toBe(0);
+  });
+  it('refuses a late listing after the chosen root changes', async () => {
+    const f = await fixture(); f.children.mockImplementationOnce(async () => { f.setRoot({ id: 'OTHER', name: 'other' }); return [node('late.md')]; });
     await expect(f.sync.sync()).rejects.toThrow('Cancelled'); expect(f.content.size).toBe(0); expect(f.uploads).not.toHaveBeenCalled();
   });
 });
@@ -160,5 +177,124 @@ describe('mobile automatic downloads', () => {
     expect(f.content.get('data.txt')).toBe('remote');
     expect(f.content.get('docs/data.txt')).toBe('remote');
     expect(f.state.folderState('docs')).toBe('checked');
+  });
+});
+
+
+describe('incremental discovery', () => {
+  it('downloads root and nested notes before an unrelated slow subtree finishes listing', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('root.md'), node('notes', true), node('notes/ready.md'), node('slow', true)]);
+    let release!: () => void; let started!: () => void;
+    const begun = new Promise<void>(resolve => { started = resolve; });
+    const original = f.children.getMockImplementation()!;
+    f.children.mockImplementation(async id => {
+      if (id === 'id:slow') { started(); await new Promise<void>(resolve => { release = resolve; }); }
+      return original(id);
+    });
+    const running = f.sync.sync();
+    // Bound the gate so the assertion also fails cleanly against the old scanner.
+    await Promise.race([begun, running]);
+    try {
+      expect(f.content.get('root.md')).toBe('remote');
+      expect(f.content.get('notes/ready.md')).toBe('remote');
+      expect(f.onProgress).toHaveBeenCalledWith(expect.objectContaining({ foldersListed: 2, filesProcessed: 2, phase: 'listing', current: 'slow' }));
+    } finally { release?.(); await running; }
+  });
+
+  it('preserves completed notes on cancellation and retries unfinished discovery', async () => {
+    const f = await fixture(true); const cancel = new CancelToken();
+    f.setPlan([node('ready.md'), node('later', true), node('later/late.md')]);
+    const original = f.children.getMockImplementation()!;
+    f.children.mockImplementation(async id => { if (id === 'id:later') cancel.cancel(); return original(id); });
+    await expect(f.sync.sync(cancel)).rejects.toThrow('Cancelled');
+    expect(f.content.get('ready.md')).toBe('remote'); expect(f.content.has('later/late.md')).toBe(false);
+    expect(f.state.isSynced('ready.md')).toBe(true);
+    f.children.mockImplementation(original); await f.sync.sync();
+    expect(f.content.get('later/late.md')).toBe('remote');
+  });
+
+  it('preserves ambiguous siblings while continuing another validated folder', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('bad', true), node('bad/note.md'), { ...node('bad/note.md'), id: 'OTHER' }, node('good', true), node('good/safe.md')]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive path');
+    expect(f.content.has('bad/note.md')).toBe(false); expect(f.index.has('bad/note.md')).toBe(false);
+    expect(f.content.get('good/safe.md')).toBe('remote');
+    expect(f.uploads).not.toHaveBeenCalled();
+  });
+
+  it('rejects a name with path separators before it can alias a later discovered file', async () => {
+    const f = await fixture(true);
+    f.setPlan([{ ...node('root.md'), name: 'dir/note.md' }, node('dir', true), node('dir/note.md')]);
+    await expect(f.sync.sync()).rejects.toThrow('Unsafe Drive name'); expect(f.content.size).toBe(0);
+  });
+
+  it('does not recurse into excluded configuration folders', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('.obsidian', true), node('.obsidian/plugins', true), node('safe.md')]);
+    await f.sync.sync();
+    expect(f.children.mock.calls.map(c => c[0])).toEqual(['ROOT']); expect(f.content.get('safe.md')).toBe('remote');
+  });
+});
+
+
+describe('incremental discovery safety', () => {
+  it('rejects an ID reused at two sibling paths before creating either projection', async () => {
+    const f = await fixture(); f.setPlan([node('one.md'), { ...node('two.md'), id: 'id:one.md' }]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive identity');
+    expect(f.content.size).toBe(0); expect(f.index.paths()).toEqual([]);
+  });
+
+  it('rejects a folder cycle before descending into it', async () => {
+    const f = await fixture(); f.setPlan([{ ...node('loop', true), id: 'ROOT' }]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive identity'); expect(f.children).toHaveBeenCalledOnce();
+    expect(f.folders.size).toBe(0);
+  });
+
+  it('retains an earlier file in the same directory if a later transfer is cancelled', async () => {
+    const f = await fixture(true); const cancel = new CancelToken();
+    f.setPlan([node('notes', true), node('notes/a.md'), node('notes/b.md')]);
+    f.readText.mockImplementation(async id => { if (id === 'id:notes/b.md') cancel.cancel(); return 'remote'; });
+    await expect(f.sync.sync(cancel)).rejects.toThrow('Cancelled');
+    expect(f.content.get('notes/a.md')).toBe('remote'); expect(f.state.isSynced('notes/a.md')).toBe(true);
+    expect(f.state.folderState('notes')).not.toBe('checked');
+  });
+
+  it('does not finalize a folder whose tracked identity changed after discovery', async () => {
+    const f = await fixture(); const folder = node('notes', true);
+    await f.engine.syncFolderChildrenAutomatically({ ...folder, meta: folder }, []);
+    await f.index.set('notes', { driveId: 'OTHER', isFolder: true, hydrated: true, pinned: true, mimeType: folder.mimeType });
+    await f.engine.completeFolderChildrenAutomatically({ ...folder, meta: folder }, []);
+    expect(f.state.folderState('notes')).not.toBe('checked');
+  });
+
+  it('does not mark a parent complete when a child listing is ambiguous', async () => {
+    const f = await fixture();
+    f.setPlan([node('parent', true), node('parent/child', true), node('parent/child/a.md')]);
+    await f.sync.sync(); expect(f.state.folderState('parent')).toBe('checked');
+    f.setPlan([node('parent', true), node('parent/child', true), node('parent/child/a.md'), { ...node('parent/child/a.md'), id: 'OTHER' }]);
+    await expect(f.sync.sync()).rejects.toThrow('Ambiguous Drive path');
+    expect(f.state.folderState('parent')).not.toBe('checked'); expect(f.content.get('parent/child/a.md')).toBe('remote');
+  });
+
+  it('does not resurrect a pending-deleted folder or its descendants', async () => {
+    const f = await fixture(true); f.pendingDeletes.add('id:deleted');
+    f.setPlan([node('deleted', true), node('deleted/sub', true), node('deleted/sub/new.md'), node('safe.md')]);
+    await expect(f.sync.sync()).rejects.toThrow('Deletion is pending');
+    expect(f.content.get('safe.md')).toBe('remote'); expect(f.content.has('deleted/sub/new.md')).toBe(false);
+    expect(f.children.mock.calls.map(c => c[0])).not.toContain('id:deleted/sub'); expect(f.uploads).not.toHaveBeenCalled();
+  });
+
+  it('lets a Repair cancellation stop the shared pass without starting another scan', async () => {
+    const f = await fixture(); const cancel = new CancelToken(); const original = f.children.getMockImplementation()!;
+    let release!: () => void; let started!: () => void;
+    const began = new Promise<void>(r => { started = r; });
+    f.children.mockImplementationOnce(async id => { started(); await new Promise<void>(r => { release = r; }); return original(id); });
+    f.setPlan([node('late.md')]); const automatic = f.sync.sync(); await began;
+    const repair = f.sync.sync(cancel); cancel.cancel(); release();
+    const results = await Promise.allSettled([automatic, repair]);
+    expect(results.every(r => r.status === 'rejected')).toBe(true);
+    expect(f.children).toHaveBeenCalledOnce(); expect(f.content.size).toBe(0);
+    expect(f.onStart).toHaveBeenCalledOnce(); expect(f.onFinish).toHaveBeenCalledOnce();
   });
 });

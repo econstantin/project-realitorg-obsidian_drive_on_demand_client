@@ -63,7 +63,7 @@ export class ActivityModal extends Modal {
   private fillProgress(live: { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }, job: Job): void {
     live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.round((job.done / job.total) * 100)}%` : '30%' });
     live.bar.toggleClass('is-indeterminate', job.total === 0);
-    live.count.setText(job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : t('activity.preparing'));
+    live.count.setText(job.progressText ?? (job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : t('activity.preparing')));
     live.current.setText(job.paused ? '' : job.current ? (job.current.split('/').pop() ?? job.current) : '');
   }
 

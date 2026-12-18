@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ActivityStore } from './activity';
+import { ActivityModal } from './activity-modal';
 
 describe('ActivityStore', () => {
   it('tracks a job from start to finish, notifies, keeps issues and a pending action', () => {
@@ -23,6 +24,17 @@ describe('ActivityStore', () => {
     store.clearAction(awaiting!);
     expect(store.awaiting()).toBeUndefined();
     expect(cb).toHaveBeenCalled();
+  });
+
+  it('renders live scan counts instead of Preparing while the final total is unknown', () => {
+    const store = new ActivityStore(); const job = store.start('Discovery');
+    job.progress(2, 0, 'projects/note.md', 'Scanning folders: 3/12 folders scanned · 2 files checked');
+    const count = { setText: vi.fn() }; const current = { setText: vi.fn() };
+    ActivityModal.prototype['fillProgress']({ fill: { setCssProps: vi.fn() }, bar: { toggleClass: vi.fn() }, count, current } as never, store.running()!);
+    expect(count.setText).toHaveBeenCalledWith('Scanning folders: 3/12 folders scanned · 2 files checked');
+    expect(current.setText).toHaveBeenCalledWith('note.md');
+    job.progress(3, 5, 'next.md');
+    expect(store.running()?.progressText).toBeUndefined();
   });
 
   it('keeps only the last 6 finished jobs, never drops a running one', () => {

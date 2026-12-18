@@ -21,6 +21,8 @@ export interface Job {
   total: number;
   /** Item being processed, shown under the progress bar. */
   current?: string;
+  /** Live discovery counts while the final total is still unknown. */
+  progressText?: string;
   /** Waiting for the connection or the app to come back; resumes on its own. */
   paused?: boolean;
   /** Outcome in one sentence, once finished. */
@@ -32,7 +34,7 @@ export interface Job {
 }
 
 export interface JobHandle {
-  progress(done: number, total: number, current?: string): void;
+  progress(done: number, total: number, current?: string, progressText?: string): void;
   pause(): void;
   issue(path: string, reason: string): void;
   finish(summary: string, action?: JobAction): void;
@@ -77,8 +79,8 @@ export class ActivityStore {
       this.emit();
     };
     return {
-      progress: (done, total, current) => {
-        Object.assign(job, { done, total, current, paused: false });
+      progress: (done, total, current, progressText) => {
+        Object.assign(job, { done, total, current, progressText, paused: false });
         this.emit();
       },
       pause: () => {

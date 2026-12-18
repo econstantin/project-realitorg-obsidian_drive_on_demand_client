@@ -8,7 +8,7 @@ const KEY = 'rt';
 /** Which OAuth client issued the refresh token: 'device' = refreshed directly with Google;
  *  absent = token of the former sign-in server, which can no longer be refreshed. */
 const ISSUER_KEY = 'issuer';
-export type TokenIssuer = 'device';
+export type TokenIssuer = 'device' | 'broker';
 
 /** Reversible obfuscation (base64 of the UTF-8 text). Not encryption:
  *  it just avoids the refresh token being readable at a glance in data.json. */
@@ -30,7 +30,7 @@ export class TokenStore {
 
   async getIssuer(): Promise<TokenIssuer | null> {
     const data = await this.adapter.load();
-    return data[ISSUER_KEY] === 'device' ? 'device' : null;
+    return data[ISSUER_KEY] === 'device' || data[ISSUER_KEY] === 'broker' ? data[ISSUER_KEY] : null;
   }
 
   async getScope(): Promise<string | null> {

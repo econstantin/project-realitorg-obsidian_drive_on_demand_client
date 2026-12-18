@@ -6,6 +6,7 @@ import { renderSignInSteps } from './sign-in-guide';
 export class ConnectModal extends Modal {
   private connected = false;
   private messageEl?: HTMLElement;
+  private browserButton?: HTMLButtonElement;
   constructor(app: App, private onDismiss: () => void) { super(app); }
   onOpen(): void {
     this.modalEl.addClass('dod-connect-modal');
@@ -19,6 +20,13 @@ export class ConnectModal extends Modal {
   fail(message: string): void {
     this.messageEl?.setText(message);
     this.messageEl?.addClass('dod-connect-error');
+  }
+  /** Preserve a fresh user gesture and bypass Obsidian's embedded Web viewer. */
+  offerBrowser(url: string): void {
+    this.messageEl?.setText(t('connect.browserReady'));
+    this.browserButton?.remove();
+    this.browserButton = this.contentEl.createEl('button', { text: t('connect.openBrowser') });
+    this.browserButton.onclick = () => { window.open(url, '_external'); };
   }
   onClose(): void {
     if (!this.connected) this.onDismiss();

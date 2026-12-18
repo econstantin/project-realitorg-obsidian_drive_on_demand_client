@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions } from './plugin-data';
+import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions, bindOperationalDevice } from './plugin-data';
 
 function backing() {
   const disk: { blob: Record<string, unknown> | null } = { blob: null };
@@ -9,6 +9,28 @@ function backing() {
     save: async (d: Record<string, unknown>) => { disk.blob = JSON.parse(JSON.stringify(d)) as Record<string, unknown>; },
   };
 }
+
+describe('operational device provenance', () => {
+  it('stamps a legacy desktop ledger without losing pending operations', async () => {
+    const b = backing(); b.disk.blob = { pendingDeletes: { deletions: ['fixture'] }, rt: { rt: 'fixture' } };
+    const store = new PluginDataStore(b.load, b.save); await store.init();
+    await bindOperationalDevice(store, 'desktop-fixture', true);
+    expect(b.disk.blob).toEqual({ deviceInstallationId: 'desktop-fixture', pendingDeletes: { deletions: ['fixture'] }, rt: { rt: 'fixture' } });
+  });
+  it('refuses another device’s ledger without modifying its durable retries or credentials', async () => {
+    const b = backing(); b.disk.blob = { deviceInstallationId: 'desktop-fixture', pendingDeletes: { deletions: ['fixture'] } };
+    const original = structuredClone(b.disk.blob); const store = new PluginDataStore(b.load, b.save); await store.init();
+    await expect(bindOperationalDevice(store, 'mobile-fixture', false)).rejects.toThrow('another device');
+    expect(b.disk.blob).toEqual(original);
+  });
+  it('refuses untagged legacy state on mobile but allows a fresh mobile installation', async () => {
+    const b = backing(); b.disk.blob = { rt: { rt: 'fixture-desktop' } };
+    const store = new PluginDataStore(b.load, b.save); await store.init();
+    await expect(bindOperationalDevice(store, 'mobile-fixture', false)).rejects.toThrow('Legacy plugin data');
+    b.disk.blob = {}; await store.init(); await bindOperationalDevice(store, 'mobile-fixture', false);
+    expect(b.disk.blob).toEqual({ deviceInstallationId: 'mobile-fixture' });
+  });
+});
 
 describe('PluginDataStore + keyedAdapter', () => {
   it('quarantines legacy account-dependent metadata before managers load, preserving notes and credentials', async () => {

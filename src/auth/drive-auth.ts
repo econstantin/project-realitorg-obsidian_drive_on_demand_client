@@ -1,7 +1,7 @@
 import { hasOnlyScope } from './drive-permissions';
 import type { HttpFn } from '../http';
 import type { TokenStore, TokenIssuer } from './token-store';
-import { refreshAccessToken, type AppCredentials } from './google-oauth';
+import { refreshAccessToken, type AppCredentials, type AccessTokenResult } from './google-oauth';
 
 export interface DriveAuthOptions {
   /** Holds the account identity transaction open until token persistence completes. */
@@ -14,6 +14,8 @@ export interface DriveAuthOptions {
   byoCredentials?: () => AppCredentials | null;
   /** Built-in "Desktop app" client, for tokens issued by the on-device sign-in. */
   deviceCredentials: AppCredentials;
+  /** Broker-issued tokens must never be sent to a desktop OAuth client. */
+  brokerRefresh?: (refreshToken: string) => Promise<AccessTokenResult>;
   /** Verify the stable account identity before exposing any access token to Drive operations. */
   validateAccessToken?: (accessToken: string, isCurrent?: () => boolean) => Promise<void>;
 }
@@ -57,10 +59,12 @@ export class ObsidianDriveAuth {
     if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
     const creds = byo ?? (issuer === 'device' ? this.opts.deviceCredentials : null);
     // Token issued by the former sign-in server (shut down): it can no longer be refreshed.
-    if (!creds) return this.forceReconnect();
+    if (issuer === 'broker' ? !this.opts.brokerRefresh : !creds) return this.forceReconnect();
 
     try {
-      const r = await refreshAccessToken(this.opts.http, refresh, creds);
+      const r = issuer === 'broker'
+        ? await this.opts.brokerRefresh!(refresh)
+        : await refreshAccessToken(this.opts.http, refresh, creds!);
       if (generation !== this.generation) throw new Error('NEED_INTERACTIVE_AUTH');
       // RFC 6749 section 6 permits omitted scope when the original grant is unchanged.
       // Only a previously verified narrow grant can supply that fallback.
@@ -129,5 +133,21 @@ export class ObsidianDriveAuth {
     this.generation++;
     this.cached = null;
     await this.mutateSession(() => this.opts.store.clear());
+  }
+
+  /** Explicit same-device migration. Keep background refresh outside the entire
+   * credential/token move, just as it waits for an interactive connection commit.
+   * The first refresh still verifies scope and stable account identity. */
+  async importStoredSession(importer: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+    const generation = ++this.generation;
+    this.cached = null;
+    const current = () => generation === this.generation;
+    const connection = this.mutateSession(async () => {
+      if (!current()) throw new Error('Authorization cancelled');
+      await importer(current);
+      if (!current()) throw new Error('Authorization cancelled');
+    });
+    this.connections.add(connection);
+    try { await connection; } finally { this.connections.delete(connection); }
   }
 }

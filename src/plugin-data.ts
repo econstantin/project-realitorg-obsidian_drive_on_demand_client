@@ -22,6 +22,21 @@ export class PluginDataStore {
   }
 }
 
+/** Refuse copied operational ledgers before any manager, timer or migration runs.
+ * Legacy desktop ledgers stay usable; mobile must start from an independent vault. */
+export async function bindOperationalDevice(store: PluginDataStore, deviceId: string, isDesktop: boolean): Promise<void> {
+  const blob = store.get();
+  if (blob.deviceInstallationId !== undefined && blob.deviceInstallationId !== deviceId) {
+    throw new Error('This plugin data belongs to another device. Use a fresh local vault/plugin installation; do not copy data.json. Existing files and retry records were left unchanged.');
+  }
+  if (blob.deviceInstallationId === deviceId) return;
+  if (!isDesktop && Object.keys(blob).length > 0) {
+    throw new Error('Legacy plugin data cannot be adopted on mobile. Start with a fresh local plugin installation and sign in independently. Existing files were left unchanged.');
+  }
+  blob.deviceInstallationId = deviceId;
+  await store.persist();
+}
+
 /** Older versions did not record an account owner. Keep their metadata locally,
  *  but never authorize uploads or interpret inaccessible IDs as deletions from it. */
 export async function quarantineUnboundSyncState(store: PluginDataStore): Promise<boolean> {

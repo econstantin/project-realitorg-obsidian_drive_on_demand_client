@@ -1,0 +1,6 @@
+# Upload only the files needed to build the authentication container.
+*
+!Dockerfile
+!package.json
+!service.mjs
+!server.mjs

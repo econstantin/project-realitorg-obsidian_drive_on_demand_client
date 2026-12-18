@@ -6,10 +6,12 @@ import { ObsidianDriveAuth } from './auth/drive-auth';
 import { AccountBinding } from './auth/account-binding';
 import { ByoCredentialsStore } from './auth/byo-store';
 import { DesktopGoogleConnect } from './auth/desktop-connect';
+import { BrokerGoogleConnect, refreshBrokerToken, validateBrokerConfig, type BrokerConfig } from './auth/broker-connect';
+import { deviceLocalAdapter, getDeviceId } from './auth/device-storage';
 import { DRIVE_SCOPE } from './auth/drive-permissions';
 import { ConnectModal } from './panel/connect-modal';
 import { type AppCredentials } from './auth/google-oauth';
-import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions } from './plugin-data';
+import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions, bindOperationalDevice } from './plugin-data';
 import { DriveClient } from './drive/drive-client';
 import { MirrorIndex } from './mirror/mirror-index';
 import { ObsidianVaultOps } from './mirror/vault-ops';
@@ -84,6 +86,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
   /** Store + in-memory copy (synchronous access) of the user's BYO credentials. */
   private byoStore!: ByoCredentialsStore;
   private byoConfig: AppCredentials | null = null;
+  private brokerConfig: BrokerConfig | null = null;
+  private brokerConnection!: BrokerGoogleConnect;
   /** Settings tab: re-rendered after connecting to reflect the "connected" state. */
   private settingTab?: DriveOnDemandSettingTab;
   /** Working folder selection (triggered from the settings). */
@@ -104,6 +108,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
       async (d) => { await this.saveData(d); },
     );
     await this.data.init();
+    try { await bindOperationalDevice(this.data, getDeviceId(this.app), Platform.isDesktop); }
+    catch (error) { new Notice(errorText(error), 20_000); throw error; }
 
     // Do this before loading any in-memory sync managers or starting their timers.
     const permissionsReset = await migrateFolderSyncPermissions(this.data);
@@ -112,13 +118,21 @@ export default class GoogleDriveFodPlugin extends Plugin {
     if (legacyStateKept) this.app.workspace.onLayoutReady(() => new Notice(t('main.accountStateReset'), 12_000));
     const accountBinding = new AccountBinding(keyedAdapter(this.data, 'accountBinding'), obsidianHttp);
 
-    const tokenStore = new TokenStore(keyedAdapter(this.data, 'rt'));
-    this.byoStore = new ByoCredentialsStore(keyedAdapter(this.data, 'byo'));
+    const tokenStore = new TokenStore(deviceLocalAdapter(this.app, 'rt'));
+    this.byoStore = new ByoCredentialsStore(deviceLocalAdapter(this.app, 'byo'));
     this.byoConfig = await this.byoStore.get();
+    const broker = await deviceLocalAdapter(this.app, 'broker').load();
+    if (typeof broker.url === 'string' && typeof broker.accessKey === 'string') {
+      this.brokerConfig = validateBrokerConfig({ url: broker.url, accessKey: broker.accessKey });
+    }
     this.auth = new ObsidianDriveAuth({
       http: obsidianHttp, store: tokenStore,
       byoCredentials: () => this.byoConfig,
       deviceCredentials: DEVICE_CLIENT,
+      brokerRefresh: async refresh => {
+        if (!this.brokerConfig) throw new Error('NEED_INTERACTIVE_AUTH');
+        return refreshBrokerToken(obsidianHttp, this.brokerConfig, refresh);
+      },
       requiredScope: DRIVE_SCOPE,
       validateAccessToken: (token, isCurrent) => accountBinding.verify(token, isCurrent),
       commitConnection: (token, isCurrent, saveTokens) => accountBinding.verify(token, isCurrent, saveTokens),
@@ -530,20 +544,52 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // runs immediately and must find the view already registered.
     this.app.workspace.onLayoutReady(() => void this.placePanelOnce());
 
-    // Desktop OAuth uses Google's browser-hosted picker and a temporary loopback receiver.
+    // Both flows preserve the existing account/token commit transaction.
     let activeConnection: DesktopGoogleConnect | undefined;
     let connectModal: ConnectModal | undefined;
     this.cancelAuth = () => {
       activeConnection?.cancel(); activeConnection = undefined;
+      void this.brokerConnection?.cancel().catch(error => new Notice(errorText(error)));
       connectModal?.close(); connectModal = undefined;
     };
-    this.register(() => this.cancelAuth());
+    // Unloading must preserve a mobile pending transaction for cold-launch return.
+    this.register(() => { activeConnection?.cancel(); this.brokerConnection?.suspend(); });
+    const afterConnection = () => {
+      model.invalidateAll(); model.invalidate(workingRoot.rootId());
+      this.onConnected();
+      if (workingRoot.isCustom()) void scheduler.tick(true);
+      else this.openPickerFn();
+    };
+    this.brokerConnection = new BrokerGoogleConnect({
+      http: obsidianHttp, config: () => this.brokerConfig,
+      pending: deviceLocalAdapter(this.app, 'broker-pending'), language: getLang(),
+      // Prepare a user-clicked external launch after the asynchronous service request.
+      openBrowser: url => { connectModal?.offerBrowser(url); },
+      save: (tokens, isCurrent) => this.auth.setRefresh(tokens.refreshToken, 'broker', tokens.accessToken, tokens.scope, isCurrent),
+    });
+    this.registerObsidianProtocolHandler('drive-on-demand-auth', params => {
+      void this.brokerConnection.complete(params).then(accepted => {
+        if (!accepted) return;
+        connectModal?.succeed(); connectModal = undefined;
+        afterConnection();
+      }).catch(error => {
+        if (connectModal) connectModal.fail(errorText(error));
+        else new Notice(errorText(error), 10_000);
+      });
+    });
     this.startAuthFn = () => {
-      if (!Platform.isDesktop) { new Notice(t('connect.desktopOnly'), 10_000); return; }
+      if (this.brokerConfig) {
+        this.cancelAuth();
+        const modal = new ConnectModal(this.app, () => { void this.brokerConnection.cancel().catch(error => new Notice(errorText(error))); });
+        connectModal = modal; modal.open();
+        void this.brokerConnection.start().catch(error => modal.fail(errorText(error)));
+        return;
+      }
+      if (!Platform.isDesktop) { new Notice(t('connect.mobileSetup'), 10_000); return; }
       this.cancelAuth();
       const connection = new DesktopGoogleConnect({
         http: obsidianHttp, credentials: this.byoConfig ?? DEVICE_CLIENT, language: getLang(),
-        openBrowser: (url) => { window.open(url, '_blank'); },
+        openBrowser: (url) => { window.open(url, '_external'); },
         save: (tokens, isCurrent) => this.auth.setRefresh(tokens.refreshToken, 'device', tokens.accessToken, tokens.scope, isCurrent),
       });
       activeConnection = connection;
@@ -552,10 +598,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       void connection.connect().then(() => {
         if (activeConnection !== connection) return;
         modal.succeed();
-        model.invalidateAll(); model.invalidate(workingRoot.rootId());
-        this.onConnected();
-        if (workingRoot.isCustom()) void scheduler.tick(true);
-        else this.openPickerFn();
+        afterConnection();
       }).catch((error: unknown) => {
         if (activeConnection === connection) modal.fail(errorText(error));
       }).finally(() => {
@@ -835,22 +878,73 @@ export default class GoogleDriveFodPlugin extends Plugin {
     return this.byoConfig;
   }
 
+  getBrokerConfig(): BrokerConfig | null { return this.brokerConfig; }
+
+  async setBrokerConfig(config: BrokerConfig | null): Promise<void> {
+    const checked = config ? validateBrokerConfig(config) : null;
+    this.cancelAuth();
+    await this.brokerConnection.cancel();
+    await this.auth.disconnect();
+    await deviceLocalAdapter(this.app, 'broker').save(checked ? { ...checked } : {});
+    this.brokerConfig = checked;
+    await this.afterDisconnect();
+  }
+
+  hasLegacyDesktopCredentials(): boolean {
+    return Platform.isDesktop && Boolean((this.data.get().rt as Record<string, unknown> | undefined)?.rt);
+  }
+
+  /** Explicit, local upgrade only. Mobile never imports credentials from vault files. */
+  async importLegacyDesktopCredentials(): Promise<void> {
+    if (!this.hasLegacyDesktopCredentials()) return;
+    this.cancelAuth();
+    if (await this.auth.isConnected()) throw new Error('Disconnect this device before importing legacy desktop credentials.');
+    await this.auth.disconnect();
+    const blob = this.data.get();
+    const tokens = deviceLocalAdapter(this.app, 'rt');
+    const byo = deviceLocalAdapter(this.app, 'byo');
+    const oldTokens = await tokens.load(); const oldByo = await byo.load();
+    const previous = { rt: blob.rt, byo: blob.byo, pendingAuth: blob.pendingAuth };
+    const previousConfig = this.byoConfig;
+    await this.auth.importStoredSession(async isCurrent => {
+      try {
+        await byo.save({ ...(blob.byo as Record<string, unknown> | undefined ?? {}) });
+        await tokens.save({ ...(blob.rt as Record<string, unknown>) });
+        this.byoConfig = await this.byoStore.get();
+        if (!isCurrent()) throw new Error('Authorization cancelled');
+        delete blob.rt; delete blob.byo; delete blob.pendingAuth;
+        await this.data.persist();
+        if (!isCurrent()) throw new Error('Authorization cancelled');
+      } catch (error) {
+        for (const key of ['rt', 'byo', 'pendingAuth'] as const) {
+          if (previous[key] === undefined) delete blob[key]; else blob[key] = previous[key];
+        }
+        this.byoConfig = previousConfig;
+        await tokens.save(oldTokens); await byo.save(oldByo);
+        // Restore the file if cancellation happened while its save was settling.
+        await this.data.persist();
+        throw error;
+      }
+    });
+    this.settingTab?.refresh();
+  }
+
   /** Saves BYO credentials. Switching Google project → the old session is forgotten
    *  (refresh token of the old project became invalid): reconnection required. */
   async setByoConfig(creds: AppCredentials): Promise<void> {
     this.cancelAuth();
+    await this.auth.disconnect();
     await this.byoStore.set(creds);
     this.byoConfig = await this.byoStore.get();
-    await this.auth.disconnect();
     await this.afterDisconnect();
   }
 
   /** Switches back to the built-in client (forgets the BYO credentials + the session). */
   async clearByoConfig(): Promise<void> {
     this.cancelAuth();
+    await this.auth.disconnect();
     await this.byoStore.clear();
     this.byoConfig = null;
-    await this.auth.disconnect();
     await this.afterDisconnect();
   }
 

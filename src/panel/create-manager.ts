@@ -10,12 +10,14 @@ import { toNfc } from '../util/nfc';
 import { reindexPaths } from '../mirror/reindex';
 import { md5 } from '../util/md5';
 import { isConflictCopy } from './conflicts';
+import type { OutboxStore } from './outbox';
 import type { PersistAdapter } from '../auth/token-store';
 
 export type CreateResult = 'created' | 'skipped';
 
 export interface CreateManagerOptions {
   adapter?: PersistAdapter;
+  outbox?: Pick<OutboxStore, 'add' | 'remove'>;
   index: MirrorIndex;
   drive: DriveClient;
   vault: VaultOps;
@@ -58,23 +60,44 @@ export class CreateManager {
     return this.opts.adapter?.save({ renames: this.renames.map(r => ({ ...r })) }) ?? Promise.resolve();
   }
 
-  private async applyRename(r: PendingRename): Promise<CreateResult> {
+  /** Translate local destinations back through operations not yet applied to the index. */
+  private indexedPath(path: string): string {
+    for (const r of [...this.renames].reverse()) {
+      if (path === r.newPath || (r.isFolder && path.startsWith(r.newPath + '/'))) {
+        const source = this.opts.index.paths().find(p => this.opts.index.get(p)?.driveId === r.driveId) ?? r.oldPath;
+        path = source + path.slice(r.newPath.length);
+      }
+    }
+    return path;
+  }
+
+  private async applyRename(r: PendingRename): Promise<void> {
     if (r.root !== (this.opts.rootId?.() ?? 'root')) throw new Error('Pending rename belongs to another working folder.');
-    const source = this.opts.index.get(r.oldPath);
-    if (!source && this.opts.index.get(r.newPath)?.driveId === r.driveId) return 'skipped';
-    if (source?.driveId !== r.driveId) throw new Error('Pending rename identity changed. Local files were preserved; repair tracking before retrying.');
-    return this.processRename(r.oldPath, r.newPath, r.isFolder);
+    // Earlier parent moves change paths, but never the captured Drive identity.
+    const source = this.opts.index.paths().find(p => this.opts.index.get(p)?.driveId === r.driveId);
+    if (!source) throw new Error('Pending rename identity changed. Local files were preserved; repair tracking before retrying.');
+    if (source !== r.newPath) await this.processRename(source, r.newPath, r.isFolder);
+    const paths = this.opts.state.allSynced().filter(p => p === r.newPath || (r.isFolder && p.startsWith(r.newPath + '/')));
+    // Persist retries before acknowledging the move: edits at destination paths
+    // had no synced state while offline and therefore no modify-event retry.
+    for (const path of paths) {
+      await this.opts.outbox?.add(path);
+      const previous = source + path.slice(r.newPath.length);
+      if (previous !== path) await this.opts.outbox?.remove(previous);
+    }
+  }
+
+  private async drainRenames(): Promise<void> {
+    for (const r of [...this.renames]) {
+      await this.applyRename(r);
+      this.renames = this.renames.filter(item => item !== r);
+      await this.saveRenames();
+    }
   }
 
   /** Must settle before remote discovery interprets old names or uploads new paths. */
   flushRenames(): Promise<void> {
-    const run = this.queue.then(async () => {
-      for (const r of [...this.renames]) {
-        await this.applyRename(r);
-        this.renames = this.renames.filter(item => item !== r);
-        await this.saveRenames();
-      }
-    });
+    const run = this.queue.then(() => this.drainRenames());
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -94,15 +117,29 @@ export class CreateManager {
     const run = this.queue.then(async () => {
       oldPath = toNfc(oldPath); newPath = toNfc(newPath);
       const pending = this.renames.find(r => r.newPath === oldPath);
+      const sourcePath = this.indexedPath(oldPath);
+      const entry = this.opts.index.get(sourcePath);
+      if (isFolder) {
+        for (const r of this.renames) {
+          if (r.newPath.startsWith(oldPath + '/')) r.newPath = newPath + r.newPath.slice(oldPath.length);
+        }
+      }
       if (pending) pending.newPath = newPath;
-      else if (this.opts.index.has(oldPath)) this.renames.push({ driveId: this.opts.index.get(oldPath)!.driveId, oldPath, newPath, isFolder, root: this.opts.rootId?.() ?? 'root' });
+      else if (entry) this.renames.push({ driveId: entry.driveId, oldPath: sourcePath, newPath, isFolder, root: this.opts.rootId?.() ?? 'root' });
+      else return this.processRename(oldPath, newPath, isFolder);
+      // A parent renamed after its child must move first, otherwise the child's
+      // new destination parent is not tracked yet and could be treated as outside sync.
+      if (isFolder) {
+        const parentIndex = this.renames.findIndex(r => r.newPath === newPath);
+        const childIndex = this.renames.findIndex(r => r.newPath.startsWith(newPath + '/'));
+        if (childIndex >= 0 && parentIndex > childIndex) {
+          const [parent] = this.renames.splice(parentIndex, 1);
+          this.renames.splice(childIndex, 0, parent);
+        }
+      }
       await this.saveRenames();
-      const original = pending?.oldPath ?? oldPath;
-      const record = this.renames.find(r => r.oldPath === original);
-      const result = record ? await this.applyRename(record) : await this.processRename(original, newPath, isFolder);
-      this.renames = this.renames.filter(r => r.oldPath !== original);
-      await this.saveRenames();
-      return result;
+      await this.drainRenames();
+      return this.opts.index.has(newPath) ? 'created' as const : 'skipped' as const;
     });
     this.queue = run.catch(() => undefined);
     return run;

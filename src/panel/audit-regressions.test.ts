@@ -6,6 +6,7 @@ import { PushManager } from './push-manager';
 import { PullManager } from './pull-manager';
 import { CreateManager } from './create-manager';
 import { RemoteChangeSync } from './remote-change-sync';
+import { SyncScheduler } from './sync-scheduler';
 import { DriveClient } from '../drive/drive-client';
 import { reindexPaths } from '../mirror/reindex';
 import { hashContent } from '../util/content-hash';
@@ -117,4 +118,64 @@ it.each([false, true])('does not commit an upload baseline into a reused path (b
   await index.set('a', replacement); await state.setFileSynced('a', true);
   finish.resolve(); await pending;
   expect(index.get('a')).toEqual(file('NEW', 'new content'));
+});
+
+it.each([true, false])('preserves descendant identities across parent moves and restart (parent first=%s)', async parentFirst => {
+  const { index, state, drive, vault } = await setup();
+  await index.set('dir', { ...file('F'), isFolder: true, mimeType: 'application/vnd.google-apps.folder' });
+  await index.set('dir/a.md', file('A')); await state.setFileSynced('dir/a.md', true);
+  const move = vi.spyOn(drive, 'moveFile').mockRejectedValue(new Error('offline'));
+  const create = vi.spyOn(drive, 'createFile');
+  const persistence = adapter();
+  const outbox = new OutboxStore(adapter()); await outbox.load();
+  const options = { index, state, drive, vault, outbox, adapter: persistence, rootId: () => 'ROOT', autoUpload: () => true };
+  const first = new CreateManager(options);
+  if (parentFirst) {
+    await expect(first.handleRename('dir', 'new', true)).rejects.toThrow('offline');
+    await expect(first.handleRename('new/a.md', 'new/b.md', false)).rejects.toThrow('offline');
+  } else {
+    await expect(first.handleRename('dir/a.md', 'dir/b.md', false)).rejects.toThrow('offline');
+    await expect(first.handleRename('dir', 'new', true)).rejects.toThrow('offline');
+  }
+  await expect(first.handleRename('new', 'final', true)).rejects.toThrow('offline');
+  const resumed = new CreateManager(options); await resumed.load();
+  expect(resumed.pendingRenameCount()).toBe(2);
+  move.mockClear(); move.mockResolvedValue(undefined);
+  await resumed.flushRenames();
+  expect(move.mock.calls).toEqual([
+    ['F', { name: 'final', addParentId: 'ROOT' }],
+    ['A', { name: 'b.md', addParentId: 'F' }],
+  ]);
+  expect(index.get('final/b.md')?.driveId).toBe('A');
+  expect(index.has('final/a.md')).toBe(false);
+  expect(outbox.all()).toEqual(['final/b.md']);
+  expect(create).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('ordinary reconnect uploads edits made at a pending destination (binary=%s)', async binary => {
+  const { index, state, drive, vault } = await setup();
+  await index.set('a', { ...file('A'), ...(binary ? { mimeType: 'application/pdf', md5Checksum: md5(new ArrayBuffer(0)) } : {}) });
+  await state.setFileSynced('a', true);
+  const outbox = new OutboxStore(adapter()); await outbox.load();
+  const manager = new CreateManager({ index, state, drive, vault, outbox, adapter: adapter(), rootId: () => 'ROOT', autoUpload: () => true });
+  const push = new PushManager({ index, state, drive, vault, outbox });
+  const scheduler = new SyncScheduler({ push, pull: { refreshFile: async () => {} },
+    getOpenPaths: () => [], isSynced: p => state.isSynced(p), isOnline: () => true,
+    flushDeletes: () => manager.flushRenames() });
+  await scheduler.tick(); // Consume the first-tick dirty sweep before the rename.
+  const move = vi.spyOn(drive, 'moveFile').mockRejectedValue(new Error('offline'));
+  await expect(manager.handleRename('a', 'b', false)).rejects.toThrow('offline');
+  vault.readText = async () => 'edited offline';
+  vault.readBinary = async () => new Uint8Array([1, 2]).buffer;
+  push.onModify('b');
+  expect(push.pendingCount()).toBe(0);
+  vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r1' });
+  const textUpload = vi.spyOn(drive, 'updateText').mockResolvedValue('r2');
+  const binaryUpload = vi.spyOn(drive, 'updateBinary').mockResolvedValue({ headRevisionId: 'r2' });
+  move.mockResolvedValue(undefined);
+  await scheduler.tick();
+  if (binary) expect(binaryUpload).toHaveBeenCalledWith('A', new Uint8Array([1, 2]).buffer, 'application/pdf');
+  else expect(textUpload).toHaveBeenCalledWith('A', 'edited offline');
+  expect(index.get('b')?.headRevisionId).toBe('r2');
+  expect(outbox.all()).toEqual([]);
 });

@@ -115,6 +115,8 @@ A Google block can persist even with the correct callback. See
 
 **Advanced**: connect your own Google Cloud project: [docs/setup-byo.md](docs/setup-byo.md).
 
+Future work and evaluation criteria: [enhancement opportunities](docs/enhancement-roadmap.md).
+
 ## Build from source
 
 ```bash

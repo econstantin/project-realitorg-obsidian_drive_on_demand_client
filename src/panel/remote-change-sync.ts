@@ -248,6 +248,9 @@ export class RemoteChangeSync {
     const failed = new Set<string>();
     for (const c of changes) {
       try {
+        // Earlier folder moves reindex every descendant. Resolve against current paths.
+        byId.clear();
+        for (const [id, path] of this.byId()) byId.set(id, path);
         await this.applyChange(c, rootMappingId, byId, resyncFolders, removed);
       } catch (e) {
         // connection lost: page redone on the next sweep (token not advanced)

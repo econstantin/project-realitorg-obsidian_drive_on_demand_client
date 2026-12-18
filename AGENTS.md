@@ -1,52 +1,69 @@
-# Fork development workflow
+# Agent guidance
 
-This repository is a fork. Its `main` branch integrates fixes for use in this fork;
-individual fix branches should also be suitable for pull requests to the original
-repository.
+## Project intent
 
-## Remotes and branch bases
+Drive on Demand provides automatic two-way sync between an Obsidian vault and one
+chosen Google Drive folder on desktop and mobile. This fork aims to be a reliable
+alternative to Obsidian Sync, with independent device authentication and on-demand
+attachments that limit mobile storage use. Prioritize data preservation and
+offline recovery over convenience or transfer speed.
 
-- `origin` refers to this fork.
-- `upstream`, when configured, refers to the original repository. Do not assume it
-  exists or change remotes without authorization.
-- Create each independent fix branch from an up-to-date `upstream/main`, or a
-  verified equivalent upstream commit. Do not base it on the fork's `main` once
-  that branch contains fork-only changes or other fixes.
-- Use the `codex/` branch prefix and a descriptive name, such as
-  `codex/fix-hydration-retry`.
-- Preserve existing work. Integrate upstream updates into the fork's `main`
-  without resetting away fork changes or rewriting shared history.
+## Design invariants
 
-## Change scope and verification
+- Map vault paths relative to the chosen root and discover additions recursively.
+  The workflow requires broad Drive OAuth access; enforce current ancestry checks
+  for content transfers and mutations. Picker/change-tracking metadata reads may
+  extend outside the root. Preserve account, path and root-change checks.
+- Use Drive IDs and root identity for remote items; paths are local projections.
+  Keep credentials and operational state device-local and preserve account binding.
+  Do not copy credentials or sync ledgers between devices as vault content.
+- Preserve offline edits and durable retry state across restart. Reject ambiguous
+  identities and report conflicts instead of silently overwriting local content.
+- Check dirty content, descendants and pending transfers before deletion or
+  eviction. Freeing a device copy must retain the verified Drive original.
+- Preserve device-specific download policies and mobile storage controls; see
+  README. Expect iOS sync primarily while Obsidian is foregrounded.
+- Preserve desktop PKCE/state validation and the mobile broker's authentication-only
+  boundary. File contents transfer directly between the plugin and Google Drive.
+- Preserve recovery history and expose retention limits. Retained revisions do
+  not provide atomic media updates or automatic merging; see the reliability doc.
 
-- Keep one independently reviewable fix per branch and pull request. Avoid stacked
-  branches unless a real dependency requires them.
-- Include focused regression coverage for bug fixes, and verify the reported
-  behavior before changing it when practical.
-- Keep intentional product behavior changes, such as automatic upload defaults,
-  separate from correctness fixes. State the intended behavior explicitly.
-- Keep dependency upgrades separate unless they are required for the fix.
-- Run checks appropriate to the change. Available commands are `npm test`,
-  `npm run check`, `npm run lint`, and `npm run build`. Report checks that cannot
-  run and their blockers.
+## Fork workflow
 
-## Integration and upstream contributions
+- `origin` is this fork; `upstream`, when configured, is the original repository.
+  Do not assume `upstream` exists or change remotes without authorization.
+- Create independent fix branches from up-to-date `upstream/main` or a verified
+  equivalent upstream commit, rather than fork `main` once it contains other
+  fixes or fork-only changes. Use descriptive `codex/` branch names.
+- Keep one independently reviewable fix per branch/PR. Stack only for a real
+  dependency. Separate product/default changes and unrelated dependency upgrades
+  from correctness fixes.
+- Integrate reviewed fixes into fork `main` without discarding local work or
+  rewriting shared history. Retain fix branches until upstream contributions
+  are resolved.
+- Default PRs to draft and identify the target repository. Before an upstream PR,
+  inspect its diff against the target branch; include only the relevant fix/tests,
+  excluding unrelated changes and fork-only documentation or configuration.
+- Merging does not update installed plugins. Build and install separately when
+  requested.
 
-- Merge reviewed fixes into this fork's `main` so fork builds include them.
-- Retain each fix branch until its upstream contribution is resolved. Merging it
-  into the fork does not prevent opening a later upstream pull request from it.
-- Before opening an upstream pull request, inspect its diff against upstream's
-  target branch. Include only the relevant fix and tests, excluding unrelated
-  fixes and fork-only documentation or configuration.
-- Default new pull requests to draft. Distinguish clearly between pull requests
-  targeting this fork and those targeting the original repository.
-- Merging source changes does not update an installed plugin. Build and install
-  the updated plugin separately when requested.
+## Verification and approvals
 
-## Approval boundaries
+Reproduce bugs when practical and add focused regression coverage. Run appropriate
+checks: `npm test`, `npm run check`, `npm run lint`, `npm run build`. Report blocked
+checks, and distinguish provider-simulated tests from live device validation.
 
-Proceed with reversible local investigation, edits, and verification within the
-requested scope. Obtain explicit approval before committing, pushing, merging,
-publishing, deploying, changing shared or external state, or performing destructive
-operations, unless that specific action has already been authorized. Preserve
-unrelated changes and never include credentials or tokens in commits or output.
+Proceed with reversible local investigation, edits and verification in scope.
+Obtain explicit approval before commits, pushes, merges, publication, deployment,
+shared/external changes or destructive operations unless already authorized.
+Preserve unrelated changes and never expose credentials or tokens.
+
+## References
+
+- [README](README.md): current behavior and setup.
+- [Privacy](PRIVACY.md): data boundaries.
+- [Mobile auth/sync design](docs/mobile-sync-plan.md) and
+  [sync reliability](docs/sync-reliability.md): decisions and limitations.
+  These include historical checkpoints; verify against current code/tests.
+- [Enhancement roadmap](docs/enhancement-roadmap.md): proposals, not implemented
+  features or authorization to expand a task.

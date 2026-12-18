@@ -187,7 +187,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const engine = new SyncEngine(vaultOps, this.index, this.hydrator, this.drive, syncState, {
       notesOnlyAutomaticDownloads: Platform.isMobile,
       evictLocalFile: Platform.isMobile ? (path) => vaultOps.evictFile(path) : undefined,
-      canRun: () => !changingRoot,
+      canRun: () => !changingRoot && create.pendingRenameCount() === 0,
       verifyNativeTarget: (id) => this.drive.verifySyncTarget(id),
       isPendingDelete: (id) => deleteRelay.isPending(id),
       hasPending: (path) => push.hasPending(path) || locks.busy(path),
@@ -201,6 +201,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const applyWorkingRoot = async (picked: WorkingRoot | null): Promise<void> => {
       if (!picked || picked.id === 'root') { new Notice(t('panel.chooseFolderFirst')); return; }
       if (changingRoot) return;
+      if (create.pendingRenameCount()) { new Notice('Sync pending renames before changing the working folder.'); return; }
       if (this.checking) { new Notice(t('activity.alreadyRunning')); return; }
       changingRoot = true;
       try {
@@ -211,6 +212,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
           cleanup: async () => {
             await scheduler.whenIdle(); await remoteSync.whenIdle();
             await rootSync.whenIdle(); await create.whenIdle(); await engine.whenIdle();
+            if (create.pendingRenameCount()) throw new Error('Sync pending renames before changing the working folder.');
             await deleteRelay.flush(); await engine.unsyncAll();
           },
         });
@@ -374,7 +376,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     };
     const remoteSync = new RemoteChangeSync({
       locks, localChangeVersion: () => localChangeVersion,
-      canRun: () => !changingRoot && workingRoot.isCustom(),
+      canRun: () => !changingRoot && workingRoot.isCustom() && create.pendingRenameCount() === 0,
       drive: this.drive, index: this.index, state: syncState, vault: vaultOps, pull,
       rootId: () => workingRoot.rootId(),
       adapter: keyedAdapter(this.data, 'scheduler'),
@@ -393,7 +395,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     await remoteSync.load();
 
     const scheduler = new SyncScheduler({
-      pull, push, flushDeletes: () => deleteRelay.flush(),
+      pull, push, flushDeletes: async () => { await create.flushRenames(); await deleteRelay.flush(); },
       getOpenPaths,
       isSynced: (p) => syncState.isSynced(p),
       isOnline: () => online && !changingRoot && workingRoot.isCustom(),
@@ -493,11 +495,13 @@ export default class GoogleDriveFodPlugin extends Plugin {
 
 
     const create = new CreateManager({
+      adapter: keyedAdapter(this.data, 'pendingRenames'),
       index: this.index, drive: this.drive, vault: vaultOps, state: syncState,
       wasPluginCreated: (p) => pluginCreated.delete(p),
       rootId: () => workingRoot.rootId(),
       autoUpload: () => !changingRoot && workingRoot.isCustom(),
     });
+    await create.load();
     const rootSync = new FolderRootSync({ root: () => changingRoot ? null : workingRoot.get(), drive: this.drive, engine, create, vault: vaultOps });
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
@@ -691,6 +695,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       setStatus('busy');
       try {
         await resumable(async () => {
+          await create.flushRenames();
           await deleteRelay.flush();
           await push.flushDebounced();
           await push.pushDirty(); // local changes never sent

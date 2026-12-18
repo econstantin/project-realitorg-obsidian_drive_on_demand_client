@@ -43,7 +43,7 @@ export async function quarantineUnboundSyncState(store: PluginDataStore): Promis
   const blob = store.get();
   const binding = blob.accountBinding as { accountId?: unknown } | undefined;
   if (typeof binding?.accountId === 'string' && binding.accountId.length > 0) return false;
-  const keys = ['mirror', 'sync', 'outbox', 'workingRoot', 'scheduler', 'treeCache', 'checkProgress', 'pendingDeletes'];
+  const keys = ['mirror', 'sync', 'outbox', 'workingRoot', 'scheduler', 'treeCache', 'checkProgress', 'pendingDeletes', 'pendingRenames'];
   const meaningful = (value: unknown): boolean => {
     if (value === null || value === undefined || value === '') return false;
     if (typeof value === 'object') return Object.values(value).some(meaningful);
@@ -77,7 +77,7 @@ export async function migrateFolderSyncPermissions(store: PluginDataStore): Prom
     if (!currentModel) { blob.drivePermissionModel = 'folder-sync-v1'; await store.persist(); }
     return false;
   }
-  const keys = ['mirror', 'sync', 'outbox', 'workingRoot', 'scheduler', 'treeCache', 'checkProgress', 'pendingDeletes'];
+  const keys = ['mirror', 'sync', 'outbox', 'workingRoot', 'scheduler', 'treeCache', 'checkProgress', 'pendingDeletes', 'pendingRenames'];
   const archived: Record<string, unknown> = {};
   for (const key of keys) if (key in blob) archived[key] = blob[key];
   const needsReconnect = Boolean(token && Object.keys(token).length > 0) || Object.keys(archived).length > 0;

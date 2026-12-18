@@ -10,10 +10,12 @@ import { toNfc } from '../util/nfc';
 import { reindexPaths } from '../mirror/reindex';
 import { md5 } from '../util/md5';
 import { isConflictCopy } from './conflicts';
+import type { PersistAdapter } from '../auth/token-store';
 
 export type CreateResult = 'created' | 'skipped';
 
 export interface CreateManagerOptions {
+  adapter?: PersistAdapter;
   index: MirrorIndex;
   drive: DriveClient;
   vault: VaultOps;
@@ -35,10 +37,47 @@ function isTextName(name: string): boolean {
   return TEXT_EXT.has(dot >= 0 ? name.slice(dot + 1).toLowerCase() : '');
 }
 
+interface PendingRename { driveId: string; oldPath: string; newPath: string; isFolder: boolean; root: string }
+
 export class CreateManager {
+  private renames: PendingRename[] = [];
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private opts: CreateManagerOptions) {}
+
+  async load(): Promise<void> {
+    const data = await this.opts.adapter?.load();
+    if (Array.isArray(data?.renames)) this.renames = (data.renames as unknown[]).filter((r): r is PendingRename =>
+      !!r && typeof r === 'object' && 'oldPath' in r && 'newPath' in r && 'isFolder' in r && 'root' in r && 'driveId' in r && typeof r.driveId === 'string' && typeof r.oldPath === 'string' && typeof r.newPath === 'string'
+      && typeof r.isFolder === 'boolean' && typeof r.root === 'string');
+  }
+
+  pendingRenameCount(): number { return this.renames.length; }
+
+  private saveRenames(): Promise<void> {
+    return this.opts.adapter?.save({ renames: this.renames.map(r => ({ ...r })) }) ?? Promise.resolve();
+  }
+
+  private async applyRename(r: PendingRename): Promise<CreateResult> {
+    if (r.root !== (this.opts.rootId?.() ?? 'root')) throw new Error('Pending rename belongs to another working folder.');
+    const source = this.opts.index.get(r.oldPath);
+    if (!source && this.opts.index.get(r.newPath)?.driveId === r.driveId) return 'skipped';
+    if (source?.driveId !== r.driveId) throw new Error('Pending rename identity changed. Local files were preserved; repair tracking before retrying.');
+    return this.processRename(r.oldPath, r.newPath, r.isFolder);
+  }
+
+  /** Must settle before remote discovery interprets old names or uploads new paths. */
+  flushRenames(): Promise<void> {
+    const run = this.queue.then(async () => {
+      for (const r of [...this.renames]) {
+        await this.applyRename(r);
+        this.renames = this.renames.filter(item => item !== r);
+        await this.saveRenames();
+      }
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
 
   handleCreate(path: string, isFolder: boolean): Promise<CreateResult> {
     // serializes creations to avoid races (duplicated intermediate folders)
@@ -52,10 +91,19 @@ export class CreateManager {
 
   /** Local move/rename (Obsidian `rename` event). Serialized like creations. */
   handleRename(oldPath: string, newPath: string, isFolder: boolean): Promise<CreateResult> {
-    const run = this.queue.then(
-      () => this.processRename(oldPath, newPath, isFolder),
-      () => this.processRename(oldPath, newPath, isFolder),
-    );
+    const run = this.queue.then(async () => {
+      oldPath = toNfc(oldPath); newPath = toNfc(newPath);
+      const pending = this.renames.find(r => r.newPath === oldPath);
+      if (pending) pending.newPath = newPath;
+      else if (this.opts.index.has(oldPath)) this.renames.push({ driveId: this.opts.index.get(oldPath)!.driveId, oldPath, newPath, isFolder, root: this.opts.rootId?.() ?? 'root' });
+      await this.saveRenames();
+      const original = pending?.oldPath ?? oldPath;
+      const record = this.renames.find(r => r.oldPath === original);
+      const result = record ? await this.applyRename(record) : await this.processRename(original, newPath, isFolder);
+      this.renames = this.renames.filter(r => r.oldPath !== original);
+      await this.saveRenames();
+      return result;
+    });
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -158,6 +206,7 @@ export class CreateManager {
     oldPath = toNfc(oldPath);
     newPath = toNfc(newPath);
     const oldEntry = this.opts.index.get(oldPath);
+    if (!oldEntry && this.opts.index.has(newPath)) return 'skipped';
     if (!oldEntry) {
       // not (yet) tracked → if newPath falls under a synced zone, create it on Drive
       return this.process(newPath, isFolder);
@@ -176,6 +225,7 @@ export class CreateManager {
   }
 
   private async process(path: string, isFolder: boolean): Promise<CreateResult> {
+    if (this.renames.some(r => [r.oldPath, r.newPath].some(p => path === p || path.startsWith(p + '/')))) return 'skipped';
     if (this.opts.wasPluginCreated?.(path)) return 'skipped';
     if (isIgnored(path) || this.opts.index.get(path) || (!isFolder && isConflictCopy(path))) return 'skipped';
     const parentDriveId = await this.resolveParentDriveId(path);

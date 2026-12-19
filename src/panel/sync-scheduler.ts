@@ -30,8 +30,9 @@ export interface SyncSchedulerOptions {
   fullScan?: () => Promise<void>;
   fullScanEvery?: number | (() => number);
   onError?: (err: unknown) => void;
-  /** End of a tick: succeeded (`err` absent) or failed. */
-  onTick?: (err?: unknown) => void;
+  onTickStart?: () => void;
+  /** End of a tick. Targeted work can succeed without checking Drive changes. */
+  onTick?: (err: unknown, driveChecked: boolean) => void;
 }
 
 /** TARGETED periodic synchronization:
@@ -64,7 +65,9 @@ export class SyncScheduler {
     const force = this.forcePending;
     this.forcePending = false;
     let failure: unknown;
+    let driveChecked = false;
     try {
+      this.opts.onTickStart?.();
       this.ticks++;
       this.ticksSinceScan++;
       await this.opts.flushDeletes?.();
@@ -85,6 +88,7 @@ export class SyncScheduler {
       if (this.opts.fullScan && (force || this.ticks === 1 || this.ticksSinceScan >= every)) {
         this.ticksSinceScan = 0;
         await this.opts.fullScan();
+        driveChecked = true;
       }
     } catch (e) {
       failure = e;
@@ -93,7 +97,7 @@ export class SyncScheduler {
       this.running = false;
       for (const resolve of this.idleWaiters) resolve();
       this.idleWaiters.clear();
-      this.opts.onTick?.(failure);
+      this.opts.onTick?.(failure, driveChecked);
     }
   }
 

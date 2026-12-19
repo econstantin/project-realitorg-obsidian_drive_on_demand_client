@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ActivityStore } from './activity';
 import { ActivityModal } from './activity-modal';
+import { setLang } from '../i18n';
 
 describe('ActivityStore', () => {
   it('tracks a job from start to finish, notifies, keeps issues and a pending action', () => {
@@ -61,6 +62,59 @@ describe('ActivityStore', () => {
     expect(current.setText).toHaveBeenCalledWith('note.md');
     job.progress(3, 5, 'next.md');
     expect(store.running()?.progressText).toBeUndefined();
+  });
+
+  it('updates elapsed time while Activity is open even without progress events', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame'],
+    });
+    setLang('en');
+    try {
+      const store = new ActivityStore();
+      const elapsed = { setText: vi.fn() };
+      const modal = new ActivityModal({} as never, store, vi.fn());
+      const card = {
+        createDiv: vi.fn(() => card), createEl: vi.fn(),
+        createSpan: vi.fn(({ cls }: { cls?: string } = {}) => cls === 'dod-job-elapsed' ? elapsed : card),
+        setCssProps: vi.fn(), setText: vi.fn(), toggleClass: vi.fn(),
+      };
+      vi.spyOn(modal as unknown as { render(): void }, 'render')
+        .mockImplementation(() => modal['renderJob'](card as never, store.jobs()[0]));
+      const job = store.start('Startup sync');
+      modal.onOpen();
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:00');
+      await vi.advanceTimersByTimeAsync(3200);
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:03');
+
+      vi.setSystemTime(Date.now() - 3_600_000);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:04');
+      job.step('Reading Drive change feed · page 2');
+      job.fail('Drive request timed out');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:04');
+      expect(card.createDiv).toHaveBeenCalledWith({
+        text: 'Last step: Reading Drive change feed · page 2', cls: 'dod-job-summary',
+      });
+      modal.onClose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('labels failed discovery counters as progress rather than a step', () => {
+    setLang('en');
+    const store = new ActivityStore();
+    const job = store.start('Drive scan');
+    job.progress(5, 0, undefined, 'Scanned: 2/4 folders · 5 files checked');
+    job.fail('Drive request timed out');
+    const card = { createDiv: vi.fn(() => card), createSpan: () => ({ setText: vi.fn() }) };
+    const modal = new ActivityModal({} as never, store, vi.fn());
+    modal['renderJob'](card as never, store.jobs()[0]);
+    expect(card.createDiv).toHaveBeenCalledWith({
+      text: 'Last progress: Scanned: 2/4 folders · 5 files checked', cls: 'dod-job-summary',
+    });
   });
 
   it('keeps only the last 6 finished jobs, never drops a running one', () => {

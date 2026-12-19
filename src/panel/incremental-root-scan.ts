@@ -2,7 +2,7 @@ import { CancelToken, CancelledError } from '../util/cancel-token';
 import { LocalSyncError } from '../util/local-sync-error';
 import { errorText } from '../util/error-text';
 import type { DiscoveryOptions } from './folder-root-sync';
-import type { RemoteScanContext } from './remote-change-sync';
+import type { RemoteScanContext, RemoteScanProgress } from './remote-change-sync';
 
 const DEFAULT_RECONCILE_MS = 3_600_000;
 const FIRST_RETRY_MS = 30_000;
@@ -10,10 +10,15 @@ const MAX_RETRY_MS = 300_000;
 
 export type DiscoveryReason = 'startup' | 'rootChanged' | 'driveChanged' | 'scheduled' | 'recovery' | 'retry' | 'manual';
 
+type ScanProgress = RemoteScanProgress | { stage: 'inventory' | 'localSweep' };
+type ReportProgress = (progress: ScanProgress) => void;
+
 interface ScanRun<T> {
   root: T;
   token: CancelToken;
   inventory: boolean;
+  progress?: ScanProgress;
+  observers: Set<ReportProgress>;
   promise: Promise<void>;
 }
 
@@ -52,7 +57,7 @@ export class IncrementalRootScan<T extends object> {
       && (this.options.now?.() ?? Date.now()) < this.failure.retryAt;
   }
 
-  scan(): Promise<void> { return this.start(); }
+  scan(onProgress?: ReportProgress): Promise<void> { return this.start(undefined, onProgress); }
 
   retryNow(): void {
     if (this.failure) this.failure.retryAt = 0;
@@ -69,13 +74,22 @@ export class IncrementalRootScan<T extends object> {
     return this.start(cancel);
   }
 
-  private start(manual?: CancelToken): Promise<void> {
+  private start(manual?: CancelToken, onProgress?: ReportProgress): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
-    if (this.active?.root === root) return this.active.promise;
-    const token = manual ?? new CancelToken();
-    const run = { root, token, inventory: false, promise: Promise.resolve() };
-    run.promise = this.active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual)))
+    const active = this.active;
+    if (active?.root === root) {
+      if (onProgress && !active.observers.has(onProgress)) {
+        active.observers.add(onProgress);
+        if (active.progress) onProgress(active.progress);
+      }
+      return active.promise;
+    }
+    const run: ScanRun<T> = {
+      root, token: manual ?? new CancelToken(), inventory: false, observers: new Set(), promise: Promise.resolve(),
+    };
+    if (onProgress) run.observers.add(onProgress);
+    run.promise = active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual)))
       ?? this.apply(run, Boolean(manual));
     this.active = run;
     void run.promise.finally(() => { if (this.active === run) this.active = undefined; }).catch(() => undefined);
@@ -84,6 +98,10 @@ export class IncrementalRootScan<T extends object> {
 
   private async apply(run: ScanRun<T>, manual: boolean): Promise<void> {
     const { root, token } = run;
+    const onProgress: ReportProgress = progress => {
+      run.progress = progress;
+      for (const observer of run.observers) observer(progress);
+    };
     const now = () => this.options.now?.() ?? Date.now();
     const valid = () => !token.isCancelled && this.options.root() === root;
     if (!valid()) throw new CancelledError();
@@ -98,10 +116,11 @@ export class IncrementalRootScan<T extends object> {
     run.inventory = reason !== undefined;
     try {
       await this.options.changes({
-        valid, inventoryDue: run.inventory,
+        valid, inventoryDue: run.inventory, onProgress,
         discover: async (targets, recovery, hooks) => {
           if (!valid()) throw new CancelledError();
           if (!targets) { run.inventory = true; this.verified = undefined; }
+          onProgress({ stage: 'inventory' });
           await this.options.discover(recovery ? 'recovery' : targets ? 'driveChanged' : reason ?? 'driveChanged', token,
             { ...hooks, targets, deferLocalSweep: true });
           if (!valid()) throw new CancelledError();
@@ -112,6 +131,7 @@ export class IncrementalRootScan<T extends object> {
         },
       });
       if (!valid()) throw new CancelledError();
+      onProgress({ stage: 'localSweep' });
       await this.options.sweepLocal(valid);
       this.failure = undefined;
     } catch (error) {

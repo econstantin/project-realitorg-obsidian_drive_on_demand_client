@@ -659,8 +659,15 @@
   font-weight: var(--font-semibold);
 }
 
-.dod-job-cancel {
+.dod-job-cancel,
+.dod-job-elapsed {
   font-size: var(--font-ui-smaller);
+}
+
+.dod-job-elapsed {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dod-job-bar {

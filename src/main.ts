@@ -386,7 +386,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const startStartupJob = () => {
       if (startupJob || statusStore.get().lastSyncAt !== undefined || incrementalScan.isBackingOff()) return;
       startupJob = this.activity.start(t('activity.jobStartup'));
-      startupJob.progress(0, 0, undefined, t('activity.startupLocal'));
       statusStore.update({ checkingDrive: true });
     };
     const scheduler = new SyncScheduler({
@@ -398,14 +397,19 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScan: () => {
         // Backoff may have ended while the scheduler was handling local work.
         startStartupJob();
-        startupJob?.progress(0, 0, undefined, t('activity.startupDrive'));
-        return incrementalScan.scan();
+        const job = startupJob;
+        if (!job) return incrementalScan.scan();
+        job.step(t('activity.startupDrive'));
+        return incrementalScan.scan(({ stage, ...params }) => {
+          job.step(t(`activity.driveCheck.${stage}`, params));
+        });
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTickStart: willCheckDrive => {
         if (willCheckDrive) startStartupJob();
       },
+      onPhase: phase => startupJob?.step(t(`activity.startup.${phase}`)),
       onTick: (err, driveChecked) => {
         const issue = incrementalScan.pendingIssue();
         const pending = pendingCount();

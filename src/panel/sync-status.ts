@@ -45,10 +45,11 @@ export interface StatusLine {
 }
 
 /** Keep live discovery counts on separate lines in the narrow mobile panel. */
-export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText'>): string {
+export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText' | 'step'>): string {
   if (job.total > 0) return t('band.job', { title: job.title, done: job.done, total: job.total });
-  if (!job.progressText) return job.title;
-  return `${job.title}${job.progressText.includes('\n') ? '\n' : ' · '}${job.progressText}`;
+  const detail = job.step ?? job.progressText;
+  if (!detail) return job.title;
+  return `${job.title}${detail.includes('\n') ? '\n' : ' · '}${detail}`;
 }
 
 export function ago(ms: number): string {

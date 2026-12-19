@@ -32,6 +32,30 @@ describe('incremental root reconciliation', () => {
     expect(f.discover.mock.calls.map(([reason]) => reason)).toEqual(['startup', 'scheduled', 'rootChanged', 'manual']);
   });
 
+  it('replays the current phase and keeps reporting when startup joins a manual scan', async () => {
+    const f = setup();
+    let resume!: () => void;
+    const waiting = new Promise<void>(resolve => { resume = resolve; });
+    f.changes.mockImplementationOnce(async context => {
+      context.onProgress?.({ stage: 'changesPage', page: 2 });
+      await waiting;
+      context.onProgress?.({ stage: 'changesPage', page: 3 });
+    });
+    const repair = f.scan.manual(new CancelToken());
+    const report = vi.fn();
+    const startup = f.scan.scan(report);
+
+    expect(report.mock.calls).toEqual([[{ stage: 'changesPage', page: 2 }]]);
+    resume();
+    await Promise.all([repair, startup]);
+    expect(report.mock.calls).toEqual([
+      [{ stage: 'changesPage', page: 2 }], [{ stage: 'changesPage', page: 3 }], [{ stage: 'localSweep' }],
+    ]);
+    await f.scan.scan();
+    expect(report).toHaveBeenCalledTimes(3);
+    expect(f.changes).toHaveBeenCalledTimes(2);
+  });
+
   it('backs off an incomplete inventory and does not allow local uploads until it succeeds', async () => {
     const f = setup();
     f.discover.mockRejectedValueOnce(new Error('ambiguous listing'));

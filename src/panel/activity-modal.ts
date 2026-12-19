@@ -73,7 +73,7 @@ export class ActivityModal extends Modal {
   private fillProgress(live: { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }, job: Job): void {
     live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.round((job.done / job.total) * 100)}%` : '30%' });
     live.bar.toggleClass('is-indeterminate', job.total === 0);
-    live.count.setText(job.progressText ?? (job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : t('activity.preparing')));
+    live.count.setText(job.step ?? job.progressText ?? (job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : t('activity.preparing')));
     live.current.setText(job.paused ? '' : job.current ? (job.current.split('/').pop() ?? job.current) : '');
   }
 
@@ -97,7 +97,7 @@ export class ActivityModal extends Modal {
   }
 
   private renderElapsed(job: Job): void {
-    const seconds = Math.max(0, Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
+    const seconds = Math.max(0, Math.floor(((job.finishedAt ?? performance.now()) - job.startedAt) / 1000));
     const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
     this.elapsed.get(job.id)?.setText(t('activity.elapsed', { duration }));
   }
@@ -131,8 +131,10 @@ export class ActivityModal extends Modal {
       card.createDiv({ text: job.summary, cls: 'dod-job-summary' });
     }
 
-    if (job.state === 'failed' && job.progressText) {
-      card.createDiv({ text: t('activity.lastStep', { step: job.progressText }), cls: 'dod-job-summary' });
+    if (job.state === 'failed') {
+      const detail = job.step ? t('activity.lastStep', { step: job.step })
+        : job.progressText ? t('activity.lastProgress', { progress: job.progressText }) : undefined;
+      if (detail) card.createDiv({ text: detail, cls: 'dod-job-summary' });
     }
 
     if (job.action) {

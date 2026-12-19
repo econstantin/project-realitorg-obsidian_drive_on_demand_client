@@ -5,6 +5,7 @@ import { deviceLocalAdapter } from './auth/device-storage';
 import { DriveClient } from './drive/drive-client';
 import { FolderRootSync } from './panel/folder-root-sync';
 import { PushManager } from './panel/push-manager';
+import { PullManager } from './panel/pull-manager';
 import { RemoteChangeSync } from './panel/remote-change-sync';
 import { statusLine } from './panel/sync-status';
 import type { DriveTreeView } from './panel/tree-view';
@@ -102,7 +103,7 @@ describe('sync status after a restart', () => {
     vi.restoreAllMocks();
   });
 
-  async function startPlugin(pending: string[] = []) {
+  async function startPlugin(pending: string[] = [], openPaths: string[] = []) {
     const layoutReady: Array<() => void> = [];
     const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
     const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
@@ -111,7 +112,10 @@ describe('sync status after a restart', () => {
         vault: { configDir: '.obsidian', on: vi.fn(), getFiles: () => [], getRoot: () => null },
         workspace: {
           onLayoutReady: (cb: () => void) => layoutReady.push(cb),
-          on: vi.fn(), iterateAllLeaves: vi.fn(), getLeavesOfType: () => [],
+          on: vi.fn(), getLeavesOfType: () => [],
+          iterateAllLeaves: (visit: (leaf: { view: { file: { path: string } } }) => void) => {
+            for (const path of openPaths) visit({ view: { file: { path } } });
+          },
         },
         loadLocalStorage: (key: string) => key.endsWith('installation-id') ? 'a'.repeat(43) : null,
       },
@@ -121,6 +125,7 @@ describe('sync status after a restart', () => {
         workingRoot: { workingRoot: { id: 'fixture-root', name: 'Vault' } },
         scheduler: { changesRootId: 'fixture-root', changesToken: 'fixture-cursor', inventoryVerifiedAt: Date.now() },
         outbox: { pending },
+        sync: { syncedFiles: openPaths },
       }),
       addStatusBarItem: () => ({ addClass() {}, empty() {}, removeClasses() {}, setAttr() {} }),
       addCommand: vi.fn(), registerInterval: vi.fn(), registerView, addRibbonIcon: vi.fn(),
@@ -147,7 +152,7 @@ describe('sync status after a restart', () => {
     expect(scan).not.toHaveBeenCalled();
     expect(banner()).toEqual({ tone: 'busy', text: 'Syncing…' });
     expect(activity.running()).toMatchObject({
-      title: 'Startup sync', progressText: 'Recovering local changes…',
+      title: 'Startup sync', step: 'Sending queued local changes…',
     });
 
     failStartup(new NetworkError('Connection lost'));
@@ -171,12 +176,29 @@ describe('sync status after a restart', () => {
 
     await vi.advanceTimersByTimeAsync(15_000);
     expect(scan).toHaveBeenCalledTimes(2);
-    expect(activity.running()).toMatchObject({ progressText: 'Preparing Drive check…' });
+    expect(activity.running()).toMatchObject({ step: 'Preparing Drive check…' });
     finishDriveCheck();
     await vi.advanceTimersByTimeAsync(0);
     expect(activity.running()).toBeUndefined();
     expect(activity.jobs()[0]).toMatchObject({ state: 'done', summary: 'Startup check complete' });
     expect(banner()).toMatchObject({ tone: 'ok' });
+  });
+
+  it('identifies a stalled open-note refresh separately from local recovery', async () => {
+    let finishRefresh!: () => void;
+    const refresh = new Promise<'up-to-date'>(resolve => {
+      finishRefresh = () => resolve('up-to-date');
+    });
+    vi.spyOn(PullManager.prototype, 'refreshFile').mockReturnValueOnce(refresh);
+    const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan').mockResolvedValue(undefined);
+    const { activity } = await startPlugin([], ['open.md']);
+
+    expect(scan).not.toHaveBeenCalled();
+    expect(activity.running()).toMatchObject({ step: 'Refreshing open notes from Drive…' });
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scan).toHaveBeenCalledOnce();
+    expect(activity.running()).toBeUndefined();
   });
 
   it('identifies a waiting Drive page and the later local sweep separately', async () => {
@@ -192,12 +214,12 @@ describe('sync status after a restart', () => {
 
     expect(listChanges.mock.calls).toEqual([['fixture-cursor'], ['fixture-next-page']]);
     expect(sweepLocal).not.toHaveBeenCalled();
-    expect(activity.running()?.progressText).toBe('Reading Drive change feed · page 2');
+    expect(activity.running()?.step).toBe('Reading Drive change feed · page 2');
 
     finishPage({ changes: [], newStartPageToken: 'fixture-cursor' });
     await vi.advanceTimersByTimeAsync(0);
     expect(sweepLocal).toHaveBeenCalledOnce();
-    expect(activity.running()?.progressText).toBe('Looking for local files to upload…');
+    expect(activity.running()?.step).toBe('Looking for local files to upload…');
 
     finishSweep();
     await vi.advanceTimersByTimeAsync(0);
@@ -237,7 +259,7 @@ describe('sync status after a restart', () => {
     expect(band.createSpan).toHaveBeenCalledWith({
       cls: 'gdrive-fod-band-text', text: 'Offline: 2 change(s) waiting to be sent.',
     });
-    expect(activity.running()).toMatchObject({ progressText: 'Preparing Drive check…' });
+    expect(activity.running()).toMatchObject({ step: 'Preparing Drive check…' });
     finishDriveCheck();
     await vi.advanceTimersByTimeAsync(0);
   });

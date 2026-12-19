@@ -65,7 +65,9 @@ describe('ActivityStore', () => {
   });
 
   it('updates elapsed time while Activity is open even without progress events', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame'],
+    });
     setLang('en');
     try {
       const store = new ActivityStore();
@@ -84,10 +86,13 @@ describe('ActivityStore', () => {
       await vi.advanceTimersByTimeAsync(3200);
       expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:03');
 
-      job.progress(0, 0, undefined, 'Reading Drive change feed · page 2');
+      vi.setSystemTime(Date.now() - 3_600_000);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:04');
+      job.step('Reading Drive change feed · page 2');
       job.fail('Drive request timed out');
       await vi.advanceTimersByTimeAsync(2000);
-      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:03');
+      expect(elapsed.setText).toHaveBeenLastCalledWith('Elapsed 0:04');
       expect(card.createDiv).toHaveBeenCalledWith({
         text: 'Last step: Reading Drive change feed · page 2', cls: 'dod-job-summary',
       });
@@ -96,6 +101,20 @@ describe('ActivityStore', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('labels failed discovery counters as progress rather than a step', () => {
+    setLang('en');
+    const store = new ActivityStore();
+    const job = store.start('Drive scan');
+    job.progress(5, 0, undefined, 'Scanned: 2/4 folders · 5 files checked');
+    job.fail('Drive request timed out');
+    const card = { createDiv: vi.fn(() => card), createSpan: () => ({ setText: vi.fn() }) };
+    const modal = new ActivityModal({} as never, store, vi.fn());
+    modal['renderJob'](card as never, store.jobs()[0]);
+    expect(card.createDiv).toHaveBeenCalledWith({
+      text: 'Last progress: Scanned: 2/4 folders · 5 files checked', cls: 'dod-job-summary',
+    });
   });
 
   it('keeps only the last 6 finished jobs, never drops a running one', () => {

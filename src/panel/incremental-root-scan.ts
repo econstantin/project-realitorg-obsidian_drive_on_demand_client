@@ -17,6 +17,8 @@ interface ScanRun<T> {
   root: T;
   token: CancelToken;
   inventory: boolean;
+  progress?: ScanProgress;
+  observers: Set<ReportProgress>;
   promise: Promise<void>;
 }
 
@@ -75,18 +77,31 @@ export class IncrementalRootScan<T extends object> {
   private start(manual?: CancelToken, onProgress?: ReportProgress): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
-    if (this.active?.root === root) return this.active.promise;
-    const token = manual ?? new CancelToken();
-    const run = { root, token, inventory: false, promise: Promise.resolve() };
-    run.promise = this.active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual), onProgress))
-      ?? this.apply(run, Boolean(manual), onProgress);
+    const active = this.active;
+    if (active?.root === root) {
+      if (onProgress && !active.observers.has(onProgress)) {
+        active.observers.add(onProgress);
+        if (active.progress) onProgress(active.progress);
+      }
+      return active.promise;
+    }
+    const run: ScanRun<T> = {
+      root, token: manual ?? new CancelToken(), inventory: false, observers: new Set(), promise: Promise.resolve(),
+    };
+    if (onProgress) run.observers.add(onProgress);
+    run.promise = active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual)))
+      ?? this.apply(run, Boolean(manual));
     this.active = run;
     void run.promise.finally(() => { if (this.active === run) this.active = undefined; }).catch(() => undefined);
     return run.promise;
   }
 
-  private async apply(run: ScanRun<T>, manual: boolean, onProgress?: ReportProgress): Promise<void> {
+  private async apply(run: ScanRun<T>, manual: boolean): Promise<void> {
     const { root, token } = run;
+    const onProgress: ReportProgress = progress => {
+      run.progress = progress;
+      for (const observer of run.observers) observer(progress);
+    };
     const now = () => this.options.now?.() ?? Date.now();
     const valid = () => !token.isCancelled && this.options.root() === root;
     if (!valid()) throw new CancelledError();
@@ -105,7 +120,7 @@ export class IncrementalRootScan<T extends object> {
         discover: async (targets, recovery, hooks) => {
           if (!valid()) throw new CancelledError();
           if (!targets) { run.inventory = true; this.verified = undefined; }
-          onProgress?.({ stage: 'inventory' });
+          onProgress({ stage: 'inventory' });
           await this.options.discover(recovery ? 'recovery' : targets ? 'driveChanged' : reason ?? 'driveChanged', token,
             { ...hooks, targets, deferLocalSweep: true });
           if (!valid()) throw new CancelledError();
@@ -116,7 +131,7 @@ export class IncrementalRootScan<T extends object> {
         },
       });
       if (!valid()) throw new CancelledError();
-      onProgress?.({ stage: 'localSweep' });
+      onProgress({ stage: 'localSweep' });
       await this.options.sweepLocal(valid);
       this.failure = undefined;
     } catch (error) {

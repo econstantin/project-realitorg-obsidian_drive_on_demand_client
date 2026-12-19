@@ -15,6 +15,8 @@ interface SchedulerPush {
   pushDirty?(): Promise<void>;
 }
 
+type LocalSyncPhase = 'replayLocalOperations' | 'sendQueuedChanges' | 'refreshOpenNotes' | 'recoverLocalEdits';
+
 export interface SyncSchedulerOptions {
   flushDeletes?: () => Promise<void>;
   pull: SchedulerPull;
@@ -31,6 +33,7 @@ export interface SyncSchedulerOptions {
   fullScanEvery?: number | (() => number);
   onError?: (err: unknown) => void;
   onTickStart?: (willCheckDrive: boolean) => void;
+  onPhase?: (phase: LocalSyncPhase) => void;
   /** End of a tick. Targeted work can succeed without checking Drive changes. */
   onTick?: (err: unknown, driveChecked: boolean) => void;
 }
@@ -72,10 +75,19 @@ export class SyncScheduler {
       const every = typeof this.opts.fullScanEvery === 'function' ? this.opts.fullScanEvery() : this.opts.fullScanEvery ?? DEFAULT_DRIVE_POLL_SECONDS / 5;
       const scan = force || this.ticks === 1 || this.ticksSinceScan >= every ? this.opts.fullScan : undefined;
       this.opts.onTickStart?.(scan !== undefined);
-      await this.opts.flushDeletes?.();
+      if (this.opts.flushDeletes) {
+        this.opts.onPhase?.('replayLocalOperations');
+        await this.opts.flushDeletes();
+      }
+      this.opts.onPhase?.('sendQueuedChanges');
       await this.opts.push.flushPending(); // local → Drive (offline catch-up)
+      let refreshingOpenNotes = false;
       for (const path of this.opts.getOpenPaths()) {
         if (!this.opts.isSynced(path)) continue;
+        if (!refreshingOpenNotes) {
+          this.opts.onPhase?.('refreshOpenNotes');
+          refreshingOpenNotes = true;
+        }
         try {
           await this.opts.pull.refreshFile(path);
         } catch (e) {
@@ -84,7 +96,10 @@ export class SyncScheduler {
         }
       }
       // start and return to the app: catches up local changes that had no event
-      if (force || this.ticks === 1) await this.opts.push.pushDirty?.();
+      if ((force || this.ticks === 1) && this.opts.push.pushDirty) {
+        this.opts.onPhase?.('recoverLocalEdits');
+        await this.opts.push.pushDirty();
+      }
       if (scan) {
         this.ticksSinceScan = 0;
         await scan.call(this.opts);

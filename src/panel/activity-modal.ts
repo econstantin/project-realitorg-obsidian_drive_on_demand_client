@@ -2,14 +2,30 @@ import { App, Modal, setIcon } from 'obsidian';
 import { t } from '../i18n';
 import type { ActivityStore, Job } from './activity';
 
+interface LiveJob {
+  fill: HTMLElement;
+  bar: HTMLElement;
+  count: HTMLElement;
+  counts: HTMLElement;
+  current: HTMLElement;
+  steps: HTMLElement;
+  stepsKey?: string;
+  health: HTMLElement;
+  estimate: HTMLElement;
+  cancel: HTMLButtonElement;
+  card: HTMLElement;
+}
+
 /** Every long operation, live: progress, cancel, problems in detail, actions to approve,
  *  and the manual check for when something looks wrong. Closing it stops nothing. */
 export class ActivityModal extends Modal {
   private unsubscribe?: () => void;
   private openIssues = new Set<number>();
+  private openTechnical = new Set<number>();
   /** Live parts of running jobs, updated in place: a full redraw on every file would reset
    *  the scroll on a phone. */
-  private live = new Map<number, { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }>();
+  private live = new Map<number, LiveJob>();
+  private secondary = new Map<number, HTMLElement>();
   private elapsed = new Map<number, HTMLElement>();
   private diagnostics = new Map<number, HTMLElement>();
   private clock?: number;
@@ -29,6 +45,8 @@ export class ActivityModal extends Modal {
       for (const job of this.store.jobs()) {
         if (job.state !== 'running') continue;
         this.renderElapsed(job);
+        const live = this.live.get(job.id);
+        if (live) this.fillProgress(live, job);
         if (job.request?.phase === 'waiting' || job.request?.phase === 'authorizing') this.renderDiagnostics(job);
       }
     }, 1000);
@@ -41,6 +59,8 @@ export class ActivityModal extends Modal {
     window.clearInterval(this.clock);
     this.elapsed.clear();
     this.diagnostics.clear();
+    this.live.clear();
+    this.secondary.clear();
     this.contentEl.empty();
   }
 
@@ -64,6 +84,8 @@ export class ActivityModal extends Modal {
       return;
     }
     for (const job of jobs) {
+      const secondary = this.secondary.get(job.id);
+      if (secondary) this.renderSecondary(secondary, job);
       const live = this.live.get(job.id);
       if (!live) continue;
       this.fillProgress(live, job);
@@ -72,28 +94,103 @@ export class ActivityModal extends Modal {
   }
 
   private shapeOf(jobs: Job[]): string {
-    return jobs.map((j) => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}:${j.total > 0 ? 1 : 0}:${j.paused ? 1 : 0}:${j.cancel ? 1 : 0}`).join('|');
+    return `${this.store.running()?.id}|` + jobs.map(j => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}:${this.waitingOwner(j, jobs)?.id ?? ''}`).join('|');
   }
 
-  private fillProgress(live: { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }, job: Job): void {
-    live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.round((job.done / job.total) * 100)}%` : '30%' });
+  private waitingOwner(job: Job, jobs = this.store.jobs()): Job | undefined {
+    return job.state === 'running' ? jobs.find(owner => owner !== job && owner.id === job.waitingFor && owner.state === 'running') : undefined;
+  }
+
+  private fillProgress(live: LiveJob, job: Job): void {
+    const now = performance.now();
+    live.card.toggleClass('is-paused', Boolean(job.paused));
+    live.cancel.hidden = !job.cancel;
+    live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.min(100, Math.max(0, Math.round((job.done / job.total) * 100)))}%` : '30%' });
     live.bar.toggleClass('is-indeterminate', job.total === 0);
+    live.bar.setAttr('aria-label', job.step ?? job.title);
+    if (job.total > 0) {
+      live.bar.setAttr('aria-valuemax', String(job.total));
+      live.bar.setAttr('aria-valuenow', String(Math.min(job.done, job.total)));
+    } else {
+      live.bar.removeAttribute('aria-valuenow');
+      live.bar.removeAttribute('aria-valuemax');
+    }
     const count = job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : undefined;
-    const detail = job.step && count ? `${job.step} · ${count}` : job.step ?? job.progressText ?? count;
-    live.count.setText([job.plan?.phase, detail, job.step && job.progressText].filter(Boolean).join('\n') || t('activity.preparing'));
-    live.current.setText(job.paused || job.step ? '' : job.current?.split('/').pop() ?? '');
+    const label = job.step ?? job.title;
+    if (live.count.textContent !== label) live.count.setText(label);
+    live.counts.setText(job.progressText ?? count ?? '');
+    live.current.setText(job.current ?? '');
+    live.current.title = job.current ?? '';
+    this.renderSteps(live.steps, job, live);
+
+    const request = job.request;
+    const waiting = request?.phase === 'waiting' || request?.phase === 'authorizing';
+    const idle = now - job.updatedAt;
+    const slow = waiting ? now - request.startedAt >= 30_000 : idle >= 30_000;
+    const health = job.paused ? t('activity.paused') : waiting
+      ? t(slow ? 'activity.slowResponse' : `activity.request.${request.phase}`, { duration: this.duration(request.startedAt) })
+      : t(idle >= 30_000 ? 'activity.noUpdate' : 'activity.updated', { duration: this.duration(job.updatedAt) });
+    live.health.setText(health);
+    live.health.title = health;
+    live.health.toggleClass('is-warning', Boolean(job.paused || slow || job.issues.length));
+
+    const elapsed = now - job.stepStartedAt;
+    const processed = job.done - job.stepStartedDone;
+    const remaining = job.total - job.done;
+    const estimate = !job.paused && !slow && job.total > 0 && remaining > 0 && processed >= 5 && elapsed >= 5000;
+    const seconds = estimate ? Math.ceil((remaining * elapsed / processed) / 10_000) * 10 : 0;
+    live.estimate.setText(estimate ? t('activity.estimate', { duration: this.duration(0, seconds * 1000) })
+      : t(job.paused ? 'activity.estimatePaused' : 'activity.estimateUnknown'));
+  }
+
+  private renderSteps(el: HTMLElement, job: Job, live?: LiveJob): void {
+    const labels = job.plan?.steps ?? [job.step ?? job.title];
+    const key = JSON.stringify(labels);
+    if (!live || live.stepsKey !== key) {
+      el.empty();
+      for (const label of labels) {
+        const row = el.createEl('li');
+        row.createSpan({ cls: 'dod-step-mark' });
+        row.createSpan({ text: label });
+      }
+      if (live) live.stepsKey = key;
+    }
+    const current = job.plan?.current ?? 0;
+    for (const [index, row] of Array.from(el.children).entries()) {
+      const done = job.state === 'done' || index < current;
+      row.classList.toggle('is-complete', done);
+      row.classList.toggle('is-current', !done && index === current);
+      const mark = done ? '✓' : index === current ? '•' : '○';
+      if (row.firstElementChild!.textContent !== mark) row.firstElementChild!.textContent = mark;
+      row.setAttribute('aria-label', done ? t('activity.stepComplete', { name: labels[index] }) : labels[index]);
+      if (!done && index === current) row.setAttribute('aria-current', 'step');
+      else row.removeAttribute('aria-current');
+    }
+  }
+
+  private renderSecondary(el: HTMLElement, job: Job): void {
+    const cancel = el.parentElement?.querySelector<HTMLButtonElement>('.dod-job-cancel');
+    if (cancel) cancel.hidden = !job.cancel;
+    const owner = this.waitingOwner(job);
+    el.setText(owner ? t('activity.waitingFor', { title: owner.title }) : '');
+    el.title = el.textContent ?? '';
   }
 
   private render(): void {
     const el = this.contentEl;
     el.empty();
     this.live.clear();
+    this.secondary.clear();
     this.elapsed.clear();
     this.diagnostics.clear();
     const jobs = this.store.jobs();
     this.shape = this.shapeOf(jobs);
     if (jobs.length === 0) el.createDiv({ text: t('activity.empty'), cls: 'dod-activity-empty' });
-    for (const job of jobs) this.renderJob(el.createDiv({ cls: `dod-job is-${job.state}` }), job);
+    const primary = this.store.running();
+    const ordered = primary ? [primary, ...jobs.filter(job => job !== primary)] : jobs;
+    // Only an explicit wait shares an owner's progress. Separate tasks each
+    // retain their own steps, progress, request timing and technical details.
+    for (const job of ordered) this.renderJob(el.createDiv({ cls: `dod-job is-${job.state}` }), job, Boolean(this.waitingOwner(job, jobs)));
     if (this.store.running()) el.createDiv({ text: t('activity.closeHint'), cls: 'dod-activity-hint' });
 
     const manual = el.createDiv({ cls: 'dod-activity-manual' });
@@ -117,11 +214,6 @@ export class ActivityModal extends Modal {
     const el = this.diagnostics.get(job.id);
     if (!el) return;
     const lines: string[] = [];
-    if (job.state === 'running' && job.plan?.remaining.length) {
-      lines.push(t('activity.recoveryRemaining', { phases: job.plan.remaining.join(' → ') }));
-    } else if (job.state === 'failed' && job.plan) {
-      lines.push(job.plan.phase);
-    }
     if (job.context) lines.push(job.context);
     if (job.step && job.current) {
       lines.push(t(job.state === 'running' ? 'activity.currentItem' : 'activity.lastItem', { path: job.current }));
@@ -144,50 +236,82 @@ export class ActivityModal extends Modal {
       const { status, startedAt, finishedAt, endpoint } = job.lastResponse;
       lines.push(t('activity.previousResponse', { status, duration: this.duration(startedAt, finishedAt), endpoint }));
     }
-    el.setText(lines.join('\n'));
+    // Fixed rows keep paths, field masks and request timing from resizing the card.
+    for (let index = 0; index < 7; index++) {
+      const row = el.children[index] as HTMLElement;
+      row.setText(lines[index] ?? '');
+      row.title = lines[index] ?? '';
+    }
   }
 
-  private renderJob(card: HTMLElement, job: Job): void {
+  private renderJob(card: HTMLElement, job: Job, compact = false): void {
     const head = card.createDiv({ cls: 'dod-job-head' });
     const icon = head.createSpan({ cls: 'dod-job-icon' });
     setIcon(icon, job.state === 'running' ? (job.paused ? 'pause-circle' : 'refresh-cw') : job.state === 'done' ? (job.issues.length ? 'alert-triangle' : 'check-circle-2') : job.state === 'failed' ? 'x-circle' : 'circle-slash');
-    head.createSpan({ text: job.title, cls: 'dod-job-title' });
+    head.createSpan({ text: job.title, cls: 'dod-job-title' }).title = job.title;
     this.elapsed.set(job.id, head.createSpan({ cls: 'dod-job-elapsed' }));
     this.renderElapsed(job);
-    if (job.state === 'running' && job.cancel) {
-      const cancel = head.createEl('button', { text: t('activity.cancel'), cls: 'dod-job-cancel' });
-      cancel.onclick = () => job.cancel?.();
+    const cancel = job.state === 'running' ? head.createEl('button', { text: t('activity.cancel'), cls: 'dod-job-cancel' }) : undefined;
+    if (cancel) {
+      cancel.hidden = !job.cancel;
+      cancel.onclick = () => {
+        job.cancel?.();
+        cancel.disabled = true;
+        cancel.setText(t('activity.cancelling'));
+      };
+    }
+    if (compact) {
+      card.addClass('is-secondary');
+      const status = card.createDiv({ cls: 'dod-job-secondary' });
+      this.secondary.set(job.id, status);
+      this.renderSecondary(status, job);
     }
 
-    if (job.state === 'running') {
-      const bar = card.createDiv({ cls: 'dod-job-bar' });
-      const fill = bar.createDiv({ cls: 'dod-job-fill' });
-      const meta = card.createDiv({ cls: 'dod-job-meta' });
-      const live = { fill, bar, count: meta.createSpan(), current: meta.createSpan({ cls: 'dod-job-current' }) };
-      this.live.set(job.id, live);
-      this.fillProgress(live, job);
-      if (job.paused) {
-        card.addClass('is-paused');
-        card.createDiv({ text: t('activity.paused'), cls: 'dod-job-paused' });
+    if (!compact) {
+      const steps = card.createEl('ol', { cls: 'dod-job-steps' });
+      if (job.state === 'running') {
+        const meta = card.createDiv({ cls: 'dod-job-meta' });
+        const count = meta.createSpan();
+        count.setAttr('aria-live', 'polite');
+        const counts = meta.createSpan({ cls: 'dod-job-counts' });
+        const bar = card.createDiv({ cls: 'dod-job-bar' });
+        bar.setAttr('role', 'progressbar');
+        bar.setAttr('aria-valuemin', '0');
+        const fill = bar.createDiv({ cls: 'dod-job-fill' });
+        const live: LiveJob = { fill, bar, count, counts, steps, card, cancel: cancel!,
+          current: card.createDiv({ cls: 'dod-job-current' }),
+          health: card.createDiv({ cls: 'dod-job-health' }), estimate: card.createDiv({ cls: 'dod-job-estimate' }) };
+        this.live.set(job.id, live);
+        this.fillProgress(live, job);
+      } else if (job.state === 'cancelled') {
+        this.renderSteps(steps, job);
+        card.createDiv({ text: t('activity.cancelled'), cls: 'dod-job-summary' });
+      } else if (job.summary) {
+        this.renderSteps(steps, job);
+        card.createDiv({ text: job.summary, cls: 'dod-job-summary' });
       }
-    } else if (job.state === 'cancelled') {
-      card.createDiv({ text: t('activity.cancelled'), cls: 'dod-job-summary' });
-    } else if (job.summary) {
-      card.createDiv({ text: job.summary, cls: 'dod-job-summary' });
-    }
 
-    if (job.state === 'failed') {
-      const detail = job.step ? t('activity.lastStep', { step: job.step })
-        : job.progressText ? t('activity.lastProgress', { progress: job.progressText }) : undefined;
-      if (detail) card.createDiv({ text: detail, cls: 'dod-job-summary' });
-      if (job.step && job.total > 0) {
-        card.createDiv({ text: t('activity.count', { done: job.done, total: job.total }), cls: 'dod-job-summary' });
+      if (job.state === 'failed') {
+        const detail = job.step ? t('activity.lastStep', { step: job.step })
+          : job.progressText ? t('activity.lastProgress', { progress: job.progressText }) : undefined;
+        if (detail) card.createDiv({ text: detail, cls: 'dod-job-summary' });
+        if (job.step && job.total > 0) {
+          card.createDiv({ text: t('activity.count', { done: job.done, total: job.total }), cls: 'dod-job-summary' });
+        }
       }
-    }
 
-    if (job.state === 'running' || job.context || job.details || job.request || job.lastResponse) {
-      this.diagnostics.set(job.id, card.createDiv({ cls: 'dod-job-diagnostics' }));
-      this.renderDiagnostics(job);
+      if (job.state === 'running' || job.context || job.details || job.request || job.lastResponse) {
+        const details = card.createEl('details', { cls: 'dod-job-technical' });
+        details.open = this.openTechnical.has(job.id);
+        details.ontoggle = () => details.open ? this.openTechnical.add(job.id) : this.openTechnical.delete(job.id);
+        details.createEl('summary', { text: t('activity.technical') });
+        const diagnostics = details.createDiv({ cls: 'dod-job-diagnostics' });
+        for (let index = 0; index < 7; index++) {
+          diagnostics.createDiv({ cls: 'dod-job-diagnostic-row' }).setAttr('tabindex', '0');
+        }
+        this.diagnostics.set(job.id, diagnostics);
+        this.renderDiagnostics(job);
+      }
     }
 
     if (job.action) {

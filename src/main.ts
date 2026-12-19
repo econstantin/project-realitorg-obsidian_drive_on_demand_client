@@ -404,7 +404,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const job = startupJob;
         if (!job) return incrementalScan.scan();
         job.step(t('activity.startupDrive'));
-        const progress = startupActivity(job);
+        const progress = startupActivity(job, undefined, [t('activity.localPreparation')]);
         return incrementalScan.scan(progress.report, progress.discovery);
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
@@ -412,7 +412,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
       onTickStart: willCheckDrive => {
         if (willCheckDrive) startStartupJob();
       },
-      onPhase: phase => startupJob?.step(t(`activity.startup.${phase}`)),
+      onPhase: phase => startupJob?.step(t(`activity.startup.${phase}`), {
+        plan: { phase: t('activity.localPreparation'), remaining: [t('activity.checkDrive'), t('activity.recoveryPhase.checkLocal')],
+          steps: [t('activity.localPreparation'), t('activity.checkDrive'), t('activity.recoveryPhase.checkLocal')], current: 0 },
+      }),
       onTick: (err, driveChecked) => {
         const issue = incrementalScan.pendingIssue();
         const pending = pendingCount();
@@ -706,6 +709,14 @@ export default class GoogleDriveFodPlugin extends Plugin {
         t(resumed ? 'activity.jobResumedCheck' : auto ? 'activity.jobAutoCheck' : 'activity.jobCheck'),
         () => cancel.cancel(),
       );
+      const repairSteps = [t('activity.localPreparation'), t('activity.recoveryPhase.checkMetadata'), t('activity.refreshFiles')];
+      const repairStep = (index: number, progress: { done?: number; total?: number; current?: string; progressText?: string } = {}) => {
+        cancel.throwIfCancelled();
+        const steps = [...repairSteps, t('activity.checkDrive')];
+        job.step(steps[index], { ...progress,
+          plan: { phase: steps[index], remaining: steps.slice(index + 1), steps, current: index },
+        });
+      };
       let unsaved = 0;
       const saveProgress = async (force = false): Promise<void> => {
         if (!force && ++unsaved < 25) return;
@@ -733,6 +744,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       };
       setStatus('busy');
       try {
+        repairStep(0);
         await resumable(async () => {
           await create.flushRenames();
           await deleteRelay.flush();
@@ -742,8 +754,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
         });
         cancel.throwIfCancelled();
         let renamed = 0; let removed = 0; let failed = 0;
+        repairStep(1);
+        job.waitFor(startupJob);
         const rep = await resumable(() => remoteSync.repair({ // deleted, renamed, moved, sorted elsewhere
-          onProgress: (done, total, current) => { job.progress(done, total, current); onProgress?.(done, total); },
+          onProgress: (done, total, current) => { repairStep(1, { done, total, current }); onProgress?.(done, total); },
           onIssue: (path, reason) => { failed++; job.issue(path, reason); },
           skip: checked,
           onChecked: (id) => { checked.add(id); void saveProgress(); },
@@ -751,16 +765,19 @@ export default class GoogleDriveFodPlugin extends Plugin {
         renamed += rep.renamed + rep.relinked;
         removed += rep.removed;
         cancel.throwIfCancelled();
+        repairStep(2);
         const r = await resumable(() => pull.refreshAllSynced({ // contents
           skip: refreshed,
           onDone: (p) => { refreshed.add(p); void saveProgress(); },
-          onProgress: (done, total, current) => job.progress(done, total, current),
+          onProgress: (done, total, current) => repairStep(2, { done, total, current }),
           onIssue: (path, reason) => job.issue(path, reason),
         }));
         const allFailed: string[] = [];
-        job.progress(0, 0, undefined, t('activity.discoveryWaiting'));
+        // A manual scan may wait behind a clean poll without receiving progress
+        // yet. Advance the checklist now, before entering that coordinator wait.
+        repairStep(3, { progressText: t('activity.discoveryWaiting') });
         try { await resumable(() => {
-          const progress = startupActivity(job, cancel);
+          const progress = startupActivity(job, cancel, repairSteps);
           return incrementalScan.manual(cancel, progress.report, progress.discovery);
         }); } catch (error) {
           if (isCancelledError(error) || isNetworkError(error)) throw error;

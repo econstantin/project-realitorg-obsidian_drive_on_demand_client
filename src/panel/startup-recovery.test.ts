@@ -44,11 +44,16 @@ function ui(activity: ActivityStore) {
   Reflect.set(view, 'bandEl', band);
   Reflect.set(view, 'statusSource', { store, activity, retry, openActivity, reconnect });
   const modal = new ActivityModal({} as never, activity, vi.fn());
+  const content = element();
+  Object.assign(modal, { contentEl: content });
   const render = () => {
-    const card = element();
-    modal['renderJob'](card, activity.running()!);
+    modal['render']();
+    const card = content.querySelector<HTMLElement>('.dod-job')!;
     view['renderBand']();
-    return { paused: card.classList.contains('is-paused'), activity: card.textContent ?? '', sidebar: band.textContent ?? '', diagnostics: card.querySelector('.dod-job-diagnostics')?.textContent ?? '' };
+    return { paused: card.classList.contains('is-paused'), activity: card.textContent ?? '', sidebar: band.textContent ?? '',
+      currentStep: card.querySelector('[aria-current="step"]')?.textContent?.slice(1),
+      completedSteps: Array.from(card.querySelectorAll('.dod-job-steps .is-complete')).map(row => row.textContent?.slice(1)),
+      diagnostics: card.querySelector('.dod-job-diagnostics')?.textContent ?? '' };
   };
   return { store, band, retry, openActivity, reconnect, render };
 }
@@ -83,14 +88,14 @@ describe('startup recovery UI during real scoped discovery', () => {
       for (const text of [display.activity, display.sidebar]) {
         expect(text).toContain('Scan Drive folders');
         expect(text).toContain('Folders scanned: 0/1 found so far');
-        expect(text).toContain('Save checkpoint and catch up');
+        expect(text).toContain('Check latest Drive changes');
         expect(text).not.toContain('Waiting for folder discovery');
       }
     } finally { release.resolve(); await Promise.all([initial, joined]); }
     expect(f.requests.filter(r => new URL(r.url).pathname === '/drive/v3/files')).toHaveLength(1);
     expect(f.files.get('note.md')).toBe('downloaded note');
     for (const job of f.activity.jobs()) {
-      expect(job.step).toBe('Checking local files · 1 checked');
+      expect(job.step).toBe('Checking device files · 1 checked');
       expect(job.plan?.remaining).toEqual([]);
       expect(job.progressText).toBeUndefined();
     }
@@ -123,7 +128,7 @@ describe('startup recovery UI during real scoped discovery', () => {
       for (const text of [display.activity, display.sidebar]) {
         expect(text).toContain('Folders scanned: 0/1 found so far');
         expect(text).toContain('Hourly check');
-        expect(text).toContain('Save checkpoint');
+        expect(text).toContain('Save check progress');
       }
       expect(display.activity).toContain('GET /drive/v3/files');
       expect(display.activity).toContain('Requested fields: nextPageToken');
@@ -161,7 +166,7 @@ describe('startup recovery UI during real scoped discovery', () => {
     handle.pause(); // resumable() pauses this same job while waiting for reconnection
     const paused = ui(f.activity).render();
     expect(paused.paused).toBe(true);
-    expect(paused.activity).toContain('Paused: resumes');
+    expect(paused.activity).toContain('Paused: will retry');
     expect(paused.sidebar).toContain('paused');
     const entered = deferred(); const release = deferred();
     f.before(async request => {
@@ -174,7 +179,7 @@ describe('startup recovery UI during real scoped discovery', () => {
       const display = ui(f.activity).render();
       expect(display.paused).toBe(false);
       for (const text of [display.activity, display.sidebar]) {
-        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Scan Drive folders');
         expect(text).toContain('Folders scanned: 0/1 found so far');
         expect(text).not.toContain('paused');
         expect(text).not.toContain('Paused:');
@@ -221,12 +226,12 @@ describe('startup recovery UI during real scoped discovery', () => {
       for (const text of [display.activity, display.sidebar]) {
         expect(text).toContain('Scanning Drive folders… · Startup');
         expect(text).toContain('Folders scanned: 1/1 found so far · Files checked: 0/200 found so far');
-        expect(text).toContain('Save checkpoint and catch up');
+        expect(text).toContain('Check latest Drive changes');
       }
       expect(f.activity.running()?.total).toBe(0); // discovery is still growing
     } finally { release.resolve(); await scan; }
     expect(f.activity.running()?.progressText).toBeUndefined();
-    expect(f.activity.running()?.step).toBe('Checking local files · 200 checked');
+    expect(f.activity.running()?.step).toBe('Checking device files · 200 checked');
   });
 
   it.each(['listing', 'ancestry'])('shows a pending %s request, elapsed wait and its response', async kind => {
@@ -255,9 +260,9 @@ describe('startup recovery UI during real scoped discovery', () => {
       expect(display.diagnostics).not.toMatch(/fixture-only|ROOT|[?&]q=|in parents/);
     } finally { release.resolve(); await scan; }
     const display = ui(f.activity).render();
-    expect(display.activity).toContain('Last response: HTTP 200');
+    expect(display.activity).not.toContain('Last response: HTTP 200'); // Previous step's requests are cleared.
     expect(display.activity).not.toContain('Waiting for Drive response');
-    expect(display.sidebar).toContain('Check local files');
+    expect(display.sidebar).toContain('Check device files');
     expect(f.activity.running()?.request).toBeUndefined();
   });
 
@@ -277,7 +282,7 @@ describe('startup recovery UI during real scoped discovery', () => {
     expect(before.render().activity).toContain('Waiting for Drive response');
     release.resolve(); await scan;
     const modal = new ActivityModal({} as never, f.activity, vi.fn()); const card = element();
-    modal['renderJob'](card, f.activity.jobs()[0]);
+    Object.assign(modal, { contentEl: card }); modal['render']();
     expect(card.textContent).toContain('Synthetic transport failure');
     expect(card.textContent).toContain('GET /drive/v3/files');
     expect(card.textContent).toContain('Last request stopped while waiting for Drive');
@@ -322,18 +327,22 @@ describe('startup recovery UI during real scoped discovery', () => {
       expect(joiningJob.progressText).toBe(originalJob.progressText);
       expect(joiningJob.request).toEqual(originalJob.request);
       expect(display.sidebar).toBe(original.sidebar);
+      expect(original.currentStep).toBe('Check latest Drive changes');
+      expect(display.currentStep).toBe(original.currentStep);
+      expect(display.completedSteps).toEqual(original.completedSteps);
+      expect(display.completedSteps).toContain('Scan Drive folders');
       for (const text of [original.activity, original.sidebar, display.activity, display.sidebar]) {
-        expect(text).toContain('Recovery 5/6 · Save checkpoint and catch up');
-        expect(text).toContain('Check local files');
-        expect(text).not.toContain('Recovery 4/6 · Scan Drive folders');
-        expect(text).not.toContain('Next: Save checkpoint and catch up');
+        expect(text).toContain('Check latest Drive changes');
+        expect(text).toContain('Check device files');
+        expect(text).not.toContain('Full Drive check 4/6 · Scan Drive folders');
+        expect(text).not.toContain('Next: Check latest Drive changes');
       }
       expect(display.activity).toContain(pending === 'Changes request' ? 'GET /drive/v3/changes' : 'GET /drive/v3/files');
       expect(display.activity).toContain('Waiting for Drive response');
       expect(restarted.activity.jobs()).toHaveLength(2); // retain the owner; no extra discovery card
     } finally { feedRelease.resolve(); listingRelease.resolve(); await Promise.all([owner, joined]); }
     for (const job of restarted.activity.jobs()) {
-      expect(job.plan?.phase).toBe('Recovery 6/6 · Check local files');
+      expect(job.plan?.phase).toBe('Full Drive check 6/6 · Check device files');
       expect(job.plan?.remaining).toEqual([]);
       expect(job.request).toBeUndefined();
     }
@@ -369,31 +378,37 @@ describe('startup recovery UI during real scoped discovery', () => {
     try {
       const display = ui(restarted.activity).render();
       for (const text of [display.activity, display.sidebar]) {
-        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Scan Drive folders');
         expect(text).toContain('Scanning Drive folders… · Hourly check');
-        expect(text).toContain('Save checkpoint');
-        expect(text).not.toContain('Prepare a new checkpoint');
+        expect(text).toContain('Save check progress');
+        expect(text).not.toContain('Prepare full check');
         expect(text).not.toContain('catch up');
       }
-      expect(display.activity).toContain('Remaining phases: Save checkpoint → Check local files');
+      expect(display.currentStep).toBe('Scan Drive folders');
+      expect(display.completedSteps).toEqual([]);
+      expect(display.sidebar).toContain('Full Drive check 1/3 · Scan Drive folders');
     } finally { release.resolve(); }
     await checkpointEntered.promise;
     const checkpoint = ui(restarted.activity).render();
+    expect(checkpoint.currentStep).toBe('Save check progress');
+    expect(checkpoint.completedSteps).toEqual(['Scan Drive folders']);
     for (const text of [checkpoint.activity, checkpoint.sidebar]) {
-      expect(text).toContain('Recovery 2/3 · Save checkpoint');
-      expect(text).toContain('Check local files');
+      expect(text).toContain('Save check progress');
+      expect(text).toContain('Check device files');
       expect(text).not.toContain('Folders scanned:');
       expect(text).not.toContain('Files checked:');
       expect(text).not.toContain('Waiting for Drive response');
     }
     const joining = startupActivity(restarted.activity.start('Joining repair'));
     const joined = restarted.scanner.manual(new CancelToken(), joining.report, joining.discovery);
-    expect(ui(restarted.activity).render().sidebar).toContain('Recovery 2/3 · Save checkpoint');
+    expect(ui(restarted.activity).render().sidebar).toContain('Full Drive check 2/3 · Save check progress');
     checkpointRelease.resolve();
     await localEntered.promise;
     const local = ui(restarted.activity).render();
+    expect(local.currentStep).toBe('Check device files');
+    expect(local.completedSteps).toEqual(['Scan Drive folders', 'Save check progress']);
     for (const text of [local.activity, local.sidebar]) {
-      expect(text).toContain('Recovery 3/3 · Check local files');
+      expect(text).toContain('Check device files');
       expect(text).not.toContain('Next:');
       expect(text).not.toContain('Folders scanned:');
     }
@@ -402,7 +417,9 @@ describe('startup recovery UI during real scoped discovery', () => {
     const clean = await f.restart();
     const cleanProgress = startupActivity(clean.activity.start('Startup sync'));
     await clean.scanner.scan(cleanProgress.report, cleanProgress.discovery);
-    expect(clean.activity.running()?.plan).toBeUndefined();
+    expect(clean.activity.running()?.plan).toMatchObject({
+      steps: ['Check Drive changes', 'Check device files'], current: 1, remaining: [],
+    });
     expect(f.requests.map(r => new URL(r.url).pathname)).toEqual(['/drive/v3/changes']);
   });
 });

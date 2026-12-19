@@ -20,6 +20,9 @@ export interface Job {
   title: string;
   state: JobState;
   startedAt: number;
+  stepStartedAt: number;
+  stepStartedDone: number;
+  updatedAt: number;
   finishedAt?: number;
   done: number;
   total: number;
@@ -30,8 +33,10 @@ export interface Job {
   /** Named phase, independent of counts or other progress details. */
   step?: string;
   context?: string;
-  plan?: { phase: string; remaining: readonly string[] };
-  /** Latest metadata totals, kept when the operation advances to another step. */
+  plan?: { phase: string; remaining: readonly string[]; steps?: readonly string[]; current?: number };
+  /** The operation whose serialized work this job is waiting for. */
+  waitingFor?: number;
+  /** Metadata totals for the current step. */
   details?: string;
   request?: DriveReadProgress;
   lastResponse?: Extract<DriveReadProgress, { phase: 'response' }>;
@@ -56,9 +61,11 @@ export interface JobStep {
 }
 
 export interface JobHandle {
+  readonly id: number;
   /** Active phase progress resumes a paused job, just like count progress. */
   step(text: string, progress?: JobStep): void;
   setCancel(cancel?: () => void): void;
+  waitFor(owner?: JobHandle): void;
   request(request?: DriveReadProgress): void;
   progress(done: number, total: number, current?: string, progressText?: string): void;
   pause(): void;
@@ -80,7 +87,8 @@ export class ActivityStore {
   }
 
   running(): Job | undefined {
-    return this.list.find((j) => j.state === 'running');
+    const running = this.list.filter(j => j.state === 'running');
+    return running.find(j => !running.some(owner => owner.id === j.waitingFor)) ?? running[0];
   }
 
   /** Last finished job still waiting for the user (action to approve). */
@@ -94,29 +102,45 @@ export class ActivityStore {
   }
 
   start(title: string, cancel?: () => void): JobHandle {
-    const job: Job = { id: this.nextId++, title, state: 'running', startedAt: performance.now(), done: 0, total: 0, issues: [], cancel };
+    const now = performance.now();
+    const job: Job = { id: this.nextId++, title, state: 'running', startedAt: now,
+      stepStartedAt: now, stepStartedDone: 0, updatedAt: now, done: 0, total: 0, issues: [], cancel };
     this.list = [job, ...this.list];
     this.emit();
     const end = (patch: Partial<Job>) => {
       Object.assign(job, patch, {
         finishedAt: performance.now(), current: patch.state === 'failed' ? job.current : undefined,
-        cancel: undefined, paused: false,
+        cancel: undefined, paused: false, waitingFor: undefined,
       });
       this.pruneFinished();
       this.emit();
     };
     const activeRequests = new Map<symbol | undefined, DriveReadProgress>();
     return {
+      id: job.id,
       step: (text, progress) => {
+        const changed = job.step !== text || job.plan?.phase !== progress?.plan?.phase
+          || (progress?.done ?? 0) < job.done || (progress?.total ?? 0) !== job.total || job.paused;
+        if (changed) {
+          job.stepStartedAt = performance.now();
+          job.stepStartedDone = progress?.done ?? 0;
+          job.lastResponse = undefined;
+        }
+        if (changed || job.done !== (progress?.done ?? 0) || job.current !== progress?.current || job.progressText !== progress?.progressText) job.updatedAt = performance.now();
+        if (changed) job.request = [...activeRequests.values()].at(-1);
         Object.assign(job, {
           step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
-          context: progress?.context, details: progress?.details ?? job.details,
-          progressText: progress?.progressText, plan: progress?.plan, paused: false,
+          context: progress?.context, details: progress?.details,
+          progressText: progress?.progressText, plan: progress?.plan, paused: false, waitingFor: undefined,
         });
         this.emit();
       },
       setCancel: cancel => {
         job.cancel = cancel;
+        this.emit();
+      },
+      waitFor: owner => {
+        job.waitingFor = owner?.id;
         this.emit();
       },
       request: request => {
@@ -136,7 +160,12 @@ export class ActivityStore {
         this.emit(true);
       },
       progress: (done, total, current, progressText) => {
-        Object.assign(job, { done, total, current, progressText, paused: false });
+        if (done < job.done || total !== job.total || job.paused) {
+          job.stepStartedAt = performance.now();
+          job.stepStartedDone = done;
+        }
+        if (done !== job.done || current !== job.current || progressText !== job.progressText || job.paused) job.updatedAt = performance.now();
+        Object.assign(job, { done, total, current, progressText, paused: false, waitingFor: undefined });
         this.emit();
       },
       pause: () => {

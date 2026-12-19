@@ -19,7 +19,7 @@ const recoveryPhase: Partial<Record<ScanProgress['stage'], number>> = {
 
 /** One startup entry owns the nested folder scan. Counts are local to the
  * current phase because discovery can find additional folders and files. */
-export function startupActivity(job: JobHandle, cancel?: CancelToken) {
+export function startupActivity(job: JobHandle, cancel?: CancelToken, completed: readonly string[] = []) {
   let recovery: string | undefined;
   let phases: readonly string[] = RECOVERY_PHASES;
   let phase = 0;
@@ -34,7 +34,14 @@ export function startupActivity(job: JobHandle, cancel?: CancelToken) {
         current: phase + 1, total: phases.length, name: t(`activity.recoveryPhase.${phases[phase]}`),
       }),
       remaining: phases.slice(phase + 1).map(name => t(`activity.recoveryPhase.${name}`)),
-    } : undefined;
+      steps: [...completed, ...phases.map(name => t(`activity.recoveryPhase.${name}`))],
+      current: completed.length + phase,
+    } : {
+      phase: text, remaining: [t('activity.recoveryPhase.checkLocal')],
+      steps: [...completed, t('activity.checkDrive'), t('activity.recoveryPhase.checkLocal')],
+      current: completed.length + (lastStage === 'localSweep' ? 1 : 0),
+    };
+    if (!recovery && !inventoryPlan && lastStage === 'localSweep') plan.remaining = [];
     job.step(text, { ...progress, context: recovery, plan });
   };
 

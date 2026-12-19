@@ -388,12 +388,18 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScan: () => incrementalScan.scan(),
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
-      onTick: (err) => {
+      onTickStart: () => {
+        if (statusStore.get().lastSyncAt === undefined) statusStore.update({ checkingDrive: true });
+      },
+      onTick: (err, driveChecked) => {
         const issue = incrementalScan.pendingIssue();
-        if (err === undefined && issue === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: pendingCount() });
-        else {
-          if (err !== undefined) reportFailure(err);
+        const pending = pendingCount();
+        if (driveChecked && err === undefined && issue === undefined) {
+          statusStore.update({ checkingDrive: false, lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending });
+        } else {
+          if (err !== undefined) reportFailure(err, true);
           if (issue !== undefined) reportFailure(issue, true);
+          statusStore.update({ checkingDrive: false, pending });
         }
       },
     });

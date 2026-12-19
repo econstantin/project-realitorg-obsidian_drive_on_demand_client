@@ -6,6 +6,8 @@ import type { Job } from './activity';
 export interface SyncStatusSnapshot {
   online: boolean;
   busy: boolean;
+  /** The scheduler is running the first check for this session or working folder. */
+  checkingDrive?: boolean;
   /** Files modified here and not yet sent. */
   pending: number;
   lastSyncAt?: number;
@@ -63,7 +65,7 @@ export function statusLine(s: SyncStatusSnapshot, now: number): StatusLine {
     return { tone: 'warn', text: s.pending > 0 ? t('band.offlinePending', { count: s.pending }) : t('band.offline') };
   }
   if (s.error) return { tone: 'error', text: t('band.error', { error: s.error }), action: 'retry' };
-  if (s.busy) return { tone: 'busy', text: t('band.syncing') };
+  if (s.busy || s.checkingDrive) return { tone: 'busy', text: t('band.syncing') };
   if (s.pending > 0) return { tone: 'busy', text: t('band.pending', { count: s.pending }) };
   if (s.lastSyncAt !== undefined) return { tone: 'ok', text: t('band.upToDateAgo', { ago: ago(now - s.lastSyncAt) }) };
   return { tone: 'warn', text: t('band.waitingForSync') };

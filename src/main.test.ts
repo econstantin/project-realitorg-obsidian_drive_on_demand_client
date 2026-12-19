@@ -260,6 +260,45 @@ describe('sync status after a restart', () => {
     return card;
   }
 
+  it.each([false, true])('shows one live bar while a repair waits behind startup (cancel=%s)', async cancelRepair => {
+    // Startup owns the serialized remote scan. Repair is a separate caller,
+    // with its own cancellation scope, waiting for that same queue to drain.
+    let release!: () => void;
+    const waiting = new Promise<Awaited<ReturnType<DriveClient['listChanges']>>>(resolve => {
+      release = () => resolve({ changes: [], newStartPageToken: 'fixture-cursor' });
+    });
+    vi.spyOn(DriveClient.prototype, 'listChanges').mockReturnValueOnce(waiting)
+      .mockResolvedValue({ changes: [], newStartPageToken: 'fixture-cursor' });
+    vi.spyOn(DriveClient.prototype, 'children').mockResolvedValue([]);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    const { plugin, activity, view } = await startPlugin();
+    const owner = activity.running()!;
+    const repair = plugin.syncNow().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    const queued = activity.jobs().find(job => job.id !== owner.id)!;
+    expect(queued.waitingFor).toBe(owner.id);
+    expect(activity.running()).toBe(owner);
+    const modal = new ActivityModal({} as never, activity, vi.fn());
+    const content = bandElement('div');
+    Object.assign(modal, { contentEl: content });
+    modal['render']();
+    const band = bandElement('div'); Reflect.set(view, 'bandEl', band); view['renderBand']();
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    expect(content.querySelector('.is-secondary')?.textContent).toContain('Waiting for Startup sync');
+    expect(band.textContent).toContain('Reading Drive change feed');
+    if (cancelRepair) {
+      (content.querySelector('.is-secondary button') as HTMLButtonElement).click();
+      expect(content.querySelector('.is-secondary button')?.textContent).toBe('Cancelling…');
+    }
+    release(); await vi.advanceTimersByTimeAsync(0); await repair;
+    expect(owner.state).toBe('done');
+    expect(queued.state).toBe(cancelRepair ? 'cancelled' : 'done');
+    modal['update'](); view['renderBand']();
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+    expect(activity.running()).toBeUndefined();
+    expect(band.textContent).not.toContain('Waiting for Startup sync');
+  });
+
   it('updates Settings repair when scheduled inventory starts during its content refresh', async () => {
     let finishRefresh!: () => void;
     const refreshing = new Promise<{ pulled: number; conflicts: number; failed: number }>(resolve => {
@@ -335,7 +374,7 @@ describe('sync status after a restart', () => {
       const card = activityCard(plugin, job);
       expect(card.classList.contains('is-paused')).toBe(false);
       for (const text of [card.textContent, band.textContent]) {
-        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Scan Drive folders');
         expect(text).toContain('Folders scanned: 0/1 found so far');
         expect(text).not.toContain('paused');
         expect(text).not.toContain('Paused:');
@@ -530,7 +569,7 @@ describe('sync status after a restart', () => {
     expect(band.querySelector('.gdrive-fod-band-counts')?.textContent).toContain('Applying Drive changes · 340/428');
     expect(activity.running()).toMatchObject({
       current: 'notes/next.md', context: 'Drive rejected the saved change cursor.',
-      details: 'Available: 140 · Trashed or unavailable: 7 · Deferred: 0',
+      details: undefined,
     });
     band.remove();
     finishCheck();

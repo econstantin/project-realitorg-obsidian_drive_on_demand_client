@@ -383,6 +383,12 @@ export default class GoogleDriveFodPlugin extends Plugin {
       sweepLocal: valid => rootSync.sweepLocal(valid),
     });
     let startupJob: JobHandle | undefined;
+    const startStartupJob = () => {
+      if (startupJob || statusStore.get().lastSyncAt !== undefined || incrementalScan.isBackingOff()) return;
+      startupJob = this.activity.start(t('activity.jobStartup'));
+      startupJob.progress(0, 0, undefined, t('activity.startupLocal'));
+      statusStore.update({ checkingDrive: true });
+    };
     const scheduler = new SyncScheduler({
       pull, push, flushDeletes: async () => { await create.flushRenames(); await deleteRelay.flush(); },
       getOpenPaths,
@@ -390,24 +396,24 @@ export default class GoogleDriveFodPlugin extends Plugin {
       isOnline: () => online && !changingRoot && workingRoot.isCustom(),
       intervalMs: 5000,
       fullScan: () => {
+        // Backoff may have ended while the scheduler was handling local work.
+        startStartupJob();
         startupJob?.progress(0, 0, undefined, t('activity.startupDrive'));
         return incrementalScan.scan();
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTickStart: willCheckDrive => {
-        if (!willCheckDrive || statusStore.get().lastSyncAt !== undefined) return;
-        startupJob = this.activity.start(t('activity.jobStartup'));
-        startupJob.progress(0, 0, undefined, t('activity.startupLocal'));
-        statusStore.update({ checkingDrive: true });
+        if (willCheckDrive) startStartupJob();
       },
       onTick: (err, driveChecked) => {
         const issue = incrementalScan.pendingIssue();
         const pending = pendingCount();
         if (startupJob) {
           const failure = err ?? issue ?? remoteSync.pendingIssue();
-          if (failure === undefined) startupJob.finish(t('activity.startupDone'));
-          else if (isCancelledError(failure)) startupJob.cancelled();
+          if (failure === undefined) {
+            startupJob.finish(pending > 0 ? t('activity.startupPending', { count: pending }) : t('activity.startupDone'));
+          } else if (isCancelledError(failure)) startupJob.cancelled();
           else startupJob.fail(errorText(failure));
           startupJob = undefined;
         }

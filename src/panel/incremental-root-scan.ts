@@ -47,6 +47,11 @@ export class IncrementalRootScan<T extends object> {
 
   pendingIssue(): Error | undefined { return this.failure?.error; }
 
+  isBackingOff(): boolean {
+    return this.failure !== undefined && this.lastRoot === this.options.root()
+      && (this.options.now?.() ?? Date.now()) < this.failure.retryAt;
+  }
+
   scan(): Promise<void> { return this.start(); }
 
   retryNow(): void {
@@ -84,7 +89,7 @@ export class IncrementalRootScan<T extends object> {
     if (!valid()) throw new CancelledError();
     const newRoot = this.lastRoot !== root;
     if (newRoot) this.failure = undefined;
-    if (!manual && this.failure && now() < this.failure.retryAt) throw this.failure.error;
+    if (!manual && this.failure && this.isBackingOff()) throw this.failure.error;
     const due = now() < this.verifiedAt || now() - this.verifiedAt >= (this.options.reconcileMs ?? DEFAULT_RECONCILE_MS);
     const reason: DiscoveryReason | undefined = manual ? 'manual'
       : newRoot ? !this.lastRoot && this.initialRoot === root ? 'startup' : 'rootChanged'

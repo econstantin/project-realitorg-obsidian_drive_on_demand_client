@@ -11,6 +11,8 @@ import type { SelectiveSyncState } from './selective-sync-state';
 import type { TreeNode } from './tree-model';
 import { errorText } from '../util/error-text';
 import { isNetworkError } from '../util/network-error';
+import { toNfc } from '../util/nfc';
+import { PathLocks } from '../util/path-locks';
 import type { CancelToken } from '../util/cancel-token';
 
 /** URL of the native Google editor (Docs/Sheets/Slides) for a Google-native file. */
@@ -53,6 +55,7 @@ export interface SyncEngineOptions {
 
 export class SyncEngine {
   private active = new Set<Promise<unknown>>();
+  private materializationLocks = new PathLocks();
   constructor(
     private vault: VaultOps,
     private index: MirrorIndex,
@@ -149,7 +152,8 @@ export class SyncEngine {
         const path = native ? SyncEngine.googleNativeLocalPath(file.path) : file.path;
         const exists = await this.vault.exists(path);
         const entry = this.index.get(path);
-        const needsWrite = !exists || Boolean(entry && !entry.hydrated && entry.driveId === file.id);
+        const needsWrite = !exists || Boolean(entry && !entry.hydrated && entry.driveId === file.id)
+          || (native && Boolean(this.index.pendingNativeLink(path)));
         let content: HydrationContent | undefined;
         if (needsWrite && !native) {
           allowed(file);
@@ -170,10 +174,14 @@ export class SyncEngine {
         if (result.status === 'rejected') throw result.reason as unknown;
         if (!result.value) return;
         const { path, native, needsWrite, content } = result.value;
-        if (needsWrite) await this.drive.verifySyncTarget(file.id, expected(file), localChecks);
-        allowed(file);
-        if (native) await this.materializeGoogleNativeLink(file.path, file, needsWrite, !needsWrite, token);
-        else await this.materialize(path, file, content, token, !needsWrite);
+        const verify = async () => {
+          if (needsWrite) await this.drive.verifySyncTarget(file.id, expected(file), localChecks);
+          allowed(file);
+        };
+        if (native) {
+          await verify();
+          await this.materializeGoogleNativeLink(file.path, file, needsWrite, !needsWrite, token);
+        } else await this.materialize(path, file, verify, content, token, !needsWrite);
         await this.state.setFileSynced(path, true);
       }));
       token?.throwIfCancelled();
@@ -314,9 +322,26 @@ export class SyncEngine {
     }
   }
 
+  private materialize(path: string, meta: DriveMeta, prepare?: () => void | Promise<void>,
+    prefetched?: HydrationContent, token?: CancelToken, existingOnly = false): Promise<void> {
+    return this.materializationLocks.run(toNfc(path), async () => {
+      await prepare?.();
+      await this.materializeFile(path, meta, prefetched, token, existingOnly);
+    });
+  }
+
   /** Materialize + hydrate a file, never overwriting a pre-existing file. */
-  private async materialize(path: string, meta: DriveMeta, prefetched?: HydrationContent, token?: CancelToken, existingOnly = false): Promise<void> {
+  private async materializeFile(path: string, meta: DriveMeta, prefetched?: HydrationContent, token?: CancelToken, existingOnly = false): Promise<void> {
+    token?.throwIfCancelled();
     if (isIgnored(path)) return;
+    const pending = this.index.pendingNativeLink(path);
+    if (pending) {
+      if (existingOnly || await this.vault.exists(path)) {
+        throw new LocalSyncError(`Another Drive item has a pending native link at ${path}`);
+      }
+      token?.throwIfCancelled();
+      await this.index.discardPendingNativeLink(path, pending);
+    }
     if (await this.vault.exists(path)) {
       const existing = this.index.get(path);
       if (!existing || existing.isFolder || existing.driveId !== meta.id) {
@@ -391,40 +416,71 @@ export class SyncEngine {
    *  Returns the local path actually written (path.md), the single source of truth for
    *  the caller: state/index/checkbox must all point to THAT path, not `path`. */
   private async materializeGoogleNativeLink(path: string, meta: DriveMeta, verified = false, existingOnly = false, token?: CancelToken): Promise<string> {
-    if (!verified && !existingOnly) await this.options.verifyNativeTarget?.(meta.id);
     const localPath = SyncEngine.googleNativeLocalPath(path);
     if (isIgnored(localPath)) return localPath;
-    if (await this.vault.exists(localPath)) {
-      const existing = this.index.get(localPath);
-      if (!existing || existing.isFolder || existing.driveId !== meta.id || !existing.syncedHash) {
-        throw new Error(`File already exists locally; move or rename it before syncing: ${localPath}`);
-      }
-      return localPath;
-    }
-    if (existingOnly) throw new Error(`Local discovery target changed: ${localPath}`);
-    await this.ensureParents(localPath);
-    const url = googleNativeUrl(meta.id, meta.mimeType);
-    const label = googleNativeLabel(meta.mimeType);
-    const safeName = meta.name.replace(/[[\]]/g, '\\$&');
-    const content = `[${safeName}](${url})\n\n*Fichier ${label} — contenu non synchronisé, ce fichier ne contient qu'un lien.*\n`;
-    token?.throwIfCancelled();
-    if (this.vault.createText) await this.vault.createText(localPath, content);
-    else {
-      if (await this.vault.exists(localPath)) throw new LocalSyncError(`File already exists locally: ${localPath}`);
+    return this.materializationLocks.run(toNfc(localPath), async () => {
       token?.throwIfCancelled();
-      await this.vault.writeText(localPath, content);
-    }
-    await this.index.set(localPath, {
-      driveId: meta.id,
-      mimeType: meta.mimeType,
-      isFolder: false,
-      hydrated: true,
-      pinned: true,
-      syncedHash: hashContent(content),
-      headRevisionId: meta.headRevisionId,
-      modifiedTime: meta.modifiedTime,
+      if (!verified && !existingOnly) await this.options.verifyNativeTarget?.(meta.id);
+      const exists = await this.vault.exists(localPath);
+      const existing = this.index.get(localPath);
+      let pending = this.index.pendingNativeLink(localPath);
+      const matches = (entry: { driveId: string; mimeType: string }) =>
+        entry.driveId === meta.id && entry.mimeType === meta.mimeType;
+      if ((exists && pending && !matches(pending)) || (existing && (existing.isFolder || !matches(existing)))) {
+        throw new LocalSyncError(`Local path belongs to another Drive item: ${localPath}`);
+      }
+      if (pending && !matches(pending)) pending = undefined; // Reassign an intent only while the path is absent.
+      if (exists && !pending) {
+        if (!existing?.hydrated || !existing.syncedHash) {
+          throw new LocalSyncError(`File already exists locally; move or rename it before syncing: ${localPath}`);
+        }
+        return localPath;
+      }
+      if (existingOnly) throw new LocalSyncError(`Local discovery target changed: ${localPath}`);
+      if (this.options.isPendingDelete?.(meta.id)) throw new LocalSyncError(`Deletion is pending: ${localPath}`);
+      token?.throwIfCancelled();
+
+      if (!exists) {
+        await this.ensureParents(localPath);
+        token?.throwIfCancelled();
+        if (!pending) {
+          const url = googleNativeUrl(meta.id, meta.mimeType);
+          const label = googleNativeLabel(meta.mimeType);
+          const name = meta.name.replace(/[[\]]/g, '\\$&');
+          const content = `[${name}](${url})\n\n*Fichier ${label} — contenu non synchronisé, ce fichier ne contient qu'un lien.*\n`;
+          pending = { driveId: meta.id, mimeType: meta.mimeType, content };
+          await this.index.stageNativeLink(localPath, pending);
+        }
+        token?.throwIfCancelled();
+        // The durable save can outlast the earlier discovery path check.
+        await this.drive.verifySyncTarget(meta.id, {
+          parentId: meta.parents?.[0], name: meta.name, mimeType: meta.mimeType, path,
+        });
+        token?.throwIfCancelled();
+        if (this.options.isPendingDelete?.(meta.id)) throw new LocalSyncError(`Deletion is pending: ${localPath}`);
+        if (this.vault.createText) await this.vault.createText(localPath, pending.content);
+        else {
+          if (await this.vault.exists(localPath)) throw new LocalSyncError(`File already exists locally: ${localPath}`);
+          token?.throwIfCancelled();
+          await this.vault.writeText(localPath, pending.content);
+        }
+      }
+      if (!pending || await this.vault.readText(localPath) !== pending.content) {
+        throw new LocalSyncError(`Cannot finish Google-native link with local edits: ${localPath}. Move the local file out of the synced vault or restore the generated link to retry.`);
+      }
+      token?.throwIfCancelled();
+      await this.index.completeNativeLink(localPath, pending, existing, {
+        driveId: meta.id,
+        mimeType: meta.mimeType,
+        isFolder: false,
+        hydrated: true,
+        pinned: true,
+        syncedHash: hashContent(pending.content),
+        headRevisionId: meta.headRevisionId,
+        modifiedTime: meta.modifiedTime,
+      });
+      return localPath;
     });
-    return localPath;
   }
 
   private async doSyncFile(node: TreeNode, token?: CancelToken): Promise<void> {
@@ -434,15 +490,16 @@ export class SyncEngine {
     if (!meta) return; // "local-only" node: uploaded via CreateManager.uploadLocal, not here
     let localPath = node.path;
     if (isGoogleNative(meta.mimeType)) localPath = SyncEngine.googleNativeLocalPath(node.path);
-    if (!(await this.vault.exists(localPath)) || this.index.get(localPath)?.hydrated === false) {
+    if (!(await this.vault.exists(localPath)) || this.index.get(localPath)?.hydrated === false
+      || (isGoogleNative(meta.mimeType) && this.index.pendingNativeLink(localPath))) {
       await this.drive.verifySyncTarget(meta.id, { parentId: meta.parents?.[0], name: meta.name,
         mimeType: meta.mimeType, path: node.path });
       token?.throwIfCancelled();
     }
     if (isGoogleNative(meta.mimeType)) {
-      localPath = await this.materializeGoogleNativeLink(node.path, meta);
+      localPath = await this.materializeGoogleNativeLink(node.path, meta, false, false, token);
     } else {
-      await this.materialize(node.path, meta);
+      await this.materialize(node.path, meta, () => token?.throwIfCancelled());
     }
     await this.state.setFileSynced(localPath, true);
   }
@@ -510,13 +567,18 @@ export class SyncEngine {
         const alreadyPresent = await this.vault.exists(localPath);
         try {
           if (this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
-          if (!alreadyPresent || this.index.get(localPath)?.hydrated === false) {
+          if (!alreadyPresent || this.index.get(localPath)?.hydrated === false
+            || (isNative && this.index.pendingNativeLink(localPath))) {
             await this.drive.verifySyncTarget(f.id, { parentId: f.parents?.[0] ?? (f.path.split('/').length === node.path.split('/').length + 1 ? node.id : undefined), name: f.name, mimeType: f.mimeType, path: f.path });
             token?.throwIfCancelled();
           }
           if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
-          if (isNative) await this.materializeGoogleNativeLink(f.path, f);
-          else await this.materialize(f.path, f);
+          if (isNative) await this.materializeGoogleNativeLink(f.path, f, false, false, token);
+          else {
+            // An admitted manual transfer finishes its baseline so rollback can
+            // safely distinguish files it created from subsequent local edits.
+            await this.materialize(f.path, f, () => token?.throwIfCancelled());
+          }
           await this.state.setFileSynced(localPath, true);
           if (!alreadyPresent) newlyCreatedThisRun.push(localPath);
           succeeded.push(localPath);

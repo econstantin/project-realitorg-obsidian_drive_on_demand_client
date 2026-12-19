@@ -264,7 +264,7 @@ export class CreateManager {
   private async process(path: string, isFolder: boolean): Promise<CreateResult> {
     if (this.renames.some(r => [r.oldPath, r.newPath].some(p => path === p || path.startsWith(p + '/')))) return 'skipped';
     if (this.opts.wasPluginCreated?.(path)) return 'skipped';
-    if (isIgnored(path) || this.opts.index.get(path) || (!isFolder && isConflictCopy(path))) return 'skipped';
+    if (isIgnored(path) || this.opts.index.get(path) || this.opts.index.pendingNativeLink(path) || (!isFolder && isConflictCopy(path))) return 'skipped';
     const parentDriveId = await this.resolveParentDriveId(path);
     if (parentDriveId === null) return 'skipped'; // outside the synced zone
     return this.createUnder(path, isFolder, parentDriveId);
@@ -274,7 +274,7 @@ export class CreateManager {
    *  also recursively creates its LOCAL content (files created/dropped inside). */
   private async createUnder(path: string, isFolder: boolean, parentDriveId: string): Promise<CreateResult> {
     // conflict copy: stays on this device until resolved
-    if (isIgnored(path) || (!isFolder && isConflictCopy(path))) return 'skipped';
+    if (isIgnored(path) || this.opts.index.pendingNativeLink(path) || (!isFolder && isConflictCopy(path))) return 'skipped';
     const name = path.split('/').pop() as string;
 
     if (isFolder) {

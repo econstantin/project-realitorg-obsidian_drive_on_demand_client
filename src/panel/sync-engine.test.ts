@@ -82,6 +82,40 @@ describe('SyncEngine local-file ownership', () => {
     expect(writeBinary).not.toHaveBeenCalled();
   });
 
+  it('keeps a native link intent through concurrent materialization of the same path', async () => {
+    const { vault, written } = fakeVault();
+    const index = new MirrorIndex(adapters()); await index.load();
+    const state = new SelectiveSyncState(adapters()); await state.load();
+    const drive = driveText('remote contents');
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state);
+    const native = node('doc', false, 'DOC');
+    native.meta!.mimeType = 'application/vnd.google-apps.document';
+    let started!: () => void;
+    let release!: () => void;
+    const creating = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const write = vault.writeText.bind(vault);
+    vi.spyOn(vault, 'writeText').mockImplementationOnce(async (path, text) => {
+      started();
+      await gate;
+      await write(path, text);
+    });
+    const nativeSync = engine.syncFile(native);
+    await creating;
+
+    let checked!: () => void;
+    const regularChecked = new Promise<void>(resolve => { checked = resolve; });
+    vi.spyOn(drive, 'verifySyncTarget').mockImplementationOnce(async () => { checked(); });
+    const regularSync = expect(engine.syncFile(node('doc.md', false, 'MARKDOWN'))).rejects.toThrow('already exists locally');
+    await regularChecked;
+    release();
+    await Promise.all([nativeSync, regularSync]);
+    expect(index.get('doc.md')).toMatchObject({ driveId: 'DOC', hydrated: true });
+    expect(index.pendingNativeLink('doc.md')).toBeUndefined();
+    expect(written['doc.md']).toContain('/DOC/edit');
+    expect(state.isSynced('doc.md')).toBe(true);
+  });
+
   it('reports a local collision during folder sync without marking the file synced', async () => {
     const { vault, files } = fakeVault(); files.add('dir/personal.md');
     const index = new MirrorIndex(adapters()); await index.load();

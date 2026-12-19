@@ -74,7 +74,12 @@ export async function discoveryFixture(items: DriveMeta[]) {
   const under = (path: string, prefix: string) => path === prefix || path.startsWith(prefix + '/');
   const vault: VaultOps = {
     exists: async p => files.has(p) || folders.has(p), createFolder: async p => { folders.add(p); },
-    createStub: async p => { files.set(p, ''); }, writeText: async (p, content) => { files.set(p, content); },
+    createStub: async p => { files.set(p, ''); },
+    createText: async (p, content) => {
+      if (files.has(p) || folders.has(p)) throw new Error(`File already exists locally: ${p}`);
+      files.set(p, content);
+    },
+    writeText: async (p, content) => { files.set(p, content); },
     writeBinary: async () => {}, readText: async p => files.get(p) ?? '', readBinary: async () => new ArrayBuffer(0),
     remove: async p => { files.delete(p); folders.delete(p); },
     rename: async (from, to) => {

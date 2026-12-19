@@ -325,6 +325,120 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(restored.state.isSynced('note.md')).toBe(true);
   });
 
+  it.each(['untouched', 'edited', 'emptied'] as const)(
+    'recovers a Google-native link after an interrupted index commit (%s)',
+    async localState => {
+      const doc = { ...item('DOC', 'Budget'), mimeType: 'application/vnd.google-apps.spreadsheet' };
+      const f = await discoveryFixture([doc]);
+      f.replayable();
+      const path = 'Budget.md';
+      const save = f.checkpoints.index.save;
+      const interrupt = vi.spyOn(f.checkpoints.index, 'save').mockImplementation(async data => {
+        if ((data.entries as Record<string, { hydrated: boolean }> | undefined)?.[path]?.hydrated) {
+          throw new Error('interrupted native link commit');
+        }
+        await save(data);
+      });
+
+      await expect(f.scanner.scan()).rejects.toThrow('interrupted native link commit');
+      const original = f.files.get(path)!;
+      expect(original).toContain('https://docs.google.com/spreadsheets/d/DOC/edit');
+      interrupt.mockRestore();
+
+      const text = localState === 'edited' ? original + '\nMy local budget notes\n'
+        : localState === 'emptied' ? '' : original;
+      f.files.set(path, text);
+      const restarted = await f.restart();
+      if (localState === 'untouched') {
+        await restarted.scanner.scan();
+      } else {
+        await expect(restarted.scanner.scan()).rejects.toThrow('local edits');
+        expect(f.files.get(path)).toBe(text);
+        expect(restarted.state.isSynced(path)).toBe(false);
+        expect(restarted.index.has(path)).toBe(false);
+        expect((await f.checkpoints.cursor.load()).changesToken).toBeUndefined();
+        f.files.set(path, original);
+        const retry = await f.restart();
+        await retry.scanner.scan();
+      }
+      expect(f.files.get(path)).toBe(original);
+      const disk = await f.restart();
+      expect(disk.index.get(path)).toMatchObject({
+        driveId: doc.id, mimeType: doc.mimeType, hydrated: true, syncedHash: hashContent(original),
+      });
+      expect(disk.state.isSynced(path)).toBe(true);
+      expect((await f.checkpoints.cursor.load()).changesToken).toBe('0');
+      expect(f.requests.some(request => request.url.includes('alt=media') || request.method === 'POST')).toBe(false);
+    },
+  );
+
+  it('writes no native link until its creation intent is durable', async () => {
+    const doc = { ...item('DOC', 'Budget'), mimeType: 'application/vnd.google-apps.spreadsheet' };
+    const f = await discoveryFixture([doc]);
+    const fail = vi.spyOn(f.checkpoints.index, 'save').mockRejectedValueOnce(new Error('interrupted intent save'));
+    await expect(f.scanner.scan()).rejects.toThrow('interrupted intent save');
+    expect(f.files.has('Budget.md')).toBe(false);
+    expect(f.index.pendingNativeLink('Budget.md')).toBeUndefined();
+
+    fail.mockRestore();
+    const restarted = await f.restart();
+    await restarted.scanner.scan();
+    expect(restarted.index.get('Budget.md')).toMatchObject({ driveId: doc.id, hydrated: true });
+    expect(restarted.state.isSynced('Budget.md')).toBe(true);
+  });
+
+  it('leaves an edited pending link local if its Drive document disappears before restart', async () => {
+    const doc = { ...item('DOC', 'Budget'), mimeType: 'application/vnd.google-apps.spreadsheet' };
+    const f = await discoveryFixture([doc]);
+    const save = f.checkpoints.index.save;
+    const fail = vi.spyOn(f.checkpoints.index, 'save').mockImplementation(async data => {
+      if (!data.pendingNativeLinks) throw new Error('interrupted native link commit');
+      await save(data);
+    });
+    await expect(f.scanner.scan()).rejects.toThrow('interrupted native link commit');
+    const edited = f.files.get('Budget.md')! + '\nPersonal notes\n';
+    f.files.set('Budget.md', edited);
+    f.metas.delete(doc.id);
+    fail.mockRestore();
+    f.requests.length = 0;
+
+    const restarted = await f.restart();
+    await restarted.scanner.scan();
+    expect(f.files.get('Budget.md')).toBe(edited);
+    expect(restarted.index.pendingNativeLink('Budget.md')?.driveId).toBe(doc.id);
+    expect(restarted.index.has('Budget.md')).toBe(false);
+    expect(restarted.state.isSynced('Budget.md')).toBe(false);
+    expect(f.requests.some(request => request.method === 'POST')).toBe(false);
+  });
+
+  it.each([true, false])('reassigns an abandoned native-link path to a replacement item (native: %s)', async native => {
+    const mimeType = 'application/vnd.google-apps.spreadsheet';
+    const doc = { ...item('DOC', 'Budget'), mimeType };
+    const f = await discoveryFixture([doc]);
+    let checked = 0;
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/DOC') && url.searchParams.get('fields') === 'name,parents,mimeType,trashed'
+        && ++checked === 2) throw new Error('interrupted before native link creation');
+    });
+    await expect(f.scanner.scan()).rejects.toThrow('interrupted before native link creation');
+    expect(f.files.has('Budget.md')).toBe(false);
+    expect((await f.restart()).index.pendingNativeLink('Budget.md')?.driveId).toBe(doc.id);
+
+    f.before(async () => {});
+    f.metas.delete(doc.id);
+    f.add(native ? { ...item('NEW', 'Budget'), mimeType } : item('NEW', 'Budget.md'));
+    const restarted = await f.restart();
+    await restarted.scanner.scan();
+    const content = f.files.get('Budget.md')!;
+    if (native) expect(content).toContain('/NEW/edit');
+    else expect(content).toBe('downloaded note');
+    const disk = await f.restart();
+    expect(disk.index.get('Budget.md')).toMatchObject({ driveId: 'NEW', hydrated: true, syncedHash: hashContent(content) });
+    expect(disk.index.pendingNativeLink('Budget.md')).toBeUndefined();
+    expect(disk.state.isSynced('Budget.md')).toBe(true);
+  });
+
   it('creates no stub until its Drive identity has been saved durably', async () => {
     const f = await discoveryFixture([item('NOTE', 'note.md')]);
     f.replayable();

@@ -87,6 +87,40 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(listed(f.requests)).toEqual(['ROOT']);
   });
 
+  it('uses the saved checkpoint on the restart after a complete unbound cursor recovery', async () => {
+    const note = item('NOTE', 'note.md', 'DIR');
+    const f = await discoveryFixture([item('DIR', 'dir', 'ROOT', true), note]);
+    f.replayable();
+    f.changes([]);
+    await f.scanner.scan();
+    // Older installations recorded a cursor and index without a folder binding.
+    await f.checkpoints.cursor.save({ changesToken: '0' });
+
+    f.time(60_000);
+    f.requests.length = 0;
+    const recovering = await f.restart();
+    const progress = vi.fn();
+    await recovering.scanner.scan(progress);
+    expect(progress).toHaveBeenCalledWith({ stage: 'newCursor', reason: 'unbound' });
+    expect(listed(f.requests)).toEqual(['ROOT', 'DIR']);
+    expect(await f.checkpoints.cursor.load()).toMatchObject({
+      changesToken: '1', changesRootId: 'ROOT', inventoryVerifiedAt: 60_000,
+    });
+
+    f.time(61_000);
+    f.requests.length = 0;
+    const relaunched = await f.restart();
+    const restartedProgress = vi.fn();
+    await relaunched.scanner.scan(restartedProgress);
+    expect(restartedProgress).not.toHaveBeenCalledWith({ stage: 'newCursor', reason: 'unbound' });
+    expect(f.requests.map(request => {
+      const url = new URL(request.url);
+      return [url.pathname, url.searchParams.get('pageToken')];
+    })).toEqual([['/drive/v3/changes', '1']]);
+    expect(relaunched.index.get('dir/note.md')?.driveId).toBe(note.id);
+    expect(f.files.get('dir/note.md')).toBe('downloaded note');
+  });
+
   it('reports completed metadata reads and the current request during cursor recovery', async () => {
     const f = await discoveryFixture([item('folder-one', 'one', 'ROOT', true), item('folder-two', 'two', 'ROOT', true)]);
     f.replayable();

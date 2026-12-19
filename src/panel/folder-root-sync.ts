@@ -23,15 +23,18 @@ export interface DiscoveryProgress {
   current: string;
 }
 
-export interface FolderRootSyncOptions {
+export interface DiscoveryObserver {
+  onStart?: (cancel: CancelToken, reason: RootSyncReason) => void;
+  onProgress?: (progress: DiscoveryProgress) => void;
+  onFinish?: (error: unknown, progress: DiscoveryProgress) => void;
+}
+
+export interface FolderRootSyncOptions extends DiscoveryObserver {
   root: () => WorkingRoot | null;
   drive: Pick<DriveClient, 'children' | 'verifySyncTarget'>;
   engine: Pick<SyncEngine, 'syncRootChildrenAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically' | 'discoveryIdentities' | 'preserveFullAncestors'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
-  onStart?: (cancel: CancelToken, reason: RootSyncReason) => void;
-  onProgress?: (progress: DiscoveryProgress) => void;
-  onFinish?: (error: unknown, progress: DiscoveryProgress) => void;
 }
 
 interface DirectoryListing {
@@ -56,6 +59,8 @@ export interface DiscoveryOptions {
   verifyInventory?: (listed: ReadonlyMap<string, DriveNode>) => Promise<void>;
   reconcileProjections?: (ids: readonly string[]) => Promise<void>;
   deferLocalSweep?: boolean;
+  /** Report discovery inside an existing operation instead of opening a separate one. */
+  observer?: DiscoveryObserver;
 }
 
 interface DiscoveryRun {
@@ -128,6 +133,7 @@ export class FolderRootSync {
   private async apply(request: DiscoveryRun): Promise<void> {
     const { root, reason, callers, options } = request;
     const { targets } = options;
+    const observer = options.observer ?? this.options;
     const current = () => this.options.root() === root && this.options.root()?.id === root.id;
     const token = new class extends CancelToken {
       override throwIfCancelled(): void {
@@ -139,7 +145,7 @@ export class FolderRootSync {
     const progress: DiscoveryProgress = { phase: 'listing', foldersListed: 0, foldersFound: seeds?.length ?? 1, filesProcessed: 0, filesFound: 0, current: root.name };
     const report = (phase: DiscoveryProgress['phase'], path: string) => {
       progress.phase = phase; progress.current = path || root.name;
-      this.options.onProgress?.({ ...progress });
+      observer.onProgress?.({ ...progress });
     };
     const failures: string[] = [];
     const asTreeNode = (node: DriveNode): TreeNode => ({ ...node, meta: node });
@@ -173,7 +179,7 @@ export class FolderRootSync {
     };
     try {
       token.throwIfCancelled();
-      this.options.onStart?.(token, reason);
+      observer.onStart?.(token, reason);
       let tracked = this.options.engine.discoveryIdentities();
       const restoreAncestors = seeds && this.options.engine.preserveFullAncestors(seeds.map(seed => seed.path));
       const listed = new Map<string, DriveNode>();
@@ -291,9 +297,9 @@ export class FolderRootSync {
       token.throwIfCancelled();
       if (!targets && !options.deferLocalSweep) await this.walkLocal('', token, path => report('uploading', path), failures);
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
-      this.options.onFinish?.(undefined, { ...progress });
+      observer.onFinish?.(undefined, { ...progress });
     } catch (error) {
-      this.options.onFinish?.(error, { ...progress });
+      observer.onFinish?.(error, { ...progress });
       throw error;
     } finally {
       // A root transition must drain every admitted request before proceeding.

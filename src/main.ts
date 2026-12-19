@@ -46,6 +46,7 @@ import { ConflictResolver, findConflicts } from './panel/conflicts';
 import { ConflictsModal } from './panel/conflicts-modal';
 import { SyncStatusStore } from './panel/sync-status';
 import { ActivityStore, type JobHandle } from './panel/activity';
+import { startupActivity } from './panel/startup-activity';
 import { ActivityModal } from './panel/activity-modal';
 import { isCancelledError, CancelledError } from './util/cancel-token';
 
@@ -400,34 +401,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const job = startupJob;
         if (!job) return incrementalScan.scan();
         job.step(t('activity.startupDrive'));
-        let recovery: string | undefined;
-        let lastStage: string | undefined;
-        let lastItem: string | undefined;
-        return incrementalScan.scan(progress => {
-          if (progress.stage === 'request') {
-            job.request(progress.request);
-            return;
-          }
-          const item = 'current' in progress ? progress.current : undefined;
-          if (progress.stage !== lastStage || item !== lastItem) job.request();
-          lastStage = progress.stage;
-          lastItem = item;
-          if (progress.stage === 'newCursor') recovery = t(`activity.cursorRecovery.${progress.reason}`);
-          if (progress.stage === 'localSweep') {
-            job.step(progress.current || progress.done > 0 ? t('activity.localFilesChecked', { count: progress.done })
-              : t('activity.driveCheck.localSweep'), { current: progress.current, context: recovery });
-          } else if ('done' in progress) {
-            job.step(t(`activity.driveCheck.${progress.stage}`), {
-              ...progress, context: recovery,
-              details: 'available' in progress ? t('activity.metadataResults', {
-                available: progress.available, unavailable: progress.unavailable, deferred: progress.deferred,
-              }) : undefined,
-            });
-          } else {
-            const { stage, ...params } = progress;
-            job.step(t(`activity.driveCheck.${stage}`, params), { context: recovery });
-          }
-        });
+        const progress = startupActivity(job);
+        return incrementalScan.scan(progress.report, progress.discovery);
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
@@ -819,7 +794,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     // Finish an interrupted manual repair after a restart. Ordinary startup is
     // handled by the inventory coordinator.
     this.app.workspace.onLayoutReady(() => {
-      window.setTimeout(() => void this.autoCheck(), 20_000);
+      window.setTimeout(() => void scheduler.whenIdle().then(() => this.autoCheck()), 20_000);
     });
 
     this.settingTab = new DriveOnDemandSettingTab(this.app, this);

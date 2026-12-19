@@ -45,8 +45,15 @@ export interface StatusLine {
 }
 
 /** Keep live discovery counts on separate lines in the narrow mobile panel. */
-export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText' | 'step'>): string {
+export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText' | 'step' | 'plan'>): string {
+  if (job.plan) {
+    const detail = job.total > 0 ? t('band.job', { title: job.step ?? job.title, done: job.done, total: job.total })
+      : job.progressText ?? job.step ?? job.title;
+    const next = job.plan.remaining[0];
+    return [job.plan.phase, detail, ...(next ? [t('activity.recoveryNext', { name: next })] : [])].join('\n');
+  }
   if (job.total > 0) return t('band.job', { title: job.step ?? job.title, done: job.done, total: job.total });
+  if (job.step && job.progressText) return `${job.step}\n${job.progressText}`;
   const detail = job.step ?? job.progressText;
   if (!detail) return job.title;
   return `${job.title}${detail.includes('\n') ? '\n' : ' · '}${detail}`;

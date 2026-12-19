@@ -245,6 +245,67 @@ describe('sync status after a restart', () => {
     });
   }
 
+  it('keeps legacy recovery and folder discovery in one Activity entry and shows what follows the scan', async () => {
+    let finishReconciliation!: () => void;
+    const reconciliation = new Promise<void>(resolve => { finishReconciliation = resolve; });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    let finishReplay!: () => void;
+    const replay = new Promise<void>(resolve => { finishReplay = resolve; });
+    vi.spyOn(DriveClient.prototype, 'children').mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementationOnce(async ({ discover, onProgress }) => {
+      onProgress?.({ stage: 'newCursor', reason: 'unbound' });
+      onProgress?.({ stage: 'applyChanges', done: 526, total: 526 });
+      await reconciliation;
+      await discover(undefined, false);
+      onProgress?.({ stage: 'saveCursor' });
+      onProgress?.({ stage: 'changesPage', page: 1 });
+      await replay;
+    });
+    const { activity, view, store } = await startPlugin();
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    store.update({ error: 'Previous Drive check timed out' });
+    view['renderBand']();
+
+    const id = activity.running()?.id;
+    expect(band.textContent).toContain('Recovery 3/6 · Reconcile tracked items');
+    expect(band.textContent).toContain('Applying Drive changes · 526/526');
+    expect(band.textContent).toContain('Next: Scan Drive folders');
+    finishReconciliation();
+    await vi.advanceTimersByTimeAsync(0);
+    view['renderBand']();
+
+    expect(activity.jobs()).toHaveLength(1);
+    expect(activity.running()).toMatchObject({
+      id, title: 'Startup sync', step: 'Scanning Drive folders…',
+      progressText: 'Folders scanned: 0/1 found so far · Files checked: 0',
+      plan: {
+        phase: 'Recovery 4/6 · Scan Drive folders',
+        remaining: ['Save checkpoint and catch up', 'Check local files'],
+      },
+    });
+    expect(band.textContent).toContain('Recovery 4/6 · Scan Drive folders');
+    expect(band.textContent).toContain('Next: Save checkpoint and catch up');
+    expect(activity.running()?.cancel).toBeTypeOf('function');
+
+    finishListing();
+    await vi.advanceTimersByTimeAsync(0);
+    view['renderBand']();
+    expect(activity.jobs()).toHaveLength(1);
+    expect(activity.running()).toMatchObject({
+      id, step: 'Reading Drive change feed · page 1',
+      plan: { phase: 'Recovery 5/6 · Save checkpoint and catch up', remaining: ['Check local files'] },
+    });
+    expect(activity.running()?.cancel).toBeUndefined();
+    expect(band.textContent).toContain('Next: Check local files');
+
+    finishReplay();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.jobs()).toMatchObject([{ id, state: 'done', summary: 'Startup check complete' }]);
+  });
+
   it('updates the sidebar counter and bar without replacing the focused Activity button', async () => {
     let finishCheck!: () => void;
     const waiting = new Promise<void>(resolve => { finishCheck = resolve; });
@@ -267,7 +328,8 @@ describe('sync status after a restart', () => {
     Reflect.set(view, 'bandEl', band);
     view['renderBand']();
 
-    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Checking Drive metadata · 147/428');
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Recovery 2/6 · Check tracked items');
+    expect(band.querySelector('.gdrive-fod-band-counts')?.textContent).toContain('Checking Drive metadata · 147/428');
     expect(band.querySelector<HTMLElement>('.gdrive-fod-band-fill')?.style.getPropertyValue('--dod-progress')).toBe('34%');
     const button = band.querySelector('button')!;
     button.focus();
@@ -275,7 +337,8 @@ describe('sync status after a restart', () => {
     view['renderBand']();
     expect(document.activeElement).toBe(button);
     expect(band.querySelector('button')).toBe(button);
-    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Applying Drive changes · 340/428');
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Recovery 3/6 · Reconcile tracked items');
+    expect(band.querySelector('.gdrive-fod-band-counts')?.textContent).toContain('Applying Drive changes · 340/428');
     expect(activity.running()).toMatchObject({
       current: 'notes/next.md', context: 'Drive rejected the saved change cursor.',
       details: 'Available: 140 · Trashed or unavailable: 7 · Deferred: 0',

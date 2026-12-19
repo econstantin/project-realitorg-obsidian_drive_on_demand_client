@@ -1,7 +1,7 @@
 import { CancelToken, CancelledError } from '../util/cancel-token';
 import { LocalSyncError } from '../util/local-sync-error';
 import { errorText } from '../util/error-text';
-import type { DiscoveryOptions } from './folder-root-sync';
+import type { DiscoveryObserver, DiscoveryOptions } from './folder-root-sync';
 import type { RemoteScanContext, RemoteScanProgress } from './remote-change-sync';
 
 const DEFAULT_RECONCILE_MS = 3_600_000;
@@ -10,7 +10,7 @@ const MAX_RETRY_MS = 300_000;
 
 export type DiscoveryReason = 'startup' | 'rootChanged' | 'driveChanged' | 'scheduled' | 'recovery' | 'retry' | 'manual';
 
-type ScanProgress = RemoteScanProgress
+export type ScanProgress = RemoteScanProgress
   | { stage: 'inventory' }
   | { stage: 'localSweep'; done: number; current?: string };
 type ReportProgress = (progress: ScanProgress) => void;
@@ -21,6 +21,7 @@ interface ScanRun<T> {
   inventory: boolean;
   progress?: ScanProgress;
   observers: Set<ReportProgress>;
+  discoveryObserver?: DiscoveryObserver;
   promise: Promise<void>;
 }
 
@@ -59,7 +60,9 @@ export class IncrementalRootScan<T extends object> {
       && (this.options.now?.() ?? Date.now()) < this.failure.retryAt;
   }
 
-  scan(onProgress?: ReportProgress): Promise<void> { return this.start(undefined, onProgress); }
+  scan(onProgress?: ReportProgress, discoveryObserver?: DiscoveryObserver): Promise<void> {
+    return this.start(undefined, onProgress, discoveryObserver);
+  }
 
   retryNow(): void {
     if (this.failure) this.failure.retryAt = 0;
@@ -76,7 +79,7 @@ export class IncrementalRootScan<T extends object> {
     return this.start(cancel);
   }
 
-  private start(manual?: CancelToken, onProgress?: ReportProgress): Promise<void> {
+  private start(manual?: CancelToken, onProgress?: ReportProgress, discoveryObserver?: DiscoveryObserver): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
     const active = this.active;
@@ -88,7 +91,7 @@ export class IncrementalRootScan<T extends object> {
       return active.promise;
     }
     const run: ScanRun<T> = {
-      root, token: manual ?? new CancelToken(), inventory: false, observers: new Set(), promise: Promise.resolve(),
+      root, token: manual ?? new CancelToken(), inventory: false, observers: new Set(), discoveryObserver, promise: Promise.resolve(),
     };
     if (onProgress) run.observers.add(onProgress);
     run.promise = active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual)))
@@ -124,7 +127,7 @@ export class IncrementalRootScan<T extends object> {
           if (!targets) { run.inventory = true; this.verified = undefined; }
           onProgress({ stage: 'inventory' });
           await this.options.discover(recovery ? 'recovery' : targets ? 'driveChanged' : reason ?? 'driveChanged', token,
-            { ...hooks, targets, deferLocalSweep: true });
+            { ...hooks, targets, deferLocalSweep: true, observer: run.discoveryObserver });
           if (!valid()) throw new CancelledError();
           if (!targets) {
             this.verified = root;

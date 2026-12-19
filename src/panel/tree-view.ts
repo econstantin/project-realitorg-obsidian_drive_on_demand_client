@@ -100,14 +100,15 @@ export class DriveTreeView extends ItemView {
     const awaiting = src.activity.awaiting();
     let line = statusLine(snap, Date.now());
     if (this.signedOut) line = { tone: 'warn', text: t('band.signedOut') };
-    else if (snap.online && running && line.tone !== 'error') {
+    else if (snap.online && running && !snap.authNeeded && (line.tone !== 'error' || running.plan)) {
       line = running.paused
         ? { tone: 'warn', text: t('band.paused', { title: running.title }) }
         : { tone: 'busy', text: runningJobStatusText(running) };
     } else if (awaiting?.action && line.tone === 'ok') {
       line = { tone: 'warn', text: awaiting.action.label };
     }
-    const discoveryLines = running && line.tone === 'busy' && running.total === 0 && running.progressText?.includes('\n')
+    const recovery = running?.plan && line.tone === 'busy';
+    const discoveryLines = line.tone === 'busy' && line.text.includes('\n')
       ? line.text.split('\n') : undefined;
     let parts = this.bandParts;
     if (parts?.root !== el) {
@@ -121,7 +122,7 @@ export class DriveTreeView extends ItemView {
       parts = this.bandParts = { root: el, icon, text, actions, counts, bar, fill };
       el.onclick = () => src.openActivity();
     }
-    el.className = `gdrive-fod-band is-${line.tone} is-clickable${discoveryLines ? ' is-discovery' : ''}`;
+    el.className = `gdrive-fod-band is-${line.tone} is-clickable${discoveryLines ? ' is-discovery' : ''}${recovery ? ' is-recovery' : ''}`;
     el.setAttr('aria-label', t('band.openActivity'));
     const iconName = line.tone === 'ok' ? 'check-circle-2' : line.tone === 'busy' ? 'refresh-cw' : line.tone === 'warn' ? (this.signedOut ? 'user-x' : running?.paused ? 'pause-circle' : awaiting && !running ? 'inbox' : 'cloud-off') : 'alert-triangle';
     if (iconName !== parts.iconName) {

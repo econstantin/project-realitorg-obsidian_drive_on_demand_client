@@ -30,6 +30,7 @@ export interface Job {
   /** Named phase, independent of counts or other progress details. */
   step?: string;
   context?: string;
+  plan?: { phase: string; remaining: readonly string[] };
   /** Latest metadata totals, kept when the operation advances to another step. */
   details?: string;
   request?: DriveReadProgress;
@@ -44,8 +45,19 @@ export interface Job {
   cancel?: () => void;
 }
 
+export interface JobStep {
+  done?: number;
+  total?: number;
+  current?: string;
+  context?: string;
+  details?: string;
+  progressText?: string;
+  plan?: Job['plan'];
+}
+
 export interface JobHandle {
-  step(text: string, progress?: { done?: number; total?: number; current?: string; context?: string; details?: string }): void;
+  step(text: string, progress?: JobStep): void;
+  setCancel(cancel?: () => void): void;
   request(request?: DriveReadProgress): void;
   progress(done: number, total: number, current?: string, progressText?: string): void;
   pause(): void;
@@ -98,7 +110,12 @@ export class ActivityStore {
         Object.assign(job, {
           step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
           context: progress?.context, details: progress?.details ?? job.details,
+          progressText: progress?.progressText, plan: progress?.plan,
         });
+        this.emit();
+      },
+      setCancel: cancel => {
+        job.cancel = cancel;
         this.emit();
       },
       request: request => {

@@ -16,8 +16,8 @@ The vault's configuration and plugin credentials remain excluded from normal syn
    folder for the first trial. No content transfers occur until a folder is chosen.
 4. Open the Drive panel. The plugin checks Drive changes every 15 seconds by default;
    change **Drive polling interval** in settings to choose 10, 15, 30, 60, 120 or
-   300 seconds without reloading. **Sync now** runs a full check, including remote
-   discovery and local files whose creation events were missed.
+   300 seconds without reloading. **Check and repair sync** runs a full check,
+   including remote discovery and local files whose creation events were missed.
 
 The plugin resumes the saved Changes cursor on startup, on ordinary polls, and
 when Obsidian returns to the foreground. Startup also retries pending local work
@@ -29,9 +29,10 @@ moved into the working folder is checked recursively so its existing files can
 be found even when Drive reports only the folder move.
 
 Full recursive discovery runs on the first sync for a working folder, when the
-working folder changes, on **Sync now**, and on the first check at least one hour
-after the last completed inventory. That timestamp is saved with the cursor, so
-restarting within the hour can use the change feed without walking the folder tree.
+working folder changes, on **Check and repair sync**, and on the first check at
+least one hour after the last completed inventory. That timestamp is saved with
+the cursor, so restarting within the hour can use the change feed without walking
+the folder tree.
 Upgrades from versions that did not save the timestamp run one full inventory to
 establish it. A rejected Changes cursor or unresolved inventory ambiguity can also require a
 full scan. Cursor recovery captures a fresh Drive reference before inventory,
@@ -84,7 +85,7 @@ Opening a note does not automatically fetch its missing attachments.
 
 Desktop keeps downloading all file types automatically. This policy is selected
 from the current device, so using mobile does not change desktop behavior.
-**Sync now** and repair also respect the mobile policy.
+**Check and repair sync** also respects the mobile policy.
 
 Existing mobile files stay on the device until you choose to remove their copies.
 Use **Settings → Drive on Demand → Mobile storage → Free local attachments** to

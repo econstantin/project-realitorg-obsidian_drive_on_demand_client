@@ -26,7 +26,13 @@ interface Change {
   mimeType?: string;
 }
 
+export type RemoteScanProgress =
+  | { stage: 'changesPage'; page: number }
+  | { stage: 'applyChanges' | 'retryChanges' | 'reconcileTracked'; count: number }
+  | { stage: 'newCursor' | 'probeCursor' | 'verifyRoot' | 'saveCursor' };
+
 export interface RemoteScanContext {
+  onProgress?: (progress: RemoteScanProgress) => void;
   valid: () => boolean;
   /** A startup, root transition, or scheduled inventory is already due. */
   inventoryDue?: boolean;
@@ -364,7 +370,7 @@ export class RemoteChangeSync {
     }
 
     let feed: Awaited<ReturnType<RemoteChangeSync['readFeed']>>;
-    try { feed = await this.readFeed(this.token, assertCurrent); }
+    try { feed = await this.readFeed(this.token, assertCurrent, context.onProgress); }
     catch (error) {
       if (!(error instanceof DriveChangesError) || !error.invalidCursor) throw error;
       await this.recoverCursor(context, root, mapping, assertCurrent, true);
@@ -373,7 +379,8 @@ export class RemoteChangeSync {
     await this.applyFeed(context, feed, root, mapping, assertCurrent);
   }
 
-  private async readFeed(start: string, assertCurrent: () => void): Promise<{ changes: Change[]; next: string }> {
+  private async readFeed(start: string, assertCurrent: () => void,
+    onProgress?: RemoteScanContext['onProgress']): Promise<{ changes: Change[]; next: string }> {
     let page: string | undefined = start;
     let next = start;
     const visited = new Set<string>();
@@ -382,6 +389,7 @@ export class RemoteChangeSync {
       assertCurrent();
       if (visited.has(page)) throw new LocalSyncError('Drive changes pagination repeated a token');
       visited.add(page);
+      onProgress?.({ stage: 'changesPage', page: visited.size });
       const response = await this.opts.drive.listChanges(page);
       assertCurrent();
       for (const change of response.changes) latest.set(change.fileId, change);
@@ -394,19 +402,23 @@ export class RemoteChangeSync {
   }
 
   private async recoverCursor(context: RemoteScanContext, root: string, mapping: string, assertCurrent: () => void, rejected: boolean): Promise<void> {
+    context.onProgress?.({ stage: 'newCursor' });
     const reference = await this.opts.drive.getStartPageToken();
     assertCurrent();
     // Verify the new reference is accepted before spending time on an inventory.
     // Keep the reference itself so nothing read during the probe is skipped.
+    context.onProgress?.({ stage: 'probeCursor' });
     const probe = await this.opts.drive.listChanges(reference);
     assertCurrent();
     if (!probe.nextPageToken && !probe.newStartPageToken) throw new LocalSyncError('Drive changes response omitted its next token');
+    context.onProgress?.({ stage: 'verifyRoot' });
     await this.opts.drive.verifySyncTarget?.(mapping, { folder: true, path: '' });
     assertCurrent();
     this.folders.clear();
     const tracked = this.byId();
     if (tracked.size || this.pendingChanges.size) {
       const ids = [...new Set([...tracked.keys(), ...this.pendingChanges.keys()])];
+      context.onProgress?.({ stage: 'reconcileTracked', count: ids.length });
       const current = await this.liveChanges(ids, assertCurrent);
       await this.applyChanges(current, mapping, assertCurrent, true);
       const issue = this.pendingIssue();
@@ -416,11 +428,12 @@ export class RemoteChangeSync {
       reconcileProjections: ids => this.reconcileProjections(ids, mapping, assertCurrent),
     });
     this.opts.onRemoteChanges?.();
+    context.onProgress?.({ stage: 'saveCursor' });
     await this.saveToken(reference, root, assertCurrent, undefined);
 
     // Re-read from before reconciliation. A file created after its directory
     // was listed must still be discovered, including after a crash here.
-    const feed = await this.readFeed(reference, assertCurrent);
+    const feed = await this.readFeed(reference, assertCurrent, context.onProgress);
     await this.applyFeed({ ...context, inventoryDue: false }, feed, root, mapping, assertCurrent, true);
   }
 
@@ -428,8 +441,11 @@ export class RemoteChangeSync {
     mapping: string, assertCurrent: () => void, alreadyInventoried = false): Promise<void> {
     this.folders.clear();
     const fromFeed = new Set(feed.changes.map(change => change.fileId));
-    const retry = await this.liveChanges([...this.pendingChanges.keys()].filter(id => !fromFeed.has(id)), assertCurrent, true);
+    const retryIds = [...this.pendingChanges.keys()].filter(id => !fromFeed.has(id));
+    if (retryIds.length) context.onProgress?.({ stage: 'retryChanges', count: retryIds.length });
+    const retry = await this.liveChanges(retryIds, assertCurrent, true);
     const changes = [...feed.changes, ...retry];
+    if (changes.length) context.onProgress?.({ stage: 'applyChanges', count: changes.length });
     const tracked = changes.length ? this.byId() : new Map<string, string>();
     for (const [i, change] of changes.entries()) {
       if (change.removed || !tracked.has(change.fileId) || change.name && change.parents?.length) continue;
@@ -472,6 +488,7 @@ export class RemoteChangeSync {
     // Deferred items are persisted with the cursor and retried independently.
     const verifiedInventory = needsInventory || alreadyInventoried;
     if (verifiedInventory || feed.next !== this.token || this.tokenRoot !== root) {
+      context.onProgress?.({ stage: 'saveCursor' });
       const verifiedAt = verifiedInventory ? (this.opts.now?.() ?? Date.now()) : this.verifiedInventoryAt();
       await this.saveToken(feed.next, root, assertCurrent, verifiedAt);
     }

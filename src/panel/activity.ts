@@ -17,6 +17,8 @@ export interface Job {
   id: number;
   title: string;
   state: JobState;
+  startedAt: number;
+  finishedAt?: number;
   done: number;
   total: number;
   /** Item being processed, shown under the progress bar. */
@@ -68,11 +70,11 @@ export class ActivityStore {
   }
 
   start(title: string, cancel?: () => void): JobHandle {
-    const job: Job = { id: this.nextId++, title, state: 'running', done: 0, total: 0, issues: [], cancel };
+    const job: Job = { id: this.nextId++, title, state: 'running', startedAt: Date.now(), done: 0, total: 0, issues: [], cancel };
     this.list = [job, ...this.list];
     this.emit();
     const end = (patch: Partial<Job>) => {
-      Object.assign(job, patch, { current: undefined, cancel: undefined, paused: false });
+      Object.assign(job, patch, { finishedAt: Date.now(), current: undefined, cancel: undefined, paused: false });
       this.pruneFinished();
       this.emit();
     };

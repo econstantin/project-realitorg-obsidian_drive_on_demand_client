@@ -10,6 +10,8 @@ export class ActivityModal extends Modal {
   /** Live parts of running jobs, updated in place: a full redraw on every file would reset
    *  the scroll on a phone. */
   private live = new Map<number, { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }>();
+  private elapsed = new Map<number, HTMLElement>();
+  private clock?: number;
   private shape = '';
   private frame = 0;
 
@@ -22,11 +24,19 @@ export class ActivityModal extends Modal {
     this.titleEl.setText(t('activity.title'));
     this.unsubscribe = this.store.subscribe(() => this.schedule());
     this.render();
+    this.clock = window.setInterval(() => {
+      for (const job of this.store.jobs()) {
+        if (job.state === 'running') this.renderElapsed(job);
+      }
+    }, 1000);
   }
 
   onClose(): void {
     this.unsubscribe?.();
     window.cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    window.clearInterval(this.clock);
+    this.elapsed.clear();
     this.contentEl.empty();
   }
 
@@ -71,6 +81,7 @@ export class ActivityModal extends Modal {
     const el = this.contentEl;
     el.empty();
     this.live.clear();
+    this.elapsed.clear();
     const jobs = this.store.jobs();
     this.shape = this.shapeOf(jobs);
     if (jobs.length === 0) el.createDiv({ text: t('activity.empty'), cls: 'dod-activity-empty' });
@@ -85,11 +96,19 @@ export class ActivityModal extends Modal {
     btn.onclick = () => this.checkNow();
   }
 
+  private renderElapsed(job: Job): void {
+    const seconds = Math.max(0, Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
+    const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    this.elapsed.get(job.id)?.setText(t('activity.elapsed', { duration }));
+  }
+
   private renderJob(card: HTMLElement, job: Job): void {
     const head = card.createDiv({ cls: 'dod-job-head' });
     const icon = head.createSpan({ cls: 'dod-job-icon' });
     setIcon(icon, job.state === 'running' ? (job.paused ? 'pause-circle' : 'refresh-cw') : job.state === 'done' ? (job.issues.length ? 'alert-triangle' : 'check-circle-2') : job.state === 'failed' ? 'x-circle' : 'circle-slash');
     head.createSpan({ text: job.title, cls: 'dod-job-title' });
+    this.elapsed.set(job.id, head.createSpan({ cls: 'dod-job-elapsed' }));
+    this.renderElapsed(job);
     if (job.state === 'running' && job.cancel) {
       const cancel = head.createEl('button', { text: t('activity.cancel'), cls: 'dod-job-cancel' });
       cancel.onclick = () => job.cancel?.();
@@ -110,6 +129,10 @@ export class ActivityModal extends Modal {
       card.createDiv({ text: t('activity.cancelled'), cls: 'dod-job-summary' });
     } else if (job.summary) {
       card.createDiv({ text: job.summary, cls: 'dod-job-summary' });
+    }
+
+    if (job.state === 'failed' && job.progressText) {
+      card.createDiv({ text: t('activity.lastStep', { step: job.progressText }), cls: 'dod-job-summary' });
     }
 
     if (job.action) {

@@ -398,8 +398,12 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScan: () => {
         // Backoff may have ended while the scheduler was handling local work.
         startStartupJob();
-        startupJob?.progress(0, 0, undefined, t('activity.startupDrive'));
-        return incrementalScan.scan();
+        const job = startupJob;
+        if (!job) return incrementalScan.scan();
+        job.progress(0, 0, undefined, t('activity.startupDrive'));
+        return incrementalScan.scan(({ stage, ...params }) => {
+          job.progress(0, 0, undefined, t(`activity.driveCheck.${stage}`, params));
+        });
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),

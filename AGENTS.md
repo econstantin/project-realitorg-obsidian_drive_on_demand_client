@@ -58,6 +58,26 @@ Obtain explicit approval before commits, pushes, merges, publication, deployment
 shared/external changes or destructive operations unless already authorized.
 Preserve unrelated changes and never expose credentials or tokens.
 
+## Shared-operation lifecycle changes
+
+- Before changing shared sync, progress, retry or cancellation behavior, identify
+  the operation owner, subscribers, cancellation scopes and durable state in the
+  review notes or tests. Use these to select the affected lifecycle transitions.
+- Test relevant transitions, including joins before, during and after discovery
+  (with and without an initial Activity subscriber), failure followed by reconnect,
+  owner versus joining-caller cancellation, phase changes and terminal states.
+  Include root changes and restart when the change can affect them. For late
+  joins, compare the current phase, remaining work, counters and active request
+  with an existing subscriber, not just with an expected initial scan state.
+- Reproduce regressions before fixing them. Exercise the real caller/coordinator
+  path, including retry and subscription wiring. For progress UI, hold simulated
+  work or a Drive request pending and assert both Activity and the sidebar before
+  and after the transition. Direct state changes alone do not verify that wiring.
+- Preserve strict checkpoint and data-safety assertions. Before reporting a fix
+  complete, check the affected transitions as well as the reported symptom, and
+  distinguish verified behavior from untested paths and live-device limitations.
+  A passing suite does not establish coverage of transitions it never exercises.
+
 ## References
 
 - [README](README.md): current behavior and setup.

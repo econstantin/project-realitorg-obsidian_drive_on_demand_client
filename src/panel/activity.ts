@@ -30,6 +30,7 @@ export interface Job {
   /** Named phase, independent of counts or other progress details. */
   step?: string;
   context?: string;
+  plan?: { phase: string; remaining: readonly string[] };
   /** Latest metadata totals, kept when the operation advances to another step. */
   details?: string;
   request?: DriveReadProgress;
@@ -44,8 +45,20 @@ export interface Job {
   cancel?: () => void;
 }
 
+export interface JobStep {
+  done?: number;
+  total?: number;
+  current?: string;
+  context?: string;
+  details?: string;
+  progressText?: string;
+  plan?: Job['plan'];
+}
+
 export interface JobHandle {
-  step(text: string, progress?: { done?: number; total?: number; current?: string; context?: string; details?: string }): void;
+  /** Active phase progress resumes a paused job, just like count progress. */
+  step(text: string, progress?: JobStep): void;
+  setCancel(cancel?: () => void): void;
   request(request?: DriveReadProgress): void;
   progress(done: number, total: number, current?: string, progressText?: string): void;
   pause(): void;
@@ -98,14 +111,20 @@ export class ActivityStore {
         Object.assign(job, {
           step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
           context: progress?.context, details: progress?.details ?? job.details,
+          progressText: progress?.progressText, plan: progress?.plan, paused: false,
         });
+        this.emit();
+      },
+      setCancel: cancel => {
+        job.cancel = cancel;
         this.emit();
       },
       request: request => {
         if (!request && !job.request) return;
         if (!request) {
-          activeRequests.clear();
-          job.request = undefined;
+          // A phase/item update may overlap prefetched folder requests. Drop
+          // completed diagnostics, but keep requests that are still in flight.
+          job.request = [...activeRequests.values()].at(-1);
         } else if (request.phase === 'response' || request.phase === 'failed') {
           activeRequests.delete(request.id);
           if (request.phase === 'response') job.lastResponse = request;

@@ -424,6 +424,7 @@
   color: var(--text-muted);
 }
 .gdrive-fod-band-counts > div { white-space: nowrap; }
+.gdrive-fod-band.is-recovery .gdrive-fod-band-counts > div { white-space: normal; }
 .gdrive-fod-band.is-ok .gdrive-fod-band-icon { color: var(--color-green, #3ba55d); }
 .gdrive-fod-band.is-ok .gdrive-fod-band-text { color: var(--text-muted); }
 .gdrive-fod-band.is-busy .gdrive-fod-band-icon { color: var(--text-muted); animation: gdrive-fod-spin 1s linear infinite; }

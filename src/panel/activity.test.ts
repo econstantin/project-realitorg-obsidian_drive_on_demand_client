@@ -192,6 +192,45 @@ describe('ActivityStore', () => {
     });
   });
 
+  it('retains a pending prefetched folder request when a phase clears completed diagnostics', () => {
+    const store = new ActivityStore();
+    const job = store.start('Startup sync');
+    const pending = { id: Symbol(), endpoint: 'GET /drive/v3/files', fields: 'files(id,name)', startedAt: 0 };
+    job.request({ ...pending, phase: 'waiting' });
+    job.request({ id: Symbol(), endpoint: 'GET /drive/v3/files/{fileId}', startedAt: 1, finishedAt: 2, phase: 'response', status: 200 });
+    job.request();
+    expect(store.running()?.request).toMatchObject({ id: pending.id, phase: 'waiting' });
+    job.request({ ...pending, phase: 'response', finishedAt: 10, status: 200 });
+    job.request();
+    expect(store.running()?.request).toBeUndefined();
+    expect(store.running()?.lastResponse).toMatchObject({ id: pending.id, status: 200 });
+  });
+
+  it('shows the recovery phase and remaining steps together with folder counts', () => {
+    setLang('en');
+    const store = new ActivityStore();
+    const job = store.start('Startup sync');
+    job.step('Scanning Drive folders…', {
+      progressText: 'Folders scanned: 74/196 found so far · Files checked: 522',
+      plan: { phase: 'Recovery 4/6 · Scan Drive folders', remaining: ['Save checkpoint and catch up', 'Check local files'] },
+    });
+    const diagnostics = { setText: vi.fn() };
+    const count = { setText: vi.fn() };
+    const card = {
+      createDiv: ({ cls }: { cls: string }) => cls === 'dod-job-diagnostics' ? diagnostics : card,
+      createSpan: vi.fn(({ cls }: { cls?: string } = {}) => cls ? card : count),
+      setText: vi.fn(), setCssProps: vi.fn(), toggleClass: vi.fn(),
+    };
+    const modal = new ActivityModal({} as never, store, vi.fn());
+    modal['renderJob'](card as never, store.running()!);
+    expect(count.setText).toHaveBeenCalledWith([
+      'Recovery 4/6 · Scan Drive folders',
+      'Scanning Drive folders…',
+      'Folders scanned: 74/196 found so far · Files checked: 522',
+    ].join('\n'));
+    expect(diagnostics.setText).toHaveBeenCalledWith('Remaining phases: Save checkpoint and catch up → Check local files');
+  });
+
   it('keeps only the last 6 finished jobs, never drops a running one', () => {
     const store = new ActivityStore();
     const running = store.start('long');

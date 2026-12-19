@@ -72,15 +72,15 @@ export class ActivityModal extends Modal {
   }
 
   private shapeOf(jobs: Job[]): string {
-    return jobs.map((j) => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}:${j.total > 0 ? 1 : 0}:${j.paused ? 1 : 0}`).join('|');
+    return jobs.map((j) => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}:${j.total > 0 ? 1 : 0}:${j.paused ? 1 : 0}:${j.cancel ? 1 : 0}`).join('|');
   }
 
   private fillProgress(live: { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }, job: Job): void {
     live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.round((job.done / job.total) * 100)}%` : '30%' });
     live.bar.toggleClass('is-indeterminate', job.total === 0);
     const count = job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : undefined;
-    live.count.setText(job.step && count ? `${job.step} · ${count}`
-      : job.step ?? job.progressText ?? count ?? t('activity.preparing'));
+    const detail = job.step && count ? `${job.step} · ${count}` : job.step ?? job.progressText ?? count;
+    live.count.setText([job.plan?.phase, detail, job.step && job.progressText].filter(Boolean).join('\n') || t('activity.preparing'));
     live.current.setText(job.paused || job.step ? '' : job.current?.split('/').pop() ?? '');
   }
 
@@ -117,6 +117,11 @@ export class ActivityModal extends Modal {
     const el = this.diagnostics.get(job.id);
     if (!el) return;
     const lines: string[] = [];
+    if (job.state === 'running' && job.plan?.remaining.length) {
+      lines.push(t('activity.recoveryRemaining', { phases: job.plan.remaining.join(' → ') }));
+    } else if (job.state === 'failed' && job.plan) {
+      lines.push(job.plan.phase);
+    }
     if (job.context) lines.push(job.context);
     if (job.step && job.current) {
       lines.push(t(job.state === 'running' ? 'activity.currentItem' : 'activity.lastItem', { path: job.current }));

@@ -7,6 +7,8 @@ import { FolderRootSync } from './panel/folder-root-sync';
 import { PushManager } from './panel/push-manager';
 import { PullManager } from './panel/pull-manager';
 import { RemoteChangeSync } from './panel/remote-change-sync';
+import { ActivityModal } from './panel/activity-modal';
+import type { Job } from './panel/activity';
 import { statusLine } from './panel/sync-status';
 import type { DriveTreeView } from './panel/tree-view';
 import { NetworkError } from './util/network-error';
@@ -103,7 +105,7 @@ describe('sync status after a restart', () => {
     vi.restoreAllMocks();
   });
 
-  async function startPlugin(pending: string[] = [], openPaths: string[] = []) {
+  async function startPlugin(pending: string[] = [], openPaths: string[] = [], activate = true) {
     const layoutReady: Array<() => void> = [];
     const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
     const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
@@ -127,6 +129,7 @@ describe('sync status after a restart', () => {
         outbox: { pending },
         sync: { syncedFiles: openPaths },
       }),
+      saveData: vi.fn(async () => {}),
       addStatusBarItem: () => ({ addClass() {}, empty() {}, removeClasses() {}, setAttr() {} }),
       addCommand: vi.fn(), registerInterval: vi.fn(), registerView, addRibbonIcon: vi.fn(),
       registerObsidianProtocolHandler: vi.fn(), addSettingTab: vi.fn(), placePanelOnce: vi.fn(),
@@ -134,9 +137,12 @@ describe('sync status after a restart', () => {
     await plugin.onload();
     const view = registerView.mock.calls[0][1]({} as WorkspaceLeaf) as DriveTreeView;
     const store = view['statusSource']!.store;
-    layoutReady.forEach(cb => cb());
-    await vi.advanceTimersByTimeAsync(0);
-    return { activity: plugin.activity, view, store, banner: () => statusLine(store.get(), Date.now()) };
+    const start = async () => {
+      layoutReady.forEach(cb => cb());
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    if (activate) await start();
+    return { plugin, start, activity: plugin.activity, view, store, banner: () => statusLine(store.get(), Date.now()) };
   }
 
   it('shows startup work, reports failed checks once per attempt, and waits for a successful Drive check', async () => {
@@ -234,6 +240,8 @@ describe('sync status after a restart', () => {
       el.appendChild(bandElement(type, childOptions));
     return Object.assign(el, {
       empty: () => el.replaceChildren(),
+      addClass: (cls: string) => el.classList.add(cls),
+      toggleClass: (cls: string, enabled: boolean) => el.classList.toggle(cls, enabled),
       setAttr: (name: string, value: string) => el.setAttribute(name, value),
       setText: (value: string) => { el.textContent = value; },
       createEl: create,
@@ -244,6 +252,248 @@ describe('sync status after a restart', () => {
       },
     });
   }
+
+  function activityCard(plugin: GoogleDriveFodPlugin, job: Job): HTMLElement {
+    const card = bandElement('div');
+    const modal = new ActivityModal({} as never, plugin.activity, vi.fn());
+    modal['renderJob'](card, job);
+    return card;
+  }
+
+  it('updates Settings repair when scheduled inventory starts during its content refresh', async () => {
+    let finishRefresh!: () => void;
+    const refreshing = new Promise<{ pulled: number; conflicts: number; failed: number }>(resolve => {
+      finishRefresh = () => resolve({ pulled: 0, conflicts: 0, failed: 0 });
+    });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    const children = vi.spyOn(DriveClient.prototype, 'children').mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'repair').mockResolvedValue({ renamed: 0, relinked: 0, removed: 0, relinkPending: 0, removalPending: 0, failed: 0 });
+    const refresh = vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockReturnValueOnce(refreshing);
+    const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementation(async ({ inventoryDue, discover }) => {
+      if (inventoryDue) await discover(undefined, false);
+    });
+    const { plugin, activity, view } = await startPlugin();
+    expect(activity.running()).toBeUndefined();
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledOnce();
+    const repairJob = activity.running()!;
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(children).toHaveBeenCalledOnce();
+    const owner = activity.running()!;
+    expect(owner).not.toBe(repairJob);
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    try {
+      expect(activity.jobs().filter(job => job.state === 'running')).toHaveLength(2);
+      expect(repairJob.progressText).toBe('Folders scanned: 0/1 found so far · Files checked: 0/0 found so far');
+      expect(repairJob.step).toBe('Scanning Drive folders… · Hourly check');
+      expect(activityCard(plugin, repairJob).textContent).toContain('Folders scanned: 0/1 found so far');
+      const band = bandElement('div');
+      Reflect.set(view, 'bandEl', band);
+      view['renderBand']();
+      expect(band.textContent).toContain('0/1');
+      expect(activity.running()).toBe(owner);
+    } finally { finishListing(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    expect(owner.state).toBe('done');
+    expect(repairJob.state).toBe('done');
+    expect(scan).toHaveBeenCalledTimes(2); // repair joined instead of starting another inventory
+  });
+
+  it('unpauses the Settings repair card and sidebar when inventory reconnects', async () => {
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.spyOn(RemoteChangeSync.prototype, 'repair').mockResolvedValue({ renamed: 0, relinked: 0, removed: 0, relinkPending: 0, removalPending: 0, failed: 0 });
+    vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockResolvedValue({ pulled: 0, conflicts: 0, failed: 0 });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    const children = vi.spyOn(DriveClient.prototype, 'children')
+      .mockRejectedValueOnce(new NetworkError('Synthetic offline failure'))
+      .mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'scan')
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(async ({ discover }) => { await discover(undefined, false); });
+    const { plugin, activity, view } = await startPlugin();
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    const job = activity.running()!;
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+    expect(job.paused).toBe(true);
+    expect(activityCard(plugin, job).classList.contains('is-paused')).toBe(true);
+    expect(band.textContent).toContain('paused');
+    await vi.advanceTimersByTimeAsync(4000); // waitUntilBack's foreground/network grace delay
+    try {
+      expect(children).toHaveBeenCalledTimes(2);
+      view['renderBand']();
+      expect(job.paused).toBe(false);
+      const card = activityCard(plugin, job);
+      expect(card.classList.contains('is-paused')).toBe(false);
+      for (const text of [card.textContent, band.textContent]) {
+        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Folders scanned: 0/1 found so far');
+        expect(text).not.toContain('paused');
+        expect(text).not.toContain('Paused:');
+      }
+    } finally { finishListing(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    expect(job.state).toBe('done');
+  });
+
+  it.each(['startup first', 'repair first'])('keeps Settings repair live when it shares startup inventory, %s', async order => {
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    const children = vi.spyOn(DriveClient.prototype, 'children').mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'repair').mockResolvedValue({ renamed: 0, relinked: 0, removed: 0, relinkPending: 0, removalPending: 0, failed: 0 });
+    vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockResolvedValue({ pulled: 0, conflicts: 0, failed: 0 });
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementationOnce(async ({ discover, onProgress }) => {
+      onProgress?.({ stage: 'newCursor', reason: 'unbound' });
+      await discover(undefined, false);
+      onProgress?.({ stage: 'saveCursor' });
+    });
+    const { plugin, start, activity, view } = await startPlugin([], [], order === 'startup first');
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    if (order === 'repair first') await start();
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+    expect(children).toHaveBeenCalledOnce();
+    expect(activity.jobs()).toHaveLength(2);
+    for (const job of activity.jobs()) {
+      expect(job.step).toContain('Scanning Drive folders…');
+      expect(job.progressText).toBe('Folders scanned: 0/1 found so far · Files checked: 0/0 found so far');
+    }
+    expect(band.textContent).toContain('Scan Drive folders');
+    expect(band.textContent).toContain('Folders scanned: 0/1 found so far');
+    expect(band.textContent).toContain('Next: Save checkpoint and catch up');
+    expect(band.textContent).not.toContain('Waiting for folder discovery');
+    finishListing();
+    await vi.advanceTimersByTimeAsync(0);
+    await repair;
+    expect(activity.jobs().map(job => job.state)).toEqual(['done', 'done']);
+  });
+
+  it('clears only the retried Drive failure and preserves a fresh upload error with Retry during recovery', async () => {
+    let finishCheck!: () => void;
+    const waiting = new Promise<void>(resolve => { finishCheck = resolve; });
+    let uploadFailure!: (path: string, error: unknown) => void;
+    vi.spyOn(PushManager.prototype, 'flushPending').mockImplementation(async function (this: PushManager) {
+      uploadFailure = this['opts'].onError!;
+    });
+    const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan')
+      .mockRejectedValueOnce(new Error('Previous Drive request timed out'))
+      .mockImplementationOnce(async ({ onProgress }) => {
+        onProgress?.({ stage: 'newCursor', reason: 'rejected' });
+        onProgress?.({ stage: 'reconcileTracked', done: 2, total: 10, available: 2, unavailable: 0, deferred: 0 });
+        await waiting;
+      });
+    const { activity, view, store } = await startPlugin();
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+    expect(band.textContent).toContain('Previous Drive request timed out');
+    expect(band.textContent).toContain('Retry');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(scan).toHaveBeenCalledTimes(2);
+    view['renderBand']();
+    expect(band.textContent).toContain('Recovery 2/6 · Check tracked items');
+    expect(band.textContent).not.toContain('Previous Drive request timed out');
+    expect(store.get().error).toBeUndefined();
+
+    uploadFailure('notes/unsent.md', new Error('Drive upload 403'));
+    view['renderBand']();
+    expect(band.className).toContain('is-error');
+    expect(band.textContent).toContain('unsent.md : Drive upload 403');
+    expect(band.textContent).toContain('Recovery 2/6 · Check tracked items');
+    expect(band.textContent).toContain('Checking Drive metadata · 2/10');
+    expect(band.textContent).toContain('Retry');
+    const source = view['statusSource']!;
+    const retry = vi.spyOn(source, 'retry').mockImplementation(() => {});
+    const openActivity = vi.spyOn(source, 'openActivity').mockImplementation(() => {});
+    Array.from(band.querySelectorAll('button')).find(button => button.textContent === 'Retry')!.click();
+    expect(retry).toHaveBeenCalledOnce();
+    Array.from(band.querySelectorAll('button')).find(button => button.textContent === 'Activity')!.click();
+    expect(openActivity).toHaveBeenCalledOnce();
+    expect(activity.running()?.plan?.phase).toBe('Recovery 2/6 · Check tracked items');
+
+    store.update({ authNeeded: true });
+    view['renderBand']();
+    expect(band.textContent).toContain('Reconnect');
+    expect(band.textContent).not.toContain('Retry');
+    expect(band.textContent).not.toContain('Checking Drive metadata');
+    store.update({ authNeeded: false, online: false, pending: 2 });
+    view['renderBand']();
+    expect(band.textContent).toContain('Offline: 2 change(s) waiting to be sent.');
+    expect(band.textContent).not.toContain('Retry');
+    finishCheck();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('keeps legacy recovery and folder discovery in one Activity entry and shows what follows the scan', async () => {
+    let finishReconciliation!: () => void;
+    const reconciliation = new Promise<void>(resolve => { finishReconciliation = resolve; });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    let finishReplay!: () => void;
+    const replay = new Promise<void>(resolve => { finishReplay = resolve; });
+    vi.spyOn(DriveClient.prototype, 'children').mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementationOnce(async ({ discover, onProgress }) => {
+      onProgress?.({ stage: 'newCursor', reason: 'unbound' });
+      onProgress?.({ stage: 'applyChanges', done: 526, total: 526 });
+      await reconciliation;
+      await discover(undefined, false);
+      onProgress?.({ stage: 'saveCursor' });
+      onProgress?.({ stage: 'changesPage', page: 1 });
+      await replay;
+    });
+    const { activity, view } = await startPlugin();
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+
+    const id = activity.running()?.id;
+    expect(band.textContent).toContain('Recovery 3/6 · Reconcile tracked items');
+    expect(band.textContent).toContain('Applying Drive changes · 526/526');
+    expect(band.textContent).toContain('Next: Scan Drive folders');
+    finishReconciliation();
+    await vi.advanceTimersByTimeAsync(0);
+    view['renderBand']();
+
+    expect(activity.jobs()).toHaveLength(1);
+    expect(activity.running()).toMatchObject({
+      id, title: 'Startup sync', step: 'Scanning Drive folders… · Drive changes',
+      progressText: 'Folders scanned: 0/1 found so far · Files checked: 0/0 found so far',
+      plan: {
+        phase: 'Recovery 4/6 · Scan Drive folders',
+        remaining: ['Save checkpoint and catch up', 'Check local files'],
+      },
+    });
+    expect(band.textContent).toContain('Recovery 4/6 · Scan Drive folders');
+    expect(band.textContent).toContain('Next: Save checkpoint and catch up');
+    expect(activity.running()?.cancel).toBeTypeOf('function');
+
+    finishListing();
+    await vi.advanceTimersByTimeAsync(0);
+    view['renderBand']();
+    expect(activity.jobs()).toHaveLength(1);
+    expect(activity.running()).toMatchObject({
+      id, step: 'Reading Drive change feed · page 1',
+      plan: { phase: 'Recovery 5/6 · Save checkpoint and catch up', remaining: ['Check local files'] },
+    });
+    expect(activity.running()?.cancel).toBeUndefined();
+    expect(band.textContent).toContain('Next: Check local files');
+
+    finishReplay();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.jobs()).toMatchObject([{ id, state: 'done', summary: 'Startup check complete' }]);
+  });
 
   it('updates the sidebar counter and bar without replacing the focused Activity button', async () => {
     let finishCheck!: () => void;
@@ -267,7 +517,8 @@ describe('sync status after a restart', () => {
     Reflect.set(view, 'bandEl', band);
     view['renderBand']();
 
-    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Checking Drive metadata · 147/428');
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Recovery 2/6 · Check tracked items');
+    expect(band.querySelector('.gdrive-fod-band-counts')?.textContent).toContain('Checking Drive metadata · 147/428');
     expect(band.querySelector<HTMLElement>('.gdrive-fod-band-fill')?.style.getPropertyValue('--dod-progress')).toBe('34%');
     const button = band.querySelector('button')!;
     button.focus();
@@ -275,7 +526,8 @@ describe('sync status after a restart', () => {
     view['renderBand']();
     expect(document.activeElement).toBe(button);
     expect(band.querySelector('button')).toBe(button);
-    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Applying Drive changes · 340/428');
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Recovery 3/6 · Reconcile tracked items');
+    expect(band.querySelector('.gdrive-fod-band-counts')?.textContent).toContain('Applying Drive changes · 340/428');
     expect(activity.running()).toMatchObject({
       current: 'notes/next.md', context: 'Drive rejected the saved change cursor.',
       details: 'Available: 140 · Trashed or unavailable: 7 · Deferred: 0',

@@ -94,7 +94,11 @@ export class ActivityModal extends Modal {
   }
 
   private shapeOf(jobs: Job[]): string {
-    return `${this.store.running()?.id}|` + jobs.map(j => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}`).join('|');
+    return `${this.store.running()?.id}|` + jobs.map(j => `${j.id}:${j.state}:${j.issues.length}:${j.action ? 1 : 0}:${this.waitingOwner(j, jobs)?.id ?? ''}`).join('|');
+  }
+
+  private waitingOwner(job: Job, jobs = this.store.jobs()): Job | undefined {
+    return job.state === 'running' ? jobs.find(owner => owner !== job && owner.id === job.waitingFor && owner.state === 'running') : undefined;
   }
 
   private fillProgress(live: LiveJob, job: Job): void {
@@ -167,8 +171,8 @@ export class ActivityModal extends Modal {
   private renderSecondary(el: HTMLElement, job: Job): void {
     const cancel = el.parentElement?.querySelector<HTMLButtonElement>('.dod-job-cancel');
     if (cancel) cancel.hidden = !job.cancel;
-    const owner = this.store.jobs().find(owner => owner.id === job.waitingFor && owner.state === 'running');
-    el.setText(owner ? t('activity.waitingFor', { title: owner.title }) : job.step ?? job.progressText ?? t('activity.alsoActive'));
+    const owner = this.waitingOwner(job);
+    el.setText(owner ? t('activity.waitingFor', { title: owner.title }) : '');
     el.title = el.textContent ?? '';
   }
 
@@ -184,7 +188,9 @@ export class ActivityModal extends Modal {
     if (jobs.length === 0) el.createDiv({ text: t('activity.empty'), cls: 'dod-activity-empty' });
     const primary = this.store.running();
     const ordered = primary ? [primary, ...jobs.filter(job => job !== primary)] : jobs;
-    for (const job of ordered) this.renderJob(el.createDiv({ cls: `dod-job is-${job.state}` }), job, job.state === 'running' && job !== primary);
+    // Only an explicit wait shares an owner's progress. Separate tasks each
+    // retain their own steps, progress, request timing and technical details.
+    for (const job of ordered) this.renderJob(el.createDiv({ cls: `dod-job is-${job.state}` }), job, Boolean(this.waitingOwner(job, jobs)));
     if (this.store.running()) el.createDiv({ text: t('activity.closeHint'), cls: 'dod-activity-hint' });
 
     const manual = el.createDiv({ cls: 'dod-activity-manual' });

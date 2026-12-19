@@ -80,6 +80,8 @@ Preserve unrelated changes and never expose credentials or tokens.
 
 ## References
 
+- [App terminology](docs/terminology.md): preferred UI vocabulary, task ownership,
+  progress and diagnostic wording. Use it for new and changed user-facing copy.
 - [README](README.md): current behavior and setup.
 - [Privacy](PRIVACY.md): data boundaries.
 - [Mobile auth/sync design](docs/mobile-sync-plan.md) and

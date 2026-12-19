@@ -70,8 +70,8 @@ describe('ActivityStore', () => {
     const store = new ActivityStore(); const job = store.start('Startup sync');
     job.step('Scanning Drive folders…', { current: 'projects/note.md',
       progressText: 'Folders scanned: 3/12 found so far · Files checked: 2',
-      plan: { phase: 'Recovery 2/3', remaining: ['Save checkpoint'],
-        steps: ['Check metadata', 'Scan folders', 'Save checkpoint'], current: 1 } });
+      plan: { phase: 'Full Drive check 2/3', remaining: ['Save check progress'],
+        steps: ['Check metadata', 'Scan folders', 'Save check progress'], current: 1 } });
     const { content } = screen(store);
     const steps = content.querySelectorAll('.dod-job-steps li');
     expect(steps[0].classList.contains('is-complete')).toBe(true);
@@ -82,7 +82,7 @@ describe('ActivityStore', () => {
     expect(content.querySelector('.dod-job-meta')?.textContent).toContain('Files checked: 2');
     expect(content.querySelector('.dod-job-current')?.getAttribute('title')).toBe('projects/note.md');
     expect(content.querySelector('[role="progressbar"]')?.hasAttribute('aria-valuenow')).toBe(false);
-    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Estimating time remaining');
+    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Time remaining unknown');
   });
 
   it('keeps waiting work visible and cancellable without duplicating the owner’s bar', () => {
@@ -104,6 +104,58 @@ describe('ActivityStore', () => {
     expect(content.querySelectorAll('.dod-job-bar')).toHaveLength(0);
   });
 
+  it('keeps separate tasks’ progress and diagnostics visible through waiting and terminal transitions', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+    // Happy DOM uses Node immediates for window animation frames; route them
+    // through the controlled clock to exercise the modal subscription reliably.
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => window.setTimeout(() => cb(performance.now()), 16));
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => window.clearTimeout(id));
+    const store = new ActivityStore();
+    const cancelA = vi.fn(); const cancelB = vi.fn();
+    const a = store.start('Download A', cancelA);
+    a.step('Download files', { done: 12, total: 100, current: 'a/note.md' });
+    a.request({ phase: 'waiting', endpoint: 'GET /drive/v3/files/{fileId}?alt=media', startedAt: performance.now() });
+    const { modal, content } = screen(store);
+    modal.onOpen();
+    const b = store.start('Download B', cancelB);
+    b.step('Download files', { done: 3, total: 20, current: 'b/note.md' });
+    b.request({ phase: 'waiting', endpoint: 'GET /drive/v3/files', fields: 'files(id,name)', startedAt: performance.now() });
+    await vi.advanceTimersByTimeAsync(50);
+    const card = (title: string) => Array.from(content.querySelectorAll<HTMLElement>('.dod-job'))
+      .find(el => el.querySelector('.dod-job-title')?.textContent === title)!;
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(2);
+    expect(card('Download A').textContent).toContain('12 of 100');
+    expect(card('Download A').textContent).toContain('a/note.md');
+    expect(card('Download A').querySelector('.dod-job-diagnostics')?.textContent).toContain('?alt=media');
+    expect(card('Download B').textContent).toContain('3 of 20');
+    expect(card('Download B').querySelector('.dod-job-diagnostics')?.textContent).toContain('files(id,name)');
+    const details = card('Download A').querySelector('details')!;
+    details.open = true; details.dispatchEvent(new Event('toggle'));
+    a.progress(13, 100, 'a/next.md');
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(card('Download A').textContent).toContain('13 of 100');
+    expect(card('Download A').querySelector('details')).toBe(details);
+    expect(details.open).toBe(true);
+    for (const title of ['Download A', 'Download B']) {
+      expect(card(title).querySelector('.dod-job-health')?.textContent).toContain('Waiting 0:31');
+    }
+    // A caller explicitly waiting for an owner has no second progress bar.
+    a.waitFor(b); await vi.advanceTimersByTimeAsync(50);
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    expect(card('Download A').textContent).toContain('Waiting for Download B');
+    // Releasing that wait while the same owner remains primary must expand B.
+    a.waitFor(); await vi.advanceTimersByTimeAsync(50);
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(2);
+    (card('Download B').querySelector('button') as HTMLButtonElement).click();
+    expect(cancelB).toHaveBeenCalledOnce(); expect(cancelA).not.toHaveBeenCalled();
+    b.cancelled(); await vi.advanceTimersByTimeAsync(50);
+    expect(card('Download A').textContent).toContain('13 of 100');
+    a.fail('Download failed'); await vi.advanceTimersByTimeAsync(50);
+    expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+    expect(card('Download A').querySelector('.dod-job-diagnostics')?.textContent).toContain('Last request stopped');
+    modal.onClose(); expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('updates counts, pause and cancel in place while keeping technical details and focus', () => {
     const store = new ActivityStore(); const job = store.start('Discovery', vi.fn());
     job.step('Scanning folders', { current: 'short.md' });
@@ -121,7 +173,7 @@ describe('ActivityStore', () => {
     expect(bar?.getAttribute('aria-valuenow')).toBe('10');
     job.pause(); update();
     expect(content.querySelector('.is-paused')).toBeTruthy();
-    expect(content.querySelector('.dod-job-health')?.textContent).toContain('Paused: resumes');
+    expect(content.querySelector('.dod-job-health')?.textContent).toContain('Paused: will retry');
     job.step('Scanning folders', { done: 11, total: 200 }); job.setCancel(); update();
     expect(content.querySelector('.is-paused')).toBeNull();
     expect(button.hidden).toBe(true);
@@ -138,11 +190,11 @@ describe('ActivityStore', () => {
     expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('About 0:10 left in this step');
     job.request({ phase: 'waiting', endpoint: 'GET /drive/v3/files/{fileId}', startedAt: performance.now() });
     await vi.advanceTimersByTimeAsync(31_000); update();
-    expect(content.querySelector('.dod-job-health')?.textContent).toBe('Waiting 0:31 · Drive is slow');
+    expect(content.querySelector('.dod-job-health')?.textContent).toBe('Waiting 0:31 for Drive');
     expect(content.querySelector('.dod-job-health')?.classList.contains('is-warning')).toBe(true);
-    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Estimating time remaining');
+    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Time remaining unknown');
     job.step('Apply changes', { done: 0, total: 100 }); update();
-    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Estimating time remaining');
+    expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Time remaining unknown');
     job.pause(); update();
     expect(content.querySelector('.dod-job-estimate')?.textContent).toBe('Estimate paused until work resumes');
   });

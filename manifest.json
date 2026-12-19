@@ -1,7 +1,7 @@
 {
   "id": "drive-on-demand",
   "name": "Drive on Demand",
-  "version": "1.12.13",
+  "version": "1.12.14",
   "minAppVersion": "1.9.0",
   "description": "Browse, sync and edit your Google Drive files on demand, with selective offline and automatic two-way sync. Works on mobile.",
   "author": "Real-IT.org",

@@ -96,9 +96,11 @@ describe('sync status after a restart', () => {
       let failStartup!: (error: Error) => void;
       const startup = new Promise<void>((_resolve, reject) => { failStartup = reject; });
       vi.spyOn(PushManager.prototype, 'flushPending').mockReturnValueOnce(startup);
+      let finishDriveCheck!: () => void;
+      const driveCheck = new Promise<void>(resolve => { finishDriveCheck = resolve; });
       const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan')
         .mockRejectedValueOnce(new NetworkError('Load failed'))
-        .mockResolvedValue(undefined);
+        .mockReturnValue(driveCheck);
       const layoutReady: Array<() => void> = [];
       const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
       const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
@@ -129,13 +131,18 @@ describe('sync status after a restart', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(scan).not.toHaveBeenCalled();
       expect(banner()).toEqual({ tone: 'busy', text: 'Syncing…' });
+      expect(plugin.activity.running()).toMatchObject({
+        title: 'Startup sync', progressText: 'Recovering local changes…',
+      });
 
       failStartup(new NetworkError('Connection lost'));
       await vi.advanceTimersByTimeAsync(0);
       expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+      expect(plugin.activity.jobs()).toMatchObject([{ state: 'failed', summary: 'Connection lost' }]);
       await vi.advanceTimersByTimeAsync(5000);
       expect(scan).not.toHaveBeenCalled();
       expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+      expect(plugin.activity.jobs()).toHaveLength(1);
 
       await vi.advanceTimersByTimeAsync(5000);
       expect(scan).toHaveBeenCalledTimes(1);
@@ -143,6 +150,11 @@ describe('sync status after a restart', () => {
 
       await vi.advanceTimersByTimeAsync(30_000);
       expect(scan).toHaveBeenCalledTimes(2);
+      expect(plugin.activity.running()).toMatchObject({ progressText: 'Checking Drive for changes…' });
+      finishDriveCheck();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(plugin.activity.running()).toBeUndefined();
+      expect(plugin.activity.jobs()[0]).toMatchObject({ state: 'done', summary: 'Startup check complete' });
       expect(banner()).toMatchObject({ tone: 'ok' });
     } finally {
       vi.useRealTimers();

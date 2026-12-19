@@ -30,7 +30,7 @@ export interface SyncSchedulerOptions {
   fullScan?: () => Promise<void>;
   fullScanEvery?: number | (() => number);
   onError?: (err: unknown) => void;
-  onTickStart?: () => void;
+  onTickStart?: (willCheckDrive: boolean) => void;
   /** End of a tick. Targeted work can succeed without checking Drive changes. */
   onTick?: (err: unknown, driveChecked: boolean) => void;
 }
@@ -67,9 +67,11 @@ export class SyncScheduler {
     let failure: unknown;
     let driveChecked = false;
     try {
-      this.opts.onTickStart?.();
       this.ticks++;
       this.ticksSinceScan++;
+      const every = typeof this.opts.fullScanEvery === 'function' ? this.opts.fullScanEvery() : this.opts.fullScanEvery ?? DEFAULT_DRIVE_POLL_SECONDS / 5;
+      const scan = force || this.ticks === 1 || this.ticksSinceScan >= every ? this.opts.fullScan : undefined;
+      this.opts.onTickStart?.(scan !== undefined);
       await this.opts.flushDeletes?.();
       await this.opts.push.flushPending(); // local → Drive (offline catch-up)
       for (const path of this.opts.getOpenPaths()) {
@@ -83,11 +85,9 @@ export class SyncScheduler {
       }
       // start and return to the app: catches up local changes that had no event
       if (force || this.ticks === 1) await this.opts.push.pushDirty?.();
-      // Check for Drive changes on the first tick and at the configured interval.
-      const every = typeof this.opts.fullScanEvery === 'function' ? this.opts.fullScanEvery() : this.opts.fullScanEvery ?? DEFAULT_DRIVE_POLL_SECONDS / 5;
-      if (this.opts.fullScan && (force || this.ticks === 1 || this.ticksSinceScan >= every)) {
+      if (scan) {
         this.ticksSinceScan = 0;
-        await this.opts.fullScan();
+        await scan.call(this.opts);
         driveChecked = true;
       }
     } catch (e) {

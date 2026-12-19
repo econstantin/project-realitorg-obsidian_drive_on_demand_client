@@ -12,14 +12,14 @@ import { DRIVE_SCOPE } from './auth/drive-permissions';
 import { ConnectModal } from './panel/connect-modal';
 import { type AppCredentials } from './auth/google-oauth';
 import { PluginDataStore, keyedAdapter, quarantineUnboundSyncState, migrateFolderSyncPermissions, bindOperationalDevice } from './plugin-data';
-import { DriveClient } from './drive/drive-client';
+import { DriveChangesError, DriveClient } from './drive/drive-client';
 import { MirrorIndex } from './mirror/mirror-index';
 import { ObsidianVaultOps } from './mirror/vault-ops';
 import { setConfigDir } from './mirror/tree-mirror';
 import { VaultSettingsSync, type VsProgress } from './mirror/vault-settings';
 import { CancelToken } from './util/cancel-token';
 import { Hydrator, type HydrateResult } from './mirror/hydrator';
-import { DriveTreeModel, type TreeNode } from './panel/tree-model';
+import { DriveTreeModel } from './panel/tree-model';
 import { DriveTreeView, VIEW_TYPE } from './panel/tree-view';
 import { FolderPickerModal } from './panel/folder-picker-modal';
 import { confirmModal } from './panel/confirm-modal';
@@ -222,7 +222,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
         new Notice(t('panel.errorSync', { error: errorText(e) }));
         return;
       } finally { changingRoot = false; }
-      discoveryFailure = undefined;
       statusStore.update({ lastSyncAt: undefined, error: undefined, authNeeded: false });
       void scheduler.tick(true);
       new Notice(picked ? t('panel.workingRootChanged', { name: picked.name }) : t('panel.workingRootReset'));
@@ -283,9 +282,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
     };
     statusStore.update({ online });
     // Sync failure: shown in the panel banner, not as a floating notification.
-    const reportFailure = (err: unknown) => {
-      if (String(err).includes('NEED_INTERACTIVE_AUTH')) statusStore.update({ authNeeded: true });
-      else if (!isNetworkError(err)) statusStore.update({ error: errorText(err) });
+    const reportFailure = (err: unknown, showNetworkError = false) => {
+      if (String(err).includes('NEED_INTERACTIVE_AUTH') || err instanceof DriveChangesError && err.status === 401) statusStore.update({ authNeeded: true });
+      else if (showNetworkError || !isNetworkError(err)) statusStore.update({ error: errorText(err) });
     };
     renderStatus();
     // sync in progress → takes priority (spinner); otherwise online/offline
@@ -341,25 +340,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
       });
       return [...set];
     };
-    // Re-syncs ONE full-sync folder: materializes files/subfolders that appeared on
-    // Drive since last time (idempotent: never touches a file already present locally).
-    const resyncFolder = async (folderPath: string): Promise<string[]> => {
-      await deleteRelay.flush();
-      const entry = this.index.get(folderPath);
-      if (!entry?.driveId) return [];
-      const name = folderPath.split('/').pop() ?? folderPath;
-      const folderNode: TreeNode = {
-        id: entry.driveId, name, path: folderPath, isFolder: true,
-        meta: { id: entry.driveId, name, mimeType: entry.mimeType, modifiedTime: entry.modifiedTime ?? '' },
-      };
-      const plan = await engine.planFolderSync(folderNode);
-      const res = await engine.applyFolderSyncAutomatically(folderNode, plan);
-      return res.failed;
-    };
-
-    // Full sweep (configurable interval): applies locally the renames / moves / content
-    // done on Drive for ALL synced files; and materializes NEW files
-    // that appeared in a fully synced folder (full-sync).
     this.afterDisconnect = async () => {
       await model.clear();
       for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
@@ -384,10 +364,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
       rootId: () => workingRoot.rootId(),
       adapter: keyedAdapter(this.data, 'scheduler'),
       onRename: (o, n) => console.debug('[gdrive-fod] remote rename', o, '→', n),
-      resyncFullFolder: async (folderPath) => {
-        const failed = await resyncFolder(folderPath);
-        if (failed.length > 0) throw new LocalSyncError(`${t('activity.downloadFailed')}: ${failed.join(', ')}`);
-      },
       onRemoteChanges: refreshPanels,
       hasPendingPush: (p) => push.hasPending(p),
       confirmMassDelete: (count) =>
@@ -397,11 +373,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
     });
     await remoteSync.load();
 
-    let discoveryFailure: unknown;
     const incrementalScan = new IncrementalRootScan({
       root: () => changingRoot ? null : workingRoot.get(),
-      changes: () => remoteSync.scan(),
-      discover: reason => rootSync.sync(undefined, reason),
+      changes: context => remoteSync.scan(context),
+      discover: (reason, cancel, options) => rootSync.sync(cancel, reason, options),
       sweepLocal: valid => rootSync.sweepLocal(valid),
     });
     const scheduler = new SyncScheduler({
@@ -410,18 +385,15 @@ export default class GoogleDriveFodPlugin extends Plugin {
       isSynced: (p) => syncState.isSynced(p),
       isOnline: () => online && !changingRoot && workingRoot.isCustom(),
       intervalMs: 5000,
-      fullScan: async () => {
-        await incrementalScan.scan();
-        refreshPanels();
-      },
+      fullScan: () => incrementalScan.scan(),
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTick: (err) => {
-        const issue = discoveryFailure ?? incrementalScan.pendingIssue();
+        const issue = incrementalScan.pendingIssue();
         if (err === undefined && issue === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: pendingCount() });
         else {
           if (err !== undefined) reportFailure(err);
-          if (issue !== undefined && issue !== err) reportFailure(issue);
+          if (issue !== undefined) reportFailure(issue, true);
         }
       },
     });
@@ -519,7 +491,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
       root: () => changingRoot ? null : workingRoot.get(), drive: this.drive, engine, create, vault: vaultOps,
       onStart: (cancel, reason) => {
         discoveryJob = this.activity.start(t('activity.jobDiscoveryReason', { reason: t(`activity.discoveryReason.${reason}`) }), () => cancel.cancel());
-        statusStore.update({ error: undefined });
       },
       onProgress: progress => {
         const text = `${t('activity.discoveryFound', { folders: progress.foldersFound, files: progress.filesFound })}\n${t('activity.discoveryScanned', { foldersDone: progress.foldersListed, foldersFound: progress.foldersFound, filesChecked: progress.filesProcessed })}`;
@@ -527,9 +498,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
         waitingDiscoveryJob?.progress(progress.filesProcessed, 0, progress.current, text);
       },
       onFinish: (error, progress) => {
-        discoveryFailure = error;
-        if (error !== undefined) incrementalScan.invalidate();
-        else incrementalScan.discoverySucceeded();
         if (error === undefined) discoveryJob?.finish(t('activity.discoveryDone', { folders: progress.foldersListed, files: progress.filesProcessed }));
         else if (isCancelledError(error)) discoveryJob?.cancelled();
         else {
@@ -576,7 +544,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       openActivity: () => this.openActivity(),
       reconnect: () => this.startAuth(),
       retry: () => {
-        statusStore.update({ error: undefined });
+        incrementalScan.retryNow();
         void scheduler.tick(true);
       },
       openFile: async (path: string) => {
@@ -758,10 +726,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const allFailed: string[] = [];
         waitingDiscoveryJob = job;
         job.progress(0, 0, undefined, t('activity.discoveryWaiting'));
-        try { await resumable(() => rootSync.sync(cancel, 'manual')); } catch (error) {
+        try { await resumable(() => incrementalScan.manual(cancel)); } catch (error) {
           if (isCancelledError(error) || isNetworkError(error)) throw error;
           allFailed.push(workingRoot.get()?.name ?? 'folder'); job.issue(allFailed[0], errorText(error));
         } finally { waitingDiscoveryJob = undefined; }
+        cancel.throwIfCancelled();
         delete this.data.get().checkProgress; // complete: the next check starts from scratch
         await this.data.persist();
         refreshPanels();
@@ -789,8 +758,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
       }
     };
 
-    // Automatic check at startup, at most every 12 h: what was sorted or deleted on the
-    // drive while the plugin could not follow is put back in order without asking.
+    // Finish an interrupted manual repair after a restart. Ordinary startup is
+    // handled by the inventory coordinator.
     this.app.workspace.onLayoutReady(() => {
       window.setTimeout(() => void this.autoCheck(), 20_000);
     });
@@ -1056,15 +1025,10 @@ export default class GoogleDriveFodPlugin extends Plugin {
   }
 
   private async autoCheck(): Promise<void> {
-    const prefs = (this.data.get().prefs ?? {}) as { lastAutoCheckAt?: number };
-    const interrupted = Boolean(this.data.get().checkProgress);
-    if (!interrupted && Date.now() - (prefs.lastAutoCheckAt ?? 0) < 12 * 3600_000) return;
+    if (!this.data.get().checkProgress) return;
     if (!navigator.onLine || !(await this.auth.isConnected().catch(() => false))) return;
     try {
       await this.refreshAllFn(undefined, undefined, true);
-      const fresh = this.data.get();
-      fresh.prefs = { ...(fresh.prefs as object | undefined), lastAutoCheckAt: Date.now() };
-      await this.data.persist(); // only after success: a failed check runs again next start
     } catch (e) {
       console.error('[gdrive-fod] auto check', e);
     }

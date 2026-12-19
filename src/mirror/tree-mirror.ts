@@ -6,6 +6,8 @@ export interface VaultOps {
   exists(path: string): Promise<boolean>;
   createFolder(path: string): Promise<void>;
   createStub(path: string): Promise<void>;
+  /** Create a new text file and fail on a local collision. */
+  createText?(path: string, text: string): Promise<void>;
   writeText(path: string, data: string): Promise<void>;
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
   readText(path: string): Promise<string>;

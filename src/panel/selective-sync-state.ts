@@ -1,4 +1,5 @@
 import type { PersistAdapter } from '../auth/token-store';
+import { batchedSave, collectVaultSaves } from '../util/batched-save';
 import { toNfc } from '../util/nfc';
 
 export type CheckState = 'checked' | 'partial' | 'unchecked';
@@ -12,6 +13,7 @@ export class SelectiveSyncState {
   private synced = new Set<string>();
   private full = new Set<string>();
   private persistedSynced = new Set<string>();
+  private persistedFull = new Set<string>();
 
   constructor(private adapter: PersistAdapter) {}
 
@@ -23,16 +25,17 @@ export class SelectiveSyncState {
     this.synced = new Set(Array.isArray(sf) ? (sf as string[]).map(toNfc) : []);
     this.full = new Set(Array.isArray(ff) ? (ff as string[]).map(toNfc) : []);
     this.persistedSynced = new Set(this.synced);
+    this.persistedFull = new Set(this.full);
   }
 
-  private async persist(): Promise<void> {
+  private persist = batchedSave(async () => {
     const d = await this.adapter.load();
     const synced = [...this.synced];
-    d.syncedFiles = synced;
-    d.fullFolders = [...this.full];
-    await this.adapter.save({ ...d });
+    const full = [...this.full];
+    await this.adapter.save({ ...d, syncedFiles: synced, fullFolders: full });
     this.persistedSynced = new Set(synced);
-  }
+    this.persistedFull = new Set(full);
+  }, collectVaultSaves);
 
   isSynced(path: string): boolean {
     return this.synced.has(toNfc(path));
@@ -108,8 +111,11 @@ export class SelectiveSyncState {
   /** A directory listing is incomplete until its child directories have been
    * checked. Preserve completed child selections and individual file baselines. */
   async markFolderIncomplete(folderPath: string): Promise<void> {
-    this.full.delete(toNfc(folderPath));
-    this.demoteAncestors(folderPath);
+    const path = toNfc(folderPath);
+    const changed = [...this.full, ...this.persistedFull].some(f => f === path || path.startsWith(f + '/'));
+    if (!changed) return;
+    this.full.delete(path);
+    this.demoteAncestors(path);
     await this.persist();
   }
 

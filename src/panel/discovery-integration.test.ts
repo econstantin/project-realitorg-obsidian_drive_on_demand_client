@@ -115,7 +115,7 @@ describe('incremental discovery through the scoped Drive client', () => {
     f.before(async request => {
       if (new URL(request.url).pathname.endsWith('/NOTE')) f.metas.get('NOTE')!.parents = ['OUTSIDE'];
     });
-    await expect(f.sync.sync()).rejects.toThrow('moved');
+    await expect(f.sync.sync()).rejects.toThrow('outside the working folder');
     expect(f.files.get('note.md')).not.toBe('downloaded note');
     expect(f.requests.some(r => r.url.includes('alt=media'))).toBe(false);
   });
@@ -131,6 +131,43 @@ describe('incremental discovery through the scoped Drive client', () => {
     expect(f.requests.some(r => new URL(r.url).pathname.endsWith('/MOVED') && new URL(r.url).searchParams.get('alt') === 'media')).toBe(false);
   });
 
+  it('walks a note’s parent after its own live metadata before sending a media request', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('A', 'a.md', 'DIR'), item('B', 'b.md', 'DIR')]);
+    const reached = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'parents,mimeType,trashed') {
+        reached.resolve(); await release.promise;
+      }
+    });
+    const result = f.sync.sync().catch(error => error as unknown);
+    await reached.promise;
+    f.metas.get('DIR')!.parents = ['OUTSIDE'];
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.requests.some(request => request.url.includes('/B?alt=media'))).toBe(false);
+    expect(f.files.has('notes/b.md')).toBe(false);
+  });
+
+  it('starts a verified write without waiting for an unrelated final metadata response', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('A', 'a.md', 'DIR'), item('B', 'b.md', 'DIR')]);
+    const reached = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'name,parents,mimeType,trashed') {
+        reached.resolve(); await release.promise;
+      }
+    });
+    const running = f.sync.sync();
+    await reached.promise;
+    try {
+      await vi.waitFor(() => expect(f.files.get('notes/a.md')).toBe('downloaded note'), { timeout: 500 });
+    } finally {
+      release.resolve(); await running;
+    }
+    expect(f.files.get('notes/b.md')).toBe('downloaded note');
+  });
+
   it.each(['OUTSIDE', 'OTHER', 'RENAME', 'RETYPE'])('does not apply prefetched content after it changes to %s', async parent => {
     const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('OTHER', 'other', 'ROOT', true),
       item('FIRST', 'first.md', 'DIR'), item('BLOCK', 'block.md', 'DIR'), item('MOVED', 'moved.md', 'DIR')]);
@@ -140,8 +177,8 @@ describe('incremental discovery through the scoped Drive client', () => {
       if (url.pathname.endsWith('/BLOCK') && url.searchParams.get('alt') === 'media') await release.promise;
     });
     const read = f.drive.readText.bind(f.drive);
-    vi.spyOn(f.drive, 'readText').mockImplementation(async id => {
-      const content = await read(id);
+    vi.spyOn(f.drive, 'readText').mockImplementation(async (id, checks) => {
+      const content = await read(id, checks);
       if (id === 'MOVED') fetched.resolve();
       return content;
     });
@@ -171,8 +208,8 @@ describe('incremental discovery through the scoped Drive client', () => {
       if (url.pathname.endsWith('/BLOCK') && url.searchParams.get('alt') === 'media') await release.promise;
     });
     const read = f.drive.readText.bind(f.drive);
-    vi.spyOn(f.drive, 'readText').mockImplementation(async id => {
-      const content = await read(id);
+    vi.spyOn(f.drive, 'readText').mockImplementation(async (id, checks) => {
+      const content = await read(id, checks);
       if (id === 'NOTE') fetched.resolve();
       return content;
     });

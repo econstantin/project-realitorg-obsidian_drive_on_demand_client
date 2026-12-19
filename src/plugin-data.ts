@@ -1,4 +1,5 @@
 import { DRIVE_SCOPE, hasOnlyScope } from './auth/drive-permissions';
+import { batchedSave } from './util/batched-save';
 import type { PersistAdapter } from './auth/token-store';
 
 export class PluginDataStore {
@@ -17,9 +18,7 @@ export class PluginDataStore {
     return this.blob;
   }
 
-  async persist(): Promise<void> {
-    await this.saveFn(this.blob);
-  }
+  persist = batchedSave(() => this.saveFn(this.blob));
 }
 
 /** Refuse copied operational ledgers before any manager, timer or migration runs.

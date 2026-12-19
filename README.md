@@ -19,15 +19,20 @@ The vault's configuration and plugin credentials remain excluded from normal syn
    300 seconds without reloading. **Sync now** runs a full check, including remote
    discovery and local files whose creation events were missed.
 
-Full recursive discovery runs when the plugin starts with a chosen folder, after
-choosing a different folder, after an incomplete or failed inventory, and on the
-first check at least one hour after a successful inventory. It also runs when a
-Drive change could alter the folder inventory or local paths: a new item or
-subfolder within the chosen root, a rename, move, deletion, type change, or
-missing/uncertain change metadata. A content edit to an already synced file with
-the same name, parent and type is refreshed directly without another discovery.
-Returning to the foreground starts a change check; a fresh plugin process starts
-with a new discovery.
+The plugin checks the Changes API on ordinary polls and when Obsidian returns
+to the foreground. An unchanged poll, a tracked content edit, an upload echo,
+or a change verified outside the working folder does not trigger a full scan.
+New notes and structural changes are checked in the affected folders. A folder
+moved into the working folder is checked recursively so its existing files can
+be found even when Drive reports only the folder move.
+
+Full recursive discovery runs at startup, when the working folder changes, on
+**Sync now**, and on the first check at least one hour after a completed inventory.
+A rejected Changes cursor or unresolved inventory ambiguity can also require a
+full scan. Cursor recovery captures a fresh Drive reference before inventory,
+saves it after validation, and replays the intervening changes before sweeping
+local-only files. HTTP, authentication, and connection failures stay visible and
+retry with backoff. The plugin does not treat those failures as cursor resets.
 
 Initial discovery validates each folder's complete listing, then downloads eligible
 files before scanning the remaining folders. Notes can appear while the rest of a

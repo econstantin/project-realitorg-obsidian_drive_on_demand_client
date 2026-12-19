@@ -76,6 +76,20 @@ export class ObsidianVaultOps implements VaultOps {
     }
   }
 
+  async createText(path: string, data: string): Promise<void> {
+    const p = normalizePath(path);
+    assertSafePath(p);
+    if (isDotPath(p)) {
+      if (await this.vault.adapter.exists(p)) throw new Error(`File already exists locally: ${p}`);
+      this.markCreated?.(p);
+      await this.vault.adapter.write(p, data);
+      return;
+    }
+    if (this.vault.getAbstractFileByPath(p)) throw new Error(`File already exists locally: ${p}`);
+    this.markCreated?.(p);
+    await this.vault.create(p, data);
+  }
+
   async writeText(path: string, data: string): Promise<void> {
     const p = normalizePath(path);
     assertSafePath(p);
@@ -165,6 +179,18 @@ export class ObsidianVaultOps implements VaultOps {
       this.markRemoved?.(p);
       await this.vault.adapter.trashLocal(p);
     }
+  }
+
+  async trashEmptyFolderToVault(path: string, assertSafe: () => void): Promise<boolean> {
+    const p = normalizePath(path);
+    assertSafePath(p);
+    if (!(await this.vault.adapter.exists(p))) return false;
+    const { files, folders } = await this.vault.adapter.list(p);
+    if (files.length || folders.length) return false;
+    assertSafe();
+    this.markRemoved?.(p);
+    await this.vault.adapter.trashLocal(p);
+    return true;
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {

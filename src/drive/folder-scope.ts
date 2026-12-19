@@ -2,6 +2,8 @@ export interface ScopeMetadata { name?: string; parents?: string[]; mimeType?: s
 export interface FolderGuard { readonly root: string; assertCurrent(): void }
 const FOLDER = 'application/vnd.google-apps.folder';
 
+export class DriveItemOutOfScopeError extends Error {}
+
 /** Live ancestry, deliberately without a persistent membership cache. A guard
  * also prevents an operation spanning an asynchronous working-folder change. */
 export class FolderScope {
@@ -34,7 +36,7 @@ export class FolderScope {
       if (++visited > 128 || ancestors.has(current) || !/^[\w-]+$/.test(current)) throw new Error('Unsafe Drive ancestry (cycle or depth limit)');
       const meta = await load(current); guard.assertCurrent();
       if (!meta) return false;
-      if (meta.trashed && !options.allowGone) throw new Error('Drive ancestry is in the trash');
+      if (meta.trashed && !options.allowGone) throw new DriveItemOutOfScopeError('Drive ancestry is in the trash');
       if ((!first || options.folder) && meta.mimeType !== FOLDER) throw new Error('Drive parent is not a folder');
       const next = new Set(ancestors); next.add(current);
       for (const parent of meta.parents ?? []) if (await walk(parent, next, false)) return true;
@@ -46,7 +48,7 @@ export class FolderScope {
       const meta = await load(id); guard.assertCurrent();
       if (!meta) return 'gone';
     }
-    if (!await walk(id, new Set(), true)) throw new Error('Drive item is outside the working folder');
+    if (!await walk(id, new Set(), true)) throw new DriveItemOutOfScopeError('Drive item is outside the working folder');
     guard.assertCurrent();
     return 'present';
   }

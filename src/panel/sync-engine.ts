@@ -9,6 +9,8 @@ import { isText, type Hydrator, type HydrationContent } from '../mirror/hydrator
 import { assertUniqueDrivePaths, DriveClient, isGoogleNative, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import type { SelectiveSyncState } from './selective-sync-state';
 import type { TreeNode } from './tree-model';
+import { errorText } from '../util/error-text';
+import { isNetworkError } from '../util/network-error';
 import type { CancelToken } from '../util/cancel-token';
 
 /** URL of the native Google editor (Docs/Sheets/Slides) for a Google-native file. */
@@ -93,15 +95,133 @@ export class SyncEngine {
   applyFolderSync(node: TreeNode, nodes: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[] }> {
     return this.run(() => this.doApplyFolderSync(node, nodes, token, onFileDone));
   }
-  applyFolderSyncAutomatically(node: TreeNode, nodes: DriveNode[], token?: CancelToken): Promise<{ failed: string[] }> {
-    return this.run(() => this.doApplyFolderSync(node, nodes, token, undefined, true));
-  }
 
   /** Apply one fully validated directory listing. Unlike recursive manual sync,
    * a cancelled discovery keeps completed downloads and does not mark unvisited
    * child directories as fully available offline. */
-  syncFolderChildrenAutomatically(node: TreeNode, children: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[] }> {
-    return this.run(() => this.doApplyFolderSync(node, children, token, onFileDone, true, true));
+  syncFolderChildrenAutomatically(node: TreeNode, children: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[]; blockedFolders: string[] }> {
+    return this.run(async () => {
+      token?.throwIfCancelled();
+      if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
+      for (const folder of [node, ...children.filter(n => n.isFolder)]) {
+        const entry = this.index.get(folder.path);
+        if (entry && (!entry.isFolder || entry.driveId !== folder.id)) throw new Error(`Folder identity changed: ${folder.path}`);
+      }
+      await this.state.markFolderIncomplete(node.path);
+      token?.throwIfCancelled();
+      await this.vault.createFolder(node.path);
+      if (!this.index.has(node.path)) await this.index.set(node.path, {
+        driveId: node.id, mimeType: node.meta?.mimeType ?? 'application/vnd.google-apps.folder',
+        isFolder: true, hydrated: true, pinned: true,
+      });
+      return this.applyDiscoveredFiles(node.id, children, token, onFileDone);
+    });
+  }
+
+  syncRootChildrenAutomatically(rootId: string, children: DriveNode[], token: CancelToken, onFileDone: (path: string) => void): Promise<{ failed: string[]; blockedFolders: string[] }> {
+    return this.run(() => this.applyDiscoveredFiles(rootId, children, token, onFileDone));
+  }
+
+  private async applyDiscoveredFiles(parentId: string, children: DriveNode[], token?: CancelToken, onFileDone?: (path: string) => void): Promise<{ failed: string[]; blockedFolders: string[] }> {
+    const blockedFolders = children.filter(n => n.isFolder && this.options.isPendingDelete?.(n.id)).map(n => n.path);
+    const failed: string[] = [];
+    const files = children.filter(n => !n.isFolder);
+    const expected = (file: DriveNode) => ({ parentId, name: file.name, mimeType: file.mimeType, path: file.path });
+    const smallNote = (file: DriveNode) => {
+      const size = file.size && /^\d+$/.test(file.size) ? Number(file.size) : Infinity;
+      return isGoogleNative(file.mimeType) || (isNote(file.path, file.mimeType) && size <= 2 * 1024 * 1024);
+    };
+    const allowed = (file: DriveNode) => {
+      token?.throwIfCancelled();
+      if (this.options.isPendingDelete?.(parentId) || this.options.isPendingDelete?.(file.id)) {
+        throw new Error(`Deletion is pending: ${file.path}`);
+      }
+    };
+    for (let i = 0; i < files.length;) {
+      token?.throwIfCancelled();
+      const batch = [files[i++]];
+      while (smallNote(batch[0]) && i < files.length && batch.length < 4 && smallNote(files[i])) batch.push(files[i++]);
+      const transferChecks = this.drive.discoveryChecks('transfer');
+      const prepared = await Promise.allSettled(batch.map(async (file) => {
+        allowed(file);
+        if (this.options.notesOnlyAutomaticDownloads && !isNote(file.path, file.mimeType)) return;
+        const native = isGoogleNative(file.mimeType);
+        const path = native ? SyncEngine.googleNativeLocalPath(file.path) : file.path;
+        const exists = await this.vault.exists(path);
+        const entry = this.index.get(path);
+        const needsWrite = !exists || Boolean(entry && !entry.hydrated && entry.driveId === file.id);
+        let content: HydrationContent | undefined;
+        if (needsWrite && !native) {
+          allowed(file);
+          // Check before accessing bytes, including after a move outside the selected root.
+          content = isText(file.mimeType, path)
+            ? { text: await this.drive.readText(file.id, transferChecks) }
+            : { binary: await this.drive.readBinary(file.id, transferChecks) };
+        }
+        return { path, native, needsWrite, content };
+      }));
+      token?.throwIfCancelled();
+
+      // Start a new, independent ancestry check only after every admitted download
+      // has settled. Siblings begin their checks and local work in the same wave.
+      const localChecks = this.drive.discoveryChecks('materialize');
+      const results = await Promise.allSettled(batch.map(async (file, j) => {
+        const result = prepared[j];
+        if (result.status === 'rejected') throw result.reason as unknown;
+        if (!result.value) return;
+        const { path, native, needsWrite, content } = result.value;
+        if (needsWrite) await this.drive.verifySyncTarget(file.id, expected(file), localChecks);
+        allowed(file);
+        if (native) await this.materializeGoogleNativeLink(file.path, file, needsWrite, !needsWrite, token);
+        else await this.materialize(path, file, content, token, !needsWrite);
+        await this.state.setFileSynced(path, true);
+      }));
+      token?.throwIfCancelled();
+      for (const [j, result] of results.entries()) {
+        const file = batch[j];
+        if (result.status === 'rejected') {
+          if (isNetworkError(result.reason)) throw result.reason as unknown;
+          failed.push(`${file.path}: ${errorText(result.reason)}`);
+        }
+        onFileDone?.(file.path);
+      }
+    }
+    return { failed, blockedFolders };
+  }
+
+  discoveryIdentities(): Map<string, string> {
+    const identities = new Map<string, string>();
+    for (const path of this.index.paths()) {
+      const entry = this.index.get(path)!;
+      const previous = identities.get(entry.driveId);
+      if (previous !== undefined) throw new LocalSyncError(`Drive item is already tracked at two paths: ${previous}, ${path}`);
+      identities.set(entry.driveId, path);
+    }
+    return identities;
+  }
+
+  /** Restore an ancestor temporarily demoted by a targeted check only if
+   * its previous offline coverage still exists and every targeted branch is full. */
+  preserveFullAncestors(targets: string[]): (token: CancelToken) => Promise<void> {
+    const under = (path: string, parent: string) => path.startsWith(parent + '/');
+    const full = this.state.allFullFolders();
+    const ancestors = full.flatMap(path => {
+      const branches = targets.filter(target => under(target, path));
+      return branches.length ? [{
+        path, branches, selectedFiles: this.state.syncedUnder(path),
+        untouchedFolders: full.filter(folder => under(folder, path)
+          && !branches.some(branch => folder === branch || under(folder, branch) || under(branch, folder))),
+      }] : [];
+    });
+    return async token => {
+      for (const { path, branches, selectedFiles, untouchedFolders } of ancestors) {
+        token.throwIfCancelled();
+        if (selectedFiles.every(file => this.state.isSynced(file))
+          && [...branches, ...untouchedFolders].every(folder => this.state.folderState(folder) === 'checked')) {
+          await this.state.setFolderFull(path, [], [], true);
+        }
+      }
+    };
   }
 
   completeFolderChildrenAutomatically(node: TreeNode, children: DriveNode[], token?: CancelToken): Promise<void> {
@@ -195,7 +315,7 @@ export class SyncEngine {
   }
 
   /** Materialize + hydrate a file, never overwriting a pre-existing file. */
-  private async materialize(path: string, meta: DriveMeta, prefetched?: HydrationContent, token?: CancelToken): Promise<void> {
+  private async materialize(path: string, meta: DriveMeta, prefetched?: HydrationContent, token?: CancelToken, existingOnly = false): Promise<void> {
     if (isIgnored(path)) return;
     if (await this.vault.exists(path)) {
       const existing = this.index.get(path);
@@ -204,18 +324,33 @@ export class SyncEngine {
       }
       // Only resume a known incomplete download of this same Drive file.
       if (!existing.hydrated) {
-        const empty = isText(existing.mimeType, path)
-          ? (await this.vault.readText(path)).length === 0
-          : (await this.vault.readBinary(path)).byteLength === 0;
-        if (!empty) throw new Error(`Cannot retry download over local content: ${path}`);
-        await this.hydrator.hydrate(path, prefetched, token);
+        if (existingOnly) throw new Error(`Local discovery target changed: ${path}`);
+        const local = isText(existing.mimeType, path) ? await this.vault.readText(path) : await this.vault.readBinary(path);
+        const empty = typeof local === 'string' ? local.length === 0 : local.byteLength === 0;
+        if (empty) await this.hydrator.hydrate(path, prefetched, token);
+        else {
+          // The prior process may have written the bytes and stopped before
+          // committing the baseline. Adopt only an exact match, without writing.
+          const downloaded = prefetched && ('text' in prefetched ? prefetched.text : prefetched.binary);
+          if (!downloaded) throw new Error(`Cannot retry download over local content: ${path}`);
+          const remoteBytes = downloaded instanceof ArrayBuffer ? new Uint8Array(downloaded) : undefined;
+          const equal = typeof local === 'string' ? local === downloaded
+            : remoteBytes && local.byteLength === remoteBytes.byteLength
+              && new Uint8Array(local).every((byte, i) => byte === remoteBytes[i]);
+          if (!equal) throw new Error(`Cannot retry download over local content: ${path}`);
+          token?.throwIfCancelled();
+          await this.index.completeHydration(path, existing,
+            typeof local === 'string' ? { syncedHash: hashContent(local) } : { md5Checksum: md5(local) });
+        }
       } else if (isText(existing.mimeType, path) ? !existing.syncedHash : !existing.md5Checksum) {
         throw new Error(`File already exists locally without a sync baseline: ${path}`);
       }
       return; // never overwrite an unrelated pre-existing file
     }
+    if (existingOnly) throw new Error(`Local discovery target changed: ${path}`);
+    token?.throwIfCancelled();
     await this.ensureParents(path);
-    await this.vault.createStub(path);
+    token?.throwIfCancelled();
     const entry: MirrorEntry = {
       driveId: meta.id,
       mimeType: meta.mimeType,
@@ -226,7 +361,21 @@ export class SyncEngine {
       modifiedTime: meta.modifiedTime,
       md5Checksum: meta.md5Checksum,
     };
-    await this.index.set(path, entry);
+    if (prefetched) {
+      // Record ownership before creating the placeholder. After a restart the
+      // same ID can be resumed whether the placeholder exists yet or not.
+      await this.index.set(path, entry);
+      token?.throwIfCancelled();
+      if (this.vault.createText) await this.vault.createText(path, '');
+      else {
+        if (await this.vault.exists(path)) throw new LocalSyncError(`File already exists locally: ${path}`);
+        token?.throwIfCancelled();
+        await this.vault.createStub(path);
+      }
+    } else {
+      await this.vault.createStub(path);
+      await this.index.set(path, entry);
+    }
     await this.hydrator.hydrate(path, prefetched, token);
   }
 
@@ -241,8 +390,8 @@ export class SyncEngine {
    *  (Google-native mimeType kept in the index → excluded by the isGoogleNative guards).
    *  Returns the local path actually written (path.md), the single source of truth for
    *  the caller: state/index/checkbox must all point to THAT path, not `path`. */
-  private async materializeGoogleNativeLink(path: string, meta: DriveMeta): Promise<string> {
-    await this.options.verifyNativeTarget?.(meta.id);
+  private async materializeGoogleNativeLink(path: string, meta: DriveMeta, verified = false, existingOnly = false, token?: CancelToken): Promise<string> {
+    if (!verified && !existingOnly) await this.options.verifyNativeTarget?.(meta.id);
     const localPath = SyncEngine.googleNativeLocalPath(path);
     if (isIgnored(localPath)) return localPath;
     if (await this.vault.exists(localPath)) {
@@ -252,12 +401,19 @@ export class SyncEngine {
       }
       return localPath;
     }
+    if (existingOnly) throw new Error(`Local discovery target changed: ${localPath}`);
     await this.ensureParents(localPath);
     const url = googleNativeUrl(meta.id, meta.mimeType);
     const label = googleNativeLabel(meta.mimeType);
     const safeName = meta.name.replace(/[[\]]/g, '\\$&');
     const content = `[${safeName}](${url})\n\n*Fichier ${label} — contenu non synchronisé, ce fichier ne contient qu'un lien.*\n`;
-    await this.vault.writeText(localPath, content);
+    token?.throwIfCancelled();
+    if (this.vault.createText) await this.vault.createText(localPath, content);
+    else {
+      if (await this.vault.exists(localPath)) throw new LocalSyncError(`File already exists locally: ${localPath}`);
+      token?.throwIfCancelled();
+      await this.vault.writeText(localPath, content);
+    }
     await this.index.set(localPath, {
       driveId: meta.id,
       mimeType: meta.mimeType,
@@ -314,19 +470,10 @@ export class SyncEngine {
     nodes: DriveNode[],
     token?: CancelToken,
     onFileDone?: (path: string) => void,
-    automatic = false,
-    incremental = false,
   ): Promise<{ failed: string[] }> {
     assertUniqueDrivePaths(nodes);
     if (this.options.isPendingDelete?.(node.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (isIgnored(node.path)) return { failed: [] };
-    if (incremental) {
-      for (const folder of [node, ...nodes.filter(n => n.isFolder)]) {
-        const entry = this.index.get(folder.path);
-        if (entry && (!entry.isFolder || entry.driveId !== folder.id)) throw new Error(`Folder identity changed: ${folder.path}`);
-      }
-      await this.state.markFolderIncomplete(node.path);
-    }
     // Exclude the entire deleted subtree, including children created remotely after
     // the tombstone snapshot. Checking only each child's ID would resurrect it.
     const blockedFolders = nodes.filter(n => n.isFolder && this.options.isPendingDelete?.(n.id)).map(n => n.path);
@@ -337,9 +484,7 @@ export class SyncEngine {
       .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
     token?.throwIfCancelled();
     await this.vault.createFolder(node.path);
-    // Recursive discovery validates each child folder when its own listing is
-    // consumed. Do not create or index it based on its parent's stale listing.
-    if (!incremental) for (const f of folders) {
+    for (const f of folders) {
       token?.throwIfCancelled();
       await this.vault.createFolder(f.path);
     }
@@ -347,67 +492,31 @@ export class SyncEngine {
     await this.index.set(node.path, {
       driveId: node.id, mimeType: node.meta?.mimeType ?? 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true,
     });
-    if (!incremental) for (const f of folders) {
+    for (const f of folders) {
       await this.index.set(f.path, {
         driveId: f.id, mimeType: f.mimeType, isFolder: true, hydrated: true, pinned: true,
       });
     }
-    const candidates = nodes.filter((n) => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
-    const notesOnly = automatic && this.options.notesOnlyAutomaticDownloads;
-    const files = candidates.filter(n => !notesOnly || isNote(n.path, n.mimeType));
-    const cloudOnly = candidates.some(n => notesOnly && !isNote(n.path, n.mimeType) && !this.state.isSynced(n.path));
+    const files = nodes.filter(n => !n.isFolder && !isIgnored(n.path) && !underBlockedFolder(n.path));
     const newlyCreatedThisRun: string[] = [];
     const succeeded: string[] = [];
     const failed: string[] = [...blockedFolders];
-    // Only network reads overlap. File creation and every durable checkpoint
-    // remain ordered; completed reads are used only while this run is current.
-    const reads = new Map<number, Promise<{ value?: HydrationContent; error?: unknown; failed?: boolean }>>();
-    let nextRead = 0;
-    const prefetch = (through: number) => {
-      while (incremental && nextRead < files.length && nextRead < through) {
-        const n = nextRead++;
-        const file = files[n];
-        // Limit buffered content and leave attachments on their existing path.
-        const size = file.size && /^\d+$/.test(file.size) ? Number(file.size) : NaN;
-        if (isGoogleNative(file.mimeType) || !isNote(file.path, file.mimeType)
-          || !Number.isSafeInteger(size) || size < 0 || size > 2 * 1024 * 1024) continue;
-        const pending = (async () => {
-          token?.throwIfCancelled();
-          if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(file.id)) throw new Error(`Deletion is pending: ${file.path}`);
-          if (await this.vault.exists(file.path)) return undefined;
-          token?.throwIfCancelled();
-          if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(file.id)) throw new Error(`Deletion is pending: ${file.path}`);
-          return isText(file.mimeType, file.path)
-            ? { text: await this.drive.readText(file.id) }
-            : { binary: await this.drive.readBinary(file.id) };
-        })().then(value => ({ value }), (error: unknown) => ({ error, failed: true }));
-        reads.set(n, pending);
-      }
-    };
     try {
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
         token?.throwIfCancelled();
-        prefetch(i === 0 ? 1 : i + 4);
         const isNative = isGoogleNative(f.mimeType);
         const localPath = isNative ? SyncEngine.googleNativeLocalPath(f.path) : f.path;
         const alreadyPresent = await this.vault.exists(localPath);
         try {
           if (this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
-          const read = await reads.get(i);
-          reads.delete(i);
-          token?.throwIfCancelled();
-          if (read?.failed) throw read.error;
-          // A directory listing or prefetched bytes do not authorize writing at
-          // a stale projection after any ancestor moves within the root.
-          if (read?.value || !alreadyPresent || this.index.get(localPath)?.hydrated === false) {
-            await this.drive.verifySyncTarget(f.id, { parentId: node.id, name: f.name,
-              mimeType: f.mimeType, path: f.path });
+          if (!alreadyPresent || this.index.get(localPath)?.hydrated === false) {
+            await this.drive.verifySyncTarget(f.id, { parentId: f.parents?.[0] ?? (f.path.split('/').length === node.path.split('/').length + 1 ? node.id : undefined), name: f.name, mimeType: f.mimeType, path: f.path });
             token?.throwIfCancelled();
           }
           if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
           if (isNative) await this.materializeGoogleNativeLink(f.path, f);
-          else await this.materialize(f.path, f, read?.value, incremental ? token : undefined);
+          else await this.materialize(f.path, f);
           await this.state.setFileSynced(localPath, true);
           if (!alreadyPresent) newlyCreatedThisRun.push(localPath);
           succeeded.push(localPath);
@@ -425,7 +534,6 @@ export class SyncEngine {
         token?.throwIfCancelled();
       }
     } catch (e) {
-      if (incremental) throw e; // completed discovery downloads remain usable after interruption
       // only a real cancellation (throwIfCancelled, outside the per-file try
       // above) can reach this catch — we undo only what was created
       // DURING this attempt, files already synchronized by a previous
@@ -449,22 +557,9 @@ export class SyncEngine {
         throw new Error(`Cancelled download; kept files with local changes or pending uploads: ${kept.join(', ')}. Sync them before freeing space.`);
       }
       throw e;
-    } finally {
-      // Root transitions and cancellation must wait for every admitted read.
-      await Promise.allSettled([...reads.values()]);
     }
-    // only mark the folder "complete" if ALL files succeeded —
-    // otherwise its tri-state stays "partial" (some files are synchronized
-    // individually, but not all of them), which honestly reflects reality.
-    if (incremental) {
-      // Progress counts checked files, including attachments left on Drive by policy.
-      if (notesOnly) {
-        for (const file of candidates.filter(n => !isNote(n.path, n.mimeType))) onFileDone?.(file.path);
-      }
-      return { failed };
-    }
-    if (cloudOnly) await this.state.markFolderPartial(node.path);
-    if (failed.length === 0 && !cloudOnly) {
+    // Partial selections retain the completed individual files.
+    if (failed.length === 0) {
       await this.state.setFolderFull(node.path, succeeded, folders.map((f) => f.path), true);
     }
     return { failed };

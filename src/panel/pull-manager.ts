@@ -11,7 +11,7 @@ import type { PathLocks } from '../util/path-locks';
 import { isNetworkError } from '../util/network-error';
 import { errorText } from '../util/error-text';
 
-export type RefreshResult = 'up-to-date' | 'pulled' | 'conflict' | 'not-synced';
+export type RefreshResult = 'up-to-date' | 'pulled' | 'conflict' | 'not-synced' | 'deferred';
 
 export interface PullManagerOptions {
   vault: VaultOps;
@@ -46,7 +46,7 @@ export class PullManager {
     const isCurrent = () => this.opts.index.get(path) === entry
       && entry.driveId === driveId && this.opts.state.isSynced(path);
     if (isGoogleNative(entry.mimeType)) return 'up-to-date'; // static link, nothing to re-download/compare
-    if (this.opts.hasLocalPending?.(path)) return 'up-to-date';
+    if (this.opts.hasLocalPending?.(path)) return 'deferred';
     const remote = await this.opts.drive.getRevision(driveId);
     if (!isCurrent()) return 'not-synced';
     if (!remote.headRevisionId || remote.headRevisionId === entry.headRevisionId) return 'up-to-date';

@@ -262,6 +262,16 @@ describe('DriveClient.getStartPageToken / listChanges', () => {
     expect(call.url).toContain(encodeURIComponent('file(name,parents,trashed,mimeType)'));
   });
 
+  it.each([
+    [410, {}, true],
+    [400, { error: { errors: [{ reason: 'invalid', location: 'pageToken' }] } }, true],
+    [400, { error: { errors: [{ reason: 'invalid', location: 'fields' }] } }, false],
+    [401, {}, false], [403, {}, false], [404, {}, false], [429, {}, false], [503, {}, false],
+  ])('classifies Changes status %s using the request error details', async (status, body, invalidCursor) => {
+    const http = vi.fn<HttpFn>(async () => res(status, body));
+    await expect(new DriveClient(http, token).listChanges('CUR')).rejects.toMatchObject({ status, invalidCursor });
+  });
+
   it('listChanges reports nextPageToken for pagination', async () => {
     const http = vi.fn(async () => res(200, { changes: [{ fileId: 'X' }], nextPageToken: 'P2' })) as unknown as HttpFn;
     const r = await new DriveClient(http, token).listChanges('P1');

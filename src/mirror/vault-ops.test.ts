@@ -88,6 +88,24 @@ function fakeObsidian() {
   return { vault, disk, tracked, adapter };
 }
 
+it('leaves a folder containing hidden files in place and uses vault trash for empty cleanup', async () => {
+  const { vault, disk, adapter, tracked } = fakeObsidian();
+  const trashByPreference = vi.fn(async () => {});
+  const localTrash = vi.spyOn(adapter, 'trashLocal');
+  const ops = new ObsidianVaultOps(vault as never, trashByPreference);
+  disk.set('dir', '');
+  tracked.set('dir', mkFolder('dir'));
+  disk.set('dir/.private', 'local content');
+  expect(ops.isEmptyFolder('dir')).toBe(true); // only the adapter sees the hidden entry
+  expect(await ops.trashEmptyFolderToVault('dir', () => {})).toBe(false);
+  expect(localTrash).not.toHaveBeenCalled();
+  expect(disk.get('dir/.private')).toBe('local content');
+  disk.delete('dir/.private');
+  expect(await ops.trashEmptyFolderToVault('dir', () => {})).toBe(true);
+  expect(localTrash).toHaveBeenCalledWith('dir');
+  expect(trashByPreference).not.toHaveBeenCalled();
+});
+
 describe('isDotPath', () => {
   it('detects a dotted file at the root', () => {
     expect(isDotPath('.leplan')).toBe(true);

@@ -1,49 +1,61 @@
 # Synthetic sync performance
 
-Run `SYNC_BENCHMARK=1 SYNC_BENCHMARK_LATENCY_MS=15 npx vitest run src/panel/discovery-benchmark.test.ts`.
-The main fixture has 537 initial folders and 4,848 files (1,235 eligible notes),
-then adds a nested folder and note. It exercises the Changes API scan, scoped
-Drive client, discovery, hydration, an in-memory vault and the local upload sweep.
-Each HTTP request has a fixed 15 ms delay. The 150-note folder case can be run
-separately with `-t 'note-heavy folder'`.
+Run the two opt-in provider simulations from a checkout with dependencies installed.
 
-| Workload | 1.12.8 | Candidate | HTTP requests, before → after | State saves, before → after |
-| --- | ---: | ---: | ---: | ---: |
-| Initial | 128,842 ms | 114,549 ms | 6,554 → 11,334 | 6,015 → 4,780 |
-| Unchanged poll | 32,719 ms | 224 ms | 1,614 → 1 | 2,311 → 2 |
-| New nested folder and note | 33,045 ms | 13,449 ms | 1,623 → 2,705 | 2,318 → 1,081 |
-| One folder, 150 notes | 10,501 ms | 3,493 ms | 606 → 1,059 | 604 → 454 |
+```sh
+SYNC_BENCHMARK=1 SYNC_BENCHMARK_LATENCY_MS=15 npm test -- src/panel/discovery-benchmark.test.ts
+```
 
-Fresh scope and full relative-path checks before applying prefetched results increase discovery
-requests. Metadata for one check is fetched concurrently and is not reused by
-later operations. The candidate's initial pass made 538 listing, 9,560 metadata,
-1,235 content and one Changes API request. Its saves totaled 468,097,114 bytes,
-compared with 646,079,019 bytes for the baseline. The unchanged poll saved 87
-bytes, compared with 212,615,830 bytes for the baseline.
-An unrelated change elsewhere in the Drive account took 264 ms, three HTTP
-requests, no folder listings and one state save in the candidate fixture.
-A tracked note content edit took 390 ms, nine HTTP requests (one Changes API,
-seven metadata, one content), no folder listings and three state saves. Its local
-content and revision baseline were updated through the real pull path. No exact
-1.12.8 tracked-edit sample was recorded; that version did a full root discovery
-even for the unchanged poll shown above.
+The main fixture has 537 subfolders and 4,848 files, including 1,235 eligible
+notes. Each HTTP request has a fixed 15 ms delay. The harness exercises the scoped
+Drive client, Changes API, real pull and hydration paths, a local upload sweep,
+and serialized state adapters. The first timing covers the complete pass. The
+test reloads the durable index and selection state and checks note contents,
+Drive identities, revision baselines, content hashes, and the saved cursor.
 
-Clean polls still walk local files to recover missed creates; unknown local items
-may require additional Drive requests. Full reconciliation runs on startup, after
-failures or root changes, on the first check at least one hour after a successful
-inventory, and for changes that may alter the selected root's inventory or local
-paths. Content-only edits to already-synced files with complete, unchanged name,
-parent and type are pulled through the Changes API without full discovery.
-Unrelated account changes advance the cursor without discovery when their outside
-ancestry can be verified. Unknown ancestry, including removals without parent
-metadata, still triggers a full scan. A process restart also requires a new
-inventory. Returning to the foreground forces a change check, not by itself a
-full discovery.
-The change feed's pagination
-and final token follow the [Drive changes guide](https://developers.google.com/workspace/drive/api/guides/manage-changes).
+## Reviewed head vs. updated PR
 
-These are single provider-simulated runs, not device measurements. The in-memory
-persistence adapters clone and count their individual serialized records; actual
-plugin-wide storage, network, Google Drive and iOS execution may behave
-differently. The main fixture has a shallow initial tree and does not simulate
-remote quota limits or network errors.
+The before runs used the same fixture on the reviewed head `1cfef77`. For the
+error samples the fake provider returned HTTP 503 at `/changes` on two consecutive
+polls after the structural-change run. The updated run keeps the error visible
+at the next simulated 15-second poll and attempts the endpoint again at 30 seconds.
+The tracked-edit test changes the provider's revision and contents.
+
+Initial sync completed in **64.0 s**, compared with **114.1 s** at the reviewed PR head (44% less time). HTTP requests fell 18% and adapter saves fell 55%. Adapter bytes fell 44%.
+
+| Workload | Time (ms) | HTTP | Folder listings | Metadata | Media | Changes¹ | Saves | Adapter bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial sync | 114,083 → 63,987 | 11,334 → 9,243 | 538 | 9,560 → 7,467 | 1,235 | 1 → 3 | 4,780 → 2,150 | 468,097,114 → 262,719,873 |
+| Clean poll | 223 → 222 | 1 | 0 | 0 | 0 | 1 | 2 → 0 | 87 → 0 |
+| Tracked note edit | 391 → 392 | 9 | 0 | 7 | 1 | 1 | 3 → 2 | 589,274 → 589,231 |
+| Unrelated account change | 265 → 263 | 3 | 0 | 2 | 0 | 1 | 1 → 0 | 43 → 0 |
+| New nested folder and note | 13,448 → 574 | 2,705 → 23 | 539 → 2 | 2,164 → 19 | 1 | 1 | 1,081 → 5 | 175,673,678 → 946,091 |
+| First HTTP 503 | 13,259 → 17 | 2,696 → 1 | 539 → 0 | 2,156 → 0 | 0 | 1 | 1,077 → 0 | 175,253,567 → 0 |
+| Next poll at 15 seconds | 13,245 → 0 | 2,696 → 0 | 539 → 0 | 2,156 → 0 | 0 | 1 → 0 | 1,077 → 0 | 175,253,567 → 0 |
+| Retry at 30 seconds | — → 17 | — → 1 | — → 0 | — → 0 | — → 0 | — → 1 | — → 0 | — → 0 |
+| One folder with 150 notes | 3,544 → 3,575 | 1,059 → 726 | 2 | 906 → 571 | 150 | 1 → 3 | 454 → 118 | 4,267,698 → 1,115,683 |
+
+¹ Changes requests include start-page-token calls. A single number denotes the
+same observed count in both runs. A dash marks an unmeasured baseline scenario.
+
+The earlier 1.12.8 comparison recorded 128,842 ms and 6,554 HTTP requests for
+initial sync. The updated PR improves total time on this fixture, with more
+requests than 1.12.8 because it retains live transfer authorization and validates
+the entire projected path after download.
+
+At the reviewed head, the 9,560 metadata requests came from 537 nested folder
+listing and validation pairs (four reads per pair), two root reads, and 1,235
+note transfers with six reads each. Initial persistence made 4,780 saves. Folders
+saved the index and selection state, and each note saved its placeholder identity,
+hydration baseline, and selection state. Bounded sibling batches share the
+initial root lookup and the separate, fresh post-download ancestor reads.
+Each media transfer walks its own current parents after checking the target.
+The checkpoint queue groups writes that reach the same checkpoint together and
+preserves save ordering. Existing complete notes and unchanged selection state
+avoid redundant saves.
+
+These are single simulated runs. Adapter bytes count the serialized records
+written to the in-memory metric adapters. Obsidian writes the wider plugin data
+store, and actual devices and Google Drive can have different network, quota,
+storage and suspension behavior. The note-heavy case demonstrates fewer
+requests and saves with roughly the same wall time. A live iOS trial is pending.

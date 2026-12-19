@@ -1,5 +1,6 @@
 import type { PersistAdapter } from '../auth/token-store';
 import { toNfc } from '../util/nfc';
+import { batchedSave, collectVaultSaves } from '../util/batched-save';
 
 export interface MirrorEntry {
   driveId: string;
@@ -31,9 +32,7 @@ export class MirrorIndex {
     }
   }
 
-  private async persist(): Promise<void> {
-    await this.adapter.save({ entries: this.entries });
-  }
+  private persist = batchedSave(() => this.adapter.save({ entries: { ...this.entries } }), collectVaultSaves);
 
   get(path: string): MirrorEntry | undefined {
     return this.entries[toNfc(path)];

@@ -283,6 +283,65 @@ describe('startup recovery UI during real scoped discovery', () => {
     expect(card.textContent).toContain('Last request stopped while waiting for Drive');
   });
 
+  it.each(['Changes request', 'targeted listing'])('replays catch-up to a late join during a pending %s', async pending => {
+    const f = await discoveryFixture([item('NOTE', 'note.md')]);
+    f.replayable(); await f.scanner.scan();
+    await f.checkpoints.cursor.save({ changesToken: '0' });
+    const restarted = await f.restart();
+    const feedEntered = deferred(); const feedRelease = deferred();
+    const listingEntered = deferred(); const listingRelease = deferred();
+    let changes = 0;
+    let catchingUp = false;
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname === '/drive/v3/changes' && ++changes === 2) {
+        catchingUp = true;
+        feedEntered.resolve(); await feedRelease.promise;
+      } else if (catchingUp && url.pathname === '/drive/v3/files') {
+        listingEntered.resolve(); await listingRelease.promise;
+      }
+    });
+    const cancel = new CancelToken();
+    const ownerProgress = startupActivity(restarted.activity.start('Repair'), cancel);
+    const owner = restarted.scanner.manual(cancel, ownerProgress.report, ownerProgress.discovery);
+    await feedEntered.promise;
+    if (pending === 'targeted listing') {
+      const added = item('ADDED', 'added.md');
+      f.add(added); f.changes([added]);
+      feedRelease.resolve(); await listingEntered.promise;
+    }
+    const originalJob = restarted.activity.running()!;
+    const original = ui(restarted.activity).render();
+    const joinedProgress = startupActivity(restarted.activity.start('Startup sync'));
+    const joined = restarted.scanner.scan(joinedProgress.report, joinedProgress.discovery);
+    try {
+      const joiningJob = restarted.activity.running()!;
+      const display = ui(restarted.activity).render();
+      expect(joiningJob.plan).toEqual(originalJob.plan);
+      expect(joiningJob.step).toBe(originalJob.step);
+      expect(joiningJob.progressText).toBe(originalJob.progressText);
+      expect(joiningJob.request).toEqual(originalJob.request);
+      expect(display.sidebar).toBe(original.sidebar);
+      for (const text of [original.activity, original.sidebar, display.activity, display.sidebar]) {
+        expect(text).toContain('Recovery 5/6 · Save checkpoint and catch up');
+        expect(text).toContain('Check local files');
+        expect(text).not.toContain('Recovery 4/6 · Scan Drive folders');
+        expect(text).not.toContain('Next: Save checkpoint and catch up');
+      }
+      expect(display.activity).toContain(pending === 'Changes request' ? 'GET /drive/v3/changes' : 'GET /drive/v3/files');
+      expect(display.activity).toContain('Waiting for Drive response');
+      expect(restarted.activity.jobs()).toHaveLength(2); // retain the owner; no extra discovery card
+    } finally { feedRelease.resolve(); listingRelease.resolve(); await Promise.all([owner, joined]); }
+    for (const job of restarted.activity.jobs()) {
+      expect(job.plan?.phase).toBe('Recovery 6/6 · Check local files');
+      expect(job.plan?.remaining).toEqual([]);
+      expect(job.request).toBeUndefined();
+    }
+    expect(restarted.scanner.pendingIssue()).toBeUndefined();
+    expect((await f.checkpoints.cursor.load()).changesRootId).toBe('ROOT');
+    if (pending === 'targeted listing') expect(f.files.get('added.md')).toBe('downloaded note');
+  });
+
   it('shows only applicable phases for overdue saved-cursor inventory and keeps a clean relaunch lightweight', async () => {
     const f = await discoveryFixture([]);
     f.replayable(); await f.scanner.scan();

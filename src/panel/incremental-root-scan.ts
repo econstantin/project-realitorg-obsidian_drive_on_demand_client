@@ -22,6 +22,7 @@ interface ScanRun<T> {
   progress?: ScanProgress;
   recovery?: Extract<ScanProgress, { stage: 'newCursor' }>;
   inventoryProgress?: Extract<ScanProgress, { stage: 'inventory' }>;
+  checkpointProgress?: { stage: 'saveCursor' };
   observers: Set<ReportProgress>;
   discoveryObservers: Set<DiscoveryObserver>;
   discovery?: { cancel: CancelToken; reason: DiscoveryReason; progress?: DiscoveryProgress };
@@ -92,6 +93,7 @@ export class IncrementalRootScan<T extends object> {
         active.observers.add(onProgress);
         if (active.recovery) onProgress(active.recovery);
         if (active.inventoryProgress) onProgress(active.inventoryProgress);
+        if (active.checkpointProgress) onProgress(active.checkpointProgress);
         if (active.progress) onProgress(active.progress);
       }
       if (discoveryObserver && !active.discoveryObservers.has(discoveryObserver)) {
@@ -125,6 +127,9 @@ export class IncrementalRootScan<T extends object> {
         run.progress = progress;
         if (progress.stage === 'newCursor') run.recovery = progress;
         if (progress.stage === 'inventory') run.inventoryProgress = progress;
+        // Catch-up pages/items replace the latest stage, but late subscribers
+        // still need this milestone to reconstruct the current recovery phase.
+        if (progress.stage === 'saveCursor') run.checkpointProgress = { stage: 'saveCursor' };
         // Verification hooks can temporarily replace folder progress. Do not
         // replay an older folder counter over the current metadata check.
         if (run.discovery) run.discovery.progress = undefined;

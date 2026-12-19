@@ -192,6 +192,20 @@ describe('ActivityStore', () => {
     });
   });
 
+  it('retains a pending prefetched folder request when a phase clears completed diagnostics', () => {
+    const store = new ActivityStore();
+    const job = store.start('Startup sync');
+    const pending = { id: Symbol(), endpoint: 'GET /drive/v3/files', fields: 'files(id,name)', startedAt: 0 };
+    job.request({ ...pending, phase: 'waiting' });
+    job.request({ id: Symbol(), endpoint: 'GET /drive/v3/files/{fileId}', startedAt: 1, finishedAt: 2, phase: 'response', status: 200 });
+    job.request();
+    expect(store.running()?.request).toMatchObject({ id: pending.id, phase: 'waiting' });
+    job.request({ ...pending, phase: 'response', finishedAt: 10, status: 200 });
+    job.request();
+    expect(store.running()?.request).toBeUndefined();
+    expect(store.running()?.lastResponse).toMatchObject({ id: pending.id, status: 200 });
+  });
+
   it('shows the recovery phase and remaining steps together with folder counts', () => {
     setLang('en');
     const store = new ActivityStore();

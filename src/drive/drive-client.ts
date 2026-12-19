@@ -113,7 +113,7 @@ export class DriveClient {
     const url = new URL(req.url);
     const file = /^(\/(?:upload\/)?drive\/v[23]\/files)\/[^/]+$/.exec(url.pathname);
     const media = url.searchParams.get('alt') === 'media' ? '?alt=media' : '';
-    const path = file ? `${file[1]}/{fileId}${media}` : 'Google Drive API';
+    const path = file ? `${file[1]}/{fileId}${media}` : url.pathname === '/drive/v3/files' ? '/drive/v3/files' : 'Google Drive API';
     const fields = url.searchParams.get('fields');
     return { endpoint: `${req.method ?? 'GET'} ${path}`, fields: fields && /^[\w(),*/]+$/.test(fields) ? fields : undefined };
   }

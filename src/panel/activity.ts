@@ -121,8 +121,9 @@ export class ActivityStore {
       request: request => {
         if (!request && !job.request) return;
         if (!request) {
-          activeRequests.clear();
-          job.request = undefined;
+          // A phase/item update may overlap prefetched folder requests. Drop
+          // completed diagnostics, but keep requests that are still in flight.
+          job.request = [...activeRequests.values()].at(-1);
         } else if (request.phase === 'response' || request.phase === 'failed') {
           activeRequests.delete(request.id);
           if (request.phase === 'response') job.lastResponse = request;

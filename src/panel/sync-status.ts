@@ -15,6 +15,8 @@ export interface SyncStatusSnapshot {
   authNeeded: boolean;
   /** Last synchronization failure, cleared on the next success. */
   error?: string;
+  /** Only this attempt’s old Drive failure is cleared when its retry starts. */
+  errorSource?: 'driveCheck';
   conflicts: number;
 }
 
@@ -27,7 +29,7 @@ export class SyncStatusStore {
   }
 
   update(patch: Partial<SyncStatusSnapshot>): void {
-    this.s = { ...this.s, ...patch };
+    this.s = { ...this.s, ...('error' in patch ? { errorSource: undefined } : {}), ...patch };
     for (const cb of this.subs) cb();
   }
 
@@ -50,7 +52,7 @@ export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' |
     const detail = job.total > 0 ? t('band.job', { title: job.step ?? job.title, done: job.done, total: job.total })
       : job.progressText ?? job.step ?? job.title;
     const next = job.plan.remaining[0];
-    return [job.plan.phase, detail, ...(next ? [t('activity.recoveryNext', { name: next })] : [])].join('\n');
+    return [job.plan.phase, ...(job.progressText && job.step ? [job.step] : []), detail, ...(next ? [t('activity.recoveryNext', { name: next })] : [])].join('\n');
   }
   if (job.total > 0) return t('band.job', { title: job.step ?? job.title, done: job.done, total: job.total });
   if (job.step && job.progressText) return `${job.step}\n${job.progressText}`;

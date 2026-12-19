@@ -1,4 +1,4 @@
-import { assertUniqueDrivePaths, isFolder, localName, type DriveClient, type DriveMeta, type DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, isFolder, localName, type DriveClient, type DriveMeta, type DriveNode, type ReportDriveRead } from '../drive/drive-client';
 import { isIgnored } from '../mirror/tree-mirror';
 import type { VaultOps } from '../mirror/tree-mirror';
 import { CancelToken, CancelledError } from '../util/cancel-token';
@@ -24,6 +24,7 @@ export interface DiscoveryProgress {
 }
 
 export interface DiscoveryObserver {
+  onRequest?: ReportDriveRead;
   onStart?: (cancel: CancelToken, reason: RootSyncReason) => void;
   onProgress?: (progress: DiscoveryProgress) => void;
   onFinish?: (error: unknown, progress: DiscoveryProgress) => void;
@@ -31,7 +32,7 @@ export interface DiscoveryObserver {
 
 export interface FolderRootSyncOptions extends DiscoveryObserver {
   root: () => WorkingRoot | null;
-  drive: Pick<DriveClient, 'children' | 'verifySyncTarget'>;
+  drive: Pick<DriveClient, 'children' | 'verifySyncTarget'> & Partial<Pick<DriveClient, 'withRequestProgress'>>;
   engine: Pick<SyncEngine, 'syncRootChildrenAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically' | 'discoveryIdentities' | 'preserveFullAncestors'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
@@ -134,6 +135,7 @@ export class FolderRootSync {
     const { root, reason, callers, options } = request;
     const { targets } = options;
     const observer = options.observer ?? this.options;
+    const drive = observer.onRequest ? this.options.drive.withRequestProgress?.(observer.onRequest) ?? this.options.drive : this.options.drive;
     const current = () => this.options.root() === root && this.options.root()?.id === root.id;
     const token = new class extends CancelToken {
       override throwIfCancelled(): void {
@@ -169,7 +171,7 @@ export class FolderRootSync {
       while (!stopping && !token.isCancelled && current() && ![...callers].some(c => c.isCancelled)
         && running.size < listingConcurrency && nextListing < directories.length && nextListing < consumed + 4) {
         const directory = directories[nextListing++];
-        const listing = this.options.drive.children(directory.id).then(
+        const listing = drive.children(directory.id).then(
           children => ({ ok: true as const, children }), (error: unknown) => ({ ok: false as const, error }),
         );
         listings.set(directory, listing);
@@ -209,7 +211,7 @@ export class FolderRootSync {
           if (!listing.ok) throw listing.error;
           // A prefetched listing does not authorize later local mutations after
           // its folder has moved or been renamed.
-          await this.options.drive.verifySyncTarget(directory.id, {
+          await drive.verifySyncTarget(directory.id, {
             folder: true, parentId: directory.parent?.id,
             name: directory.parent ? directory.node?.name : undefined, path: directory.path,
           });

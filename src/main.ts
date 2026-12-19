@@ -285,9 +285,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
     };
     statusStore.update({ online });
     // Sync failure: shown in the panel banner, not as a floating notification.
-    const reportFailure = (err: unknown, showNetworkError = false) => {
+    const reportFailure = (err: unknown, showNetworkError = false, errorSource?: 'driveCheck') => {
       if (String(err).includes('NEED_INTERACTIVE_AUTH') || err instanceof DriveChangesError && err.status === 401) statusStore.update({ authNeeded: true });
-      else if (showNetworkError || !isNetworkError(err)) statusStore.update({ error: errorText(err) });
+      else if (showNetworkError || !isNetworkError(err)) statusStore.update({ error: errorText(err), errorSource });
     };
     renderStatus();
     // sync in progress → takes priority (spinner); otherwise online/offline
@@ -398,6 +398,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScan: () => {
         // Backoff may have ended while the scheduler was handling local work.
         startStartupJob();
+        if (!incrementalScan.isBackingOff() && statusStore.get().errorSource === 'driveCheck') {
+          statusStore.update({ error: undefined });
+        }
         const job = startupJob;
         if (!job) return incrementalScan.scan();
         job.step(t('activity.startupDrive'));
@@ -425,7 +428,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
           statusStore.update({ checkingDrive: false, lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending });
         } else {
           if (err !== undefined) reportFailure(err, true);
-          if (issue !== undefined) reportFailure(issue, true);
+          if (issue !== undefined) reportFailure(issue, true, 'driveCheck');
           statusStore.update({ checkingDrive: false, pending });
         }
       },
@@ -519,7 +522,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
     });
     await create.load();
     let discoveryJob: JobHandle | undefined;
-    let waitingDiscoveryJob: JobHandle | undefined;
     const rootSync = new FolderRootSync({
       root: () => changingRoot ? null : workingRoot.get(), drive: this.drive, engine, create, vault: vaultOps,
       onStart: (cancel, reason) => {
@@ -528,7 +530,6 @@ export default class GoogleDriveFodPlugin extends Plugin {
       onProgress: progress => {
         const text = `${t('activity.discoveryFound', { folders: progress.foldersFound, files: progress.filesFound })}\n${t('activity.discoveryScanned', { foldersDone: progress.foldersListed, foldersFound: progress.foldersFound, filesChecked: progress.filesProcessed })}`;
         discoveryJob?.progress(progress.filesProcessed, 0, progress.current, text);
-        waitingDiscoveryJob?.progress(progress.filesProcessed, 0, progress.current, text);
       },
       onFinish: (error, progress) => {
         if (error === undefined) discoveryJob?.finish(t('activity.discoveryDone', { folders: progress.foldersListed, files: progress.filesProcessed }));
@@ -757,12 +758,14 @@ export default class GoogleDriveFodPlugin extends Plugin {
           onIssue: (path, reason) => job.issue(path, reason),
         }));
         const allFailed: string[] = [];
-        waitingDiscoveryJob = job;
         job.progress(0, 0, undefined, t('activity.discoveryWaiting'));
-        try { await resumable(() => incrementalScan.manual(cancel)); } catch (error) {
+        try { await resumable(() => {
+          const progress = startupActivity(job, cancel);
+          return incrementalScan.manual(cancel, progress.report, progress.discovery);
+        }); } catch (error) {
           if (isCancelledError(error) || isNetworkError(error)) throw error;
           allFailed.push(workingRoot.get()?.name ?? 'folder'); job.issue(allFailed[0], errorText(error));
-        } finally { waitingDiscoveryJob = undefined; }
+        }
         cancel.throwIfCancelled();
         delete this.data.get().checkProgress; // complete: the next check starts from scratch
         await this.data.persist();

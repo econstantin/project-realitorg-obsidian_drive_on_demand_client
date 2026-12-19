@@ -100,7 +100,7 @@ export class DriveTreeView extends ItemView {
     const awaiting = src.activity.awaiting();
     let line = statusLine(snap, Date.now());
     if (this.signedOut) line = { tone: 'warn', text: t('band.signedOut') };
-    else if (snap.online && running && !snap.authNeeded && (line.tone !== 'error' || running.plan)) {
+    else if (snap.online && running && !snap.authNeeded && line.tone !== 'error') {
       line = running.paused
         ? { tone: 'warn', text: t('band.paused', { title: running.title }) }
         : { tone: 'busy', text: runningJobStatusText(running) };
@@ -109,7 +109,8 @@ export class DriveTreeView extends ItemView {
     }
     const recovery = running?.plan && line.tone === 'busy';
     const discoveryLines = line.tone === 'busy' && line.text.includes('\n')
-      ? line.text.split('\n') : undefined;
+      ? line.text.split('\n') : line.tone === 'error' && running?.plan && snap.online && !snap.authNeeded
+        ? [line.text, ...runningJobStatusText(running).split('\n')] : undefined;
     let parts = this.bandParts;
     if (parts?.root !== el) {
       el.empty();

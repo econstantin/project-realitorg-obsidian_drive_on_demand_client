@@ -212,7 +212,7 @@ describe('sync status after a restart', () => {
     const sweepLocal = vi.spyOn(FolderRootSync.prototype, 'sweepLocal').mockReturnValueOnce(sweep);
     const { activity } = await startPlugin();
 
-    expect(listChanges.mock.calls).toEqual([['fixture-cursor'], ['fixture-next-page']]);
+    expect(listChanges.mock.calls.map(([token]) => token)).toEqual(['fixture-cursor', 'fixture-next-page']);
     expect(sweepLocal).not.toHaveBeenCalled();
     expect(activity.running()?.step).toBe('Reading Drive change feed · page 2');
 
@@ -224,6 +224,45 @@ describe('sync status after a restart', () => {
     finishSweep();
     await vi.advanceTimersByTimeAsync(0);
     expect(activity.running()).toBeUndefined();
+  });
+
+  it('renders completed recovery checks and a determinate bar in the sidebar', async () => {
+    let finishCheck!: () => void;
+    const waiting = new Promise<void>(resolve => { finishCheck = resolve; });
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementationOnce(async ({ onProgress }) => {
+      onProgress?.({ stage: 'newCursor', reason: 'rejected' });
+      onProgress?.({
+        stage: 'reconcileTracked', done: 147, total: 428, current: 'notes/current.md',
+        available: 140, unavailable: 7, deferred: 0,
+      });
+      onProgress?.({
+        stage: 'request',
+        request: { phase: 'waiting', endpoint: 'GET /drive/v3/files/{fileId}', startedAt: performance.now() },
+      });
+      await waiting;
+    });
+    const { activity, view } = await startPlugin();
+    const fill = { setCssProps: vi.fn() };
+    const bar = { createDiv: () => fill };
+    const actions = { createEl: () => ({ createSpan: vi.fn() }) };
+    const band = {
+      empty: vi.fn(), setAttr: vi.fn(), createSpan: vi.fn(),
+      createDiv: ({ cls }: { cls: string }) => cls === 'gdrive-fod-band-bar' ? bar : actions,
+    };
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+
+    expect(band.createSpan).toHaveBeenCalledWith({
+      cls: 'gdrive-fod-band-text', text: 'Checking Drive metadata · 147/428',
+    });
+    expect(fill.setCssProps).toHaveBeenCalledWith({ '--dod-progress': '34%' });
+    expect(activity.running()).toMatchObject({
+      current: 'notes/current.md', context: 'Drive rejected the saved change cursor.',
+      details: 'Available: 140 · Trashed or unavailable: 7 · Deferred: 0',
+      request: { phase: 'waiting', endpoint: 'GET /drive/v3/files/{fileId}' },
+    });
+    finishCheck();
+    await vi.advanceTimersByTimeAsync(0);
   });
 
   it('reports changes left in the outbox after a successful startup Drive check', async () => {

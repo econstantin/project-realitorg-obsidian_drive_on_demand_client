@@ -11,6 +11,7 @@ export class ActivityModal extends Modal {
    *  the scroll on a phone. */
   private live = new Map<number, { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }>();
   private elapsed = new Map<number, HTMLElement>();
+  private diagnostics = new Map<number, HTMLElement>();
   private clock?: number;
   private shape = '';
   private frame = 0;
@@ -22,11 +23,13 @@ export class ActivityModal extends Modal {
   onOpen(): void {
     this.modalEl.addClass('dod-activity-modal');
     this.titleEl.setText(t('activity.title'));
-    this.unsubscribe = this.store.subscribe(() => this.schedule());
+    this.unsubscribe = this.store.subscribe(() => this.schedule(), true);
     this.render();
     this.clock = window.setInterval(() => {
       for (const job of this.store.jobs()) {
-        if (job.state === 'running') this.renderElapsed(job);
+        if (job.state !== 'running') continue;
+        this.renderElapsed(job);
+        if (job.request && job.request.phase !== 'response') this.renderDiagnostics(job);
       }
     }, 1000);
   }
@@ -37,6 +40,7 @@ export class ActivityModal extends Modal {
     this.frame = 0;
     window.clearInterval(this.clock);
     this.elapsed.clear();
+    this.diagnostics.clear();
     this.contentEl.empty();
   }
 
@@ -63,6 +67,7 @@ export class ActivityModal extends Modal {
       const live = this.live.get(job.id);
       if (!live) continue;
       this.fillProgress(live, job);
+      this.renderDiagnostics(job);
     }
   }
 
@@ -73,8 +78,10 @@ export class ActivityModal extends Modal {
   private fillProgress(live: { fill: HTMLElement; bar: HTMLElement; count: HTMLElement; current: HTMLElement }, job: Job): void {
     live.fill.setCssProps({ '--dod-progress': job.total > 0 ? `${Math.round((job.done / job.total) * 100)}%` : '30%' });
     live.bar.toggleClass('is-indeterminate', job.total === 0);
-    live.count.setText(job.step ?? job.progressText ?? (job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : t('activity.preparing')));
-    live.current.setText(job.paused ? '' : job.current ? (job.current.split('/').pop() ?? job.current) : '');
+    const count = job.total > 0 ? t('activity.count', { done: job.done, total: job.total }) : undefined;
+    live.count.setText(job.step && count ? `${job.step} · ${count}`
+      : job.step ?? job.progressText ?? count ?? t('activity.preparing'));
+    live.current.setText(job.paused || job.step ? '' : job.current?.split('/').pop() ?? '');
   }
 
   private render(): void {
@@ -82,6 +89,7 @@ export class ActivityModal extends Modal {
     el.empty();
     this.live.clear();
     this.elapsed.clear();
+    this.diagnostics.clear();
     const jobs = this.store.jobs();
     this.shape = this.shapeOf(jobs);
     if (jobs.length === 0) el.createDiv({ text: t('activity.empty'), cls: 'dod-activity-empty' });
@@ -97,9 +105,36 @@ export class ActivityModal extends Modal {
   }
 
   private renderElapsed(job: Job): void {
-    const seconds = Math.max(0, Math.floor(((job.finishedAt ?? performance.now()) - job.startedAt) / 1000));
-    const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    this.elapsed.get(job.id)?.setText(t('activity.elapsed', { duration }));
+    this.elapsed.get(job.id)?.setText(t('activity.elapsed', { duration: this.duration(job.startedAt, job.finishedAt) }));
+  }
+
+  private duration(start: number, end = performance.now()): string {
+    const seconds = Math.max(0, Math.floor((end - start) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+
+  private renderDiagnostics(job: Job): void {
+    const el = this.diagnostics.get(job.id);
+    if (!el) return;
+    const lines: string[] = [];
+    if (job.context) lines.push(job.context);
+    if (job.step && job.current) {
+      lines.push(t(job.state === 'running' ? 'activity.currentItem' : 'activity.lastItem', { path: job.current }));
+    }
+    if (job.details) lines.push(job.details);
+    const request = job.request;
+    if (request) {
+      const duration = this.duration(request.startedAt, request.phase === 'response' ? request.finishedAt : job.finishedAt);
+      lines.push(request.endpoint);
+      if (request.fields) lines.push(t('activity.requestFields', { fields: request.fields }));
+      lines.push(request.phase === 'response' ? t('activity.requestResponse', { status: request.status, duration })
+        : t(job.state === 'running' ? `activity.request.${request.phase}` : `activity.lastRequest.${request.phase}`, { duration }));
+      if (request.phase !== 'response' && job.lastResponse) {
+        const { status, startedAt, finishedAt } = job.lastResponse;
+        lines.push(t('activity.previousResponse', { status, duration: this.duration(startedAt, finishedAt) }));
+      }
+    }
+    el.setText(lines.join('\n'));
   }
 
   private renderJob(card: HTMLElement, job: Job): void {
@@ -135,6 +170,14 @@ export class ActivityModal extends Modal {
       const detail = job.step ? t('activity.lastStep', { step: job.step })
         : job.progressText ? t('activity.lastProgress', { progress: job.progressText }) : undefined;
       if (detail) card.createDiv({ text: detail, cls: 'dod-job-summary' });
+      if (job.step && job.total > 0) {
+        card.createDiv({ text: t('activity.count', { done: job.done, total: job.total }), cls: 'dod-job-summary' });
+      }
+    }
+
+    if (job.state === 'running' || job.context || job.details || job.request) {
+      this.diagnostics.set(job.id, card.createDiv({ cls: 'dod-job-diagnostics' }));
+      this.renderDiagnostics(job);
     }
 
     if (job.action) {

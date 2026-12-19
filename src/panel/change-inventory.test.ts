@@ -87,6 +87,49 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(listed(f.requests)).toEqual(['ROOT']);
   });
 
+  it('reports completed metadata reads and the current request during cursor recovery', async () => {
+    const f = await discoveryFixture([item('folder-one', 'one', 'ROOT', true), item('folder-two', 'two', 'ROOT', true)]);
+    f.replayable();
+    await f.scanner.scan();
+    f.rejectToken('0');
+    f.changes([]);
+    const reached = deferred();
+    const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/folder-two') && url.searchParams.get('fields') === 'trashed,parents,name,mimeType') {
+        reached.resolve();
+        await release.promise;
+      }
+    });
+
+    const restarted = await f.restart();
+    const report = vi.fn();
+    const scan = restarted.scanner.scan(report);
+    await reached.promise;
+    try {
+      expect(report).toHaveBeenCalledWith(expect.objectContaining({
+        stage: 'reconcileTracked', done: 1, total: 2, current: 'two', available: 1, unavailable: 0,
+      }));
+      expect(report.mock.lastCall?.[0]).toMatchObject({
+        stage: 'request', request: {
+          endpoint: 'GET /drive/v3/files/{fileId}', fields: 'trashed,parents,name,mimeType', phase: 'waiting',
+        },
+      });
+      expect((await f.checkpoints.cursor.load()).changesToken).toBe('0');
+    } finally {
+      release.resolve();
+      await scan;
+    }
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'reconcileTracked', done: 2, total: 2, available: 2, unavailable: 0,
+    }));
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'applyChanges', done: 2, total: 2,
+    }));
+    expect(report).toHaveBeenLastCalledWith({ stage: 'localSweep', done: 2 });
+  });
+
   it('keeps the saved cursor across a failed recovery and replays a creation after its parent was listed', async () => {
     const changed = item('EDIT', 'edit.md');
     const gone = item('GONE', 'gone.md');

@@ -7,6 +7,18 @@ const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
+interface DriveReadDetails {
+  endpoint: string;
+  fields?: string;
+}
+
+export type DriveReadProgress = DriveReadDetails & { startedAt: number } & (
+  | { phase: 'authorizing' | 'waiting' }
+  | { phase: 'response'; status: number; finishedAt: number }
+);
+
+type ReportDriveRead = (progress: DriveReadProgress) => void;
+
 export interface DriveMeta {
   id: string;
   name: string;
@@ -87,11 +99,18 @@ export class DriveClient {
     options?: DriveClientOptions,
   ) { this.scope = options ? new FolderScope(options.syncRoot, options.scopeIdentity) : undefined; }
 
-  private async request(req: HttpRequest, guard?: FolderGuard) {
+  private async request(req: HttpRequest, guard?: FolderGuard,
+    diagnostics?: { details: DriveReadDetails; report: ReportDriveRead }) {
+    if (diagnostics) diagnostics.report({ ...diagnostics.details, phase: 'authorizing', startedAt: performance.now() });
     const accessToken = await this.token();
     guard?.assertCurrent();
+    const startedAt = diagnostics ? performance.now() : 0;
+    if (diagnostics) diagnostics.report({ ...diagnostics.details, phase: 'waiting', startedAt });
     const response = await this.http({ ...req, headers: { Authorization: `Bearer ${accessToken}`, ...req.headers } });
     guard?.assertCurrent();
+    if (diagnostics) {
+      diagnostics.report({ ...diagnostics.details, phase: 'response', startedAt, finishedAt: performance.now(), status: response.status });
+    }
     return response;
   }
 
@@ -235,8 +254,9 @@ export class DriveClient {
     return res.json<{ id: string }>().id;
   }
 
-  async getStartPageToken(): Promise<string> {
-    const res = await this.request({ url: `${API}/changes/startPageToken` });
+  async getStartPageToken(report?: ReportDriveRead): Promise<string> {
+    const res = await this.request({ url: `${API}/changes/startPageToken` }, undefined,
+      report && { report, details: { endpoint: 'GET /drive/v3/changes/startPageToken' } });
     if (res.status !== 200) throw new DriveChangesError(res.status);
     const token = res.json<{ startPageToken?: string }>().startPageToken;
     if (typeof token !== 'string' || !token) throw new Error('Drive omitted its start page token');
@@ -248,7 +268,7 @@ export class DriveClient {
    *  token to keep. Each change carries fileId + (if not removed) the name and
    *  current parents of the file, allowing detection of renames/moves.
    *  Account-wide metadata only; callers must filter to the working folder. */
-  async listChanges(pageToken: string): Promise<{
+  async listChanges(pageToken: string, report?: ReportDriveRead): Promise<{
     changes: { fileId: string; removed: boolean; name?: string; parents?: string[]; mimeType?: string }[];
     newStartPageToken?: string;
     nextPageToken?: string;
@@ -257,7 +277,8 @@ export class DriveClient {
     const url =
       `${API}/changes?pageToken=${encodeURIComponent(pageToken)}` +
       `&pageSize=200&fields=${encodeURIComponent(fields)}`;
-    const res = await this.request({ url });
+    const res = await this.request({ url }, undefined,
+      report && { report, details: { endpoint: 'GET /drive/v3/changes', fields } });
     if (res.status !== 200) {
       let invalidCursor = res.status === 410;
       if (res.status === 400) {
@@ -462,8 +483,10 @@ export class DriveClient {
 
   /** Current state of an item: absent (permanently deleted or inaccessible), in the
    *  trash, or present with its parents. */
-  async fileStatus(fileId: string): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string; mimeType?: string }> {
-    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=trashed,parents,name,mimeType` });
+  async fileStatus(fileId: string, report?: ReportDriveRead): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string; mimeType?: string }> {
+    const fields = 'trashed,parents,name,mimeType';
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=${fields}` }, undefined,
+      report && { report, details: { endpoint: 'GET /drive/v3/files/{fileId}', fields } });
     if (res.status === 404) return { gone: true };
     if (res.status !== 200) throw new Error(`Drive fileStatus ${res.status}: ${res.text}`);
     const j = res.json<{ trashed?: boolean; parents?: string[]; name?: string; mimeType?: string }>();

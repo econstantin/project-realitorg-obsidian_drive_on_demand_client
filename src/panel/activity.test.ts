@@ -117,6 +117,43 @@ describe('ActivityStore', () => {
     });
   });
 
+  it('shows the active metadata request, previous HTTP result, and time spent waiting', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    setLang('en');
+    try {
+      const store = new ActivityStore();
+      const job = store.start('Startup sync');
+      const diagnostics = { setText: vi.fn() };
+      const card = {
+        createDiv: ({ cls }: { cls: string }) => cls === 'dod-job-diagnostics' ? diagnostics : card,
+        createSpan: () => card, setText: vi.fn(), setCssProps: vi.fn(), toggleClass: vi.fn(),
+      };
+      const modal = new ActivityModal({} as never, store, vi.fn());
+      const endpoint = 'GET /drive/v3/files/{fileId}';
+      job.step('Checking Drive metadata', { done: 147, total: 428, current: 'notes/current.md' });
+      job.request({ endpoint, phase: 'response', status: 200, startedAt: 0, finishedAt: 1000 });
+      await vi.advanceTimersByTimeAsync(1000);
+      job.request({ endpoint, phase: 'waiting', fields: 'trashed,parents,name,mimeType', startedAt: performance.now() });
+      await vi.advanceTimersByTimeAsync(8000);
+      modal['renderJob'](card as never, store.running()!);
+
+      expect(diagnostics.setText).toHaveBeenLastCalledWith([
+        'Current item: notes/current.md', endpoint, 'Requested fields: trashed,parents,name,mimeType',
+        'Waiting for Drive response · 0:08', 'Last response: HTTP 200 after 0:01',
+      ].join('\n'));
+
+      job.fail('Drive request timed out');
+      await vi.advanceTimersByTimeAsync(2000);
+      modal['renderJob'](card as never, store.jobs()[0]);
+      expect(diagnostics.setText).toHaveBeenLastCalledWith([
+        'Last item: notes/current.md', endpoint, 'Requested fields: trashed,parents,name,mimeType',
+        'Last request stopped while waiting for Drive · 0:08', 'Last response: HTTP 200 after 0:01',
+      ].join('\n'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps only the last 6 finished jobs, never drops a running one', () => {
     const store = new ActivityStore();
     const running = store.start('long');

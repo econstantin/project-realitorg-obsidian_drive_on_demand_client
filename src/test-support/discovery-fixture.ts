@@ -121,7 +121,7 @@ export async function discoveryFixture(items: DriveMeta[]) {
     await remote.load();
     const scanner = new IncrementalRootScan({
       root: () => root, verifiedAt: remote.verifiedInventoryAt(), changes: context => remote.scan(context),
-      discover: (reason, token, options) => sync.sync(token, reason, options), sweepLocal: valid => sync.sweepLocal(valid), now: () => now,
+      discover: (reason, token, options) => sync.sync(token, reason, options), sweepLocal: (valid, onItem) => sync.sweepLocal(valid, onItem), now: () => now,
     });
     return { sync, remote, scanner, progress, activity, state, index, engine };
   };

@@ -46,6 +46,13 @@ describe('SyncStatusStore', () => {
 });
 
 describe('running job banner', () => {
+  it('shows the actual recovery step and completed item count in the sidebar', () => {
+    setLang('en');
+    expect(runningJobStatusText({
+      title: 'Startup sync', step: 'Checking Drive metadata', done: 147, total: 428,
+    })).toBe('Checking Drive metadata · 147/428');
+  });
+
   it('shows discovery status, folders and files on three lines', () => {
     setLang('en');
     const progressText = `${t('activity.discoveryFound', { folders: 184, files: 1245 })}\n${t('activity.discoveryScanned', { foldersDone: 41, foldersFound: 184, filesChecked: 300 })}`;

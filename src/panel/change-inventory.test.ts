@@ -3,6 +3,7 @@ import { discoveryFixture, item } from '../test-support/discovery-fixture';
 import { CancelToken } from '../util/cancel-token';
 import { hashContent } from '../util/content-hash';
 import { NetworkError } from '../util/network-error';
+import { SyncScheduler } from './sync-scheduler';
 
 const listed = (requests: { url: string }[]) => requests.flatMap(request => {
   const url = new URL(request.url);
@@ -15,6 +16,77 @@ const deferred = () => {
 };
 
 describe('change feed through scoped discovery and durable storage', () => {
+  it('recovers pending local work and polls the saved cursor without listing folders after a restart', async () => {
+    const f = await discoveryFixture([item('DIR', 'dir', 'ROOT', true), item('NOTE', 'note.md', 'DIR')]);
+    f.replayable();
+    f.changes([]);
+    await f.scanner.scan();
+    f.time(60_000);
+    f.requests.length = 0;
+    const restarted = await f.restart();
+    const push = { flushPending: vi.fn(async () => {}), pushDirty: vi.fn(async () => {}) };
+    const flushDeletes = vi.fn(async () => {});
+    const scheduler = new SyncScheduler({
+      push, flushDeletes, pull: { refreshFile: async () => {} },
+      getOpenPaths: () => [], isSynced: () => false, isOnline: () => true,
+      fullScan: () => restarted.scanner.scan(),
+    });
+    f.before(async () => {
+      expect(flushDeletes).toHaveBeenCalledOnce();
+      expect(push.flushPending).toHaveBeenCalledOnce();
+      expect(push.pushDirty).toHaveBeenCalledOnce();
+    });
+    await scheduler.tick();
+    expect(restarted.scanner.pendingIssue()).toBeUndefined();
+    expect(f.reasons).toEqual(['startup']);
+    expect(f.requests.map(request => {
+      const url = new URL(request.url);
+      return [url.pathname, url.searchParams.get('pageToken')];
+    })).toEqual([['/drive/v3/changes', '1']]);
+  });
+
+  it('uses the saved cursor and scans only the changed subtree after a restart', async () => {
+    const f = await discoveryFixture([item('DIR', 'dir', 'ROOT', true), item('OTHERDIR', 'other', 'ROOT', true)]);
+    f.replayable();
+    await f.scanner.scan();
+    const added = item('NOTE', 'note.md', 'DIR');
+    f.add(added);
+    f.changes([added]);
+    f.time(120_000);
+    f.requests.length = 0;
+    const restarted = await f.restart();
+    await restarted.scanner.scan();
+    expect(f.reasons).toEqual(['startup', 'driveChanged']);
+    expect(listed(f.requests)).toEqual(['DIR']);
+    expect(f.files.get('dir/note.md')).toBe('downloaded note');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '1', inventoryVerifiedAt: 0 });
+  });
+
+  it('rebuilds the inventory if the saved cursor has no verification timestamp', async () => {
+    const f = await discoveryFixture([item('NOTE', 'note.md')]);
+    f.replayable();
+    await f.scanner.scan();
+    await f.checkpoints.cursor.save({ changesToken: '0', changesRootId: 'ROOT' });
+    f.time(60_000);
+    f.requests.length = 0;
+    const upgraded = await f.restart();
+    await upgraded.scanner.scan();
+    expect(listed(f.requests)).toEqual(['ROOT']);
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '0', inventoryVerifiedAt: 60_000 });
+  });
+
+  it('can restart safely if working-folder cleanup starts before a new root is saved', async () => {
+    const f = await discoveryFixture([item('NOTE', 'note.md')]);
+    f.replayable();
+    await f.scanner.scan();
+    await f.remote.invalidateInventory();
+    expect((await f.checkpoints.cursor.load()).inventoryVerifiedAt).toBeUndefined();
+    const restarted = await f.restart();
+    f.requests.length = 0;
+    await restarted.scanner.scan();
+    expect(listed(f.requests)).toEqual(['ROOT']);
+  });
+
   it('keeps the saved cursor across a failed recovery and replays a creation after its parent was listed', async () => {
     const changed = item('EDIT', 'edit.md');
     const gone = item('GONE', 'gone.md');
@@ -84,7 +156,9 @@ describe('change feed through scoped discovery and durable storage', () => {
     });
     await expect(f.scanner.scan()).rejects.toThrow('before replay');
     expect(f.files.has('late.md')).toBe(false);
-    expect((await f.checkpoints.cursor.load()).changesToken).toBe('1');
+    const checkpoint = await f.checkpoints.cursor.load();
+    expect(checkpoint.changesToken).toBe('1');
+    expect(checkpoint.inventoryVerifiedAt).toBeUndefined();
 
     f.before(async () => {});
     const restarted = await f.restart();
@@ -452,13 +526,14 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(restarted.index.get('note.md')).toMatchObject({ driveId: 'NOTE', hydrated: true, syncedHash: hashContent('downloaded note') });
   });
 
-  it('repairs a missed in-root rename before completing hourly verification', async () => {
+  it('repairs a missed rename when hourly verification is due across a restart', async () => {
     const note = item('ID', 'before.md');
     const f = await discoveryFixture([note]);
     f.replayable(); await f.scanner.scan();
     note.name = 'after.md'; // no Changes event
     f.time(3_600_000);
-    await f.scanner.scan();
+    const restarted = await f.restart();
+    await restarted.scanner.scan();
     expect(f.reasons).toEqual(['startup', 'scheduled']);
     expect(f.files.has('before.md')).toBe(false);
     expect(f.files.get('after.md')).toBe('downloaded note');

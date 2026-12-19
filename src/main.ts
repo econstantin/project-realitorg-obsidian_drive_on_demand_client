@@ -214,7 +214,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
             await scheduler.whenIdle(); await remoteSync.whenIdle();
             await rootSync.whenIdle(); await create.whenIdle(); await engine.whenIdle();
             if (create.pendingRenameCount()) throw new Error(t('picker.pendingRenames'));
-            await deleteRelay.flush(); await engine.unsyncAll();
+            await deleteRelay.flush();
+            await remoteSync.invalidateInventory();
+            await engine.unsyncAll();
           },
         });
         if (!changed) return;
@@ -375,6 +377,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
 
     const incrementalScan = new IncrementalRootScan({
       root: () => changingRoot ? null : workingRoot.get(),
+      verifiedAt: remoteSync.verifiedInventoryAt(),
       changes: context => remoteSync.scan(context),
       discover: (reason, cancel, options) => rootSync.sync(cancel, reason, options),
       sweepLocal: valid => rootSync.sweepLocal(valid),

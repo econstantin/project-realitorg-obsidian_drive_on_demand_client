@@ -32,9 +32,18 @@ export class IncrementalRootScan<T extends object> {
     changes: (context: RemoteScanContext) => Promise<void>;
     discover: (reason: DiscoveryReason, token: CancelToken, options: DiscoveryOptions) => Promise<void>;
     sweepLocal: (valid: () => boolean) => Promise<void>;
+    /** Last completed inventory for the initial root, restored with its cursor. */
+    verifiedAt?: number;
     now?: () => number;
     reconcileMs?: number;
-  }) { this.initialRoot = options.root(); }
+  }) {
+    this.initialRoot = options.root();
+    if (this.initialRoot && options.verifiedAt !== undefined) {
+      this.lastRoot = this.initialRoot;
+      this.verified = this.initialRoot;
+      this.verifiedAt = options.verifiedAt;
+    }
+  }
 
   pendingIssue(): Error | undefined { return this.failure?.error; }
 

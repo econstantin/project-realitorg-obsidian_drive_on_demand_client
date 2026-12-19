@@ -57,6 +57,72 @@ describe('PullManager binding safety', () => {
 });
 
 describe('PullManager.refreshFile', () => {
+  it.each([
+    { name: 'matching revision', hint: { fileId: 'D', headRevisionId: 'r1' }, reads: 0 },
+    { name: 'matching checksum and revision', hint: { fileId: 'D', headRevisionId: 'r1', md5Checksum: 'base' }, reads: 0 },
+    { name: 'changed revision with matching checksum', hint: { fileId: 'D', headRevisionId: 'r2', md5Checksum: 'base' }, reads: 1 },
+    { name: 'missing revision', hint: { fileId: 'D', md5Checksum: 'base' }, reads: 1 },
+    { name: 'contradictory checksum', hint: { fileId: 'D', headRevisionId: 'r1', md5Checksum: 'other' }, reads: 1 },
+    { name: 'different file identity', hint: { fileId: 'OTHER', headRevisionId: 'r1' }, reads: 1 },
+    { name: 'missing baseline', hint: { fileId: 'D', headRevisionId: 'r1' }, entry: { headRevisionId: undefined }, reads: 1 },
+    { name: 'unfinished hydration', hint: { fileId: 'D', headRevisionId: 'r1' }, entry: { hydrated: false }, reads: 1 },
+  ])('uses feed content markers conservatively for $name', async ({ hint, entry, reads }) => {
+    const index = new MirrorIndex(ad()); await index.load();
+    const baseline = ENTRY({ headRevisionId: 'r1', md5Checksum: 'base', syncedHash: hashContent('base'), ...entry });
+    await index.set('n.md', baseline);
+    const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced('n.md', true);
+    const { vault, writes } = vaultObj('unsent local edit');
+    const drive = driveObj();
+    const revision = vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: baseline.headRevisionId });
+    const download = vi.spyOn(drive, 'readText');
+    expect(await new PullManager({ index, state, vault, drive }).refreshFile('n.md', undefined, hint)).toBe('up-to-date');
+    expect(revision).toHaveBeenCalledTimes(reads);
+    expect(download).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    expect(index.get('n.md')).toEqual(baseline);
+  });
+
+  it('rechecks a feed hint against the baseline after waiting for a local push', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('n.md', ENTRY({ headRevisionId: 'r1', syncedHash: hashContent('base') }));
+    const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced('n.md', true);
+    const locks = new PathLocks();
+    let release!: () => void;
+    const push = locks.run('n.md', async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      await index.setRevision('n.md', 'r2');
+    });
+    const drive = driveObj();
+    const revision = vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r3' });
+    vi.spyOn(drive, 'readText').mockResolvedValue('latest remote');
+    const { vault, writes } = vaultObj('base');
+    const pull = new PullManager({ index, state, vault, drive, locks }).refreshFile('n.md', undefined, { fileId: 'D', headRevisionId: 'r1' });
+    await Promise.resolve();
+    expect(revision).not.toHaveBeenCalled();
+    release(); await push;
+    expect(await pull).toBe('pulled');
+    expect(revision).toHaveBeenCalledOnce();
+    expect(writes).toEqual([{ path: 'n.md', content: 'latest remote' }]);
+    expect(index.get('n.md')).toMatchObject({ headRevisionId: 'r3', syncedHash: hashContent('latest remote') });
+  });
+
+  it('verifies a changed binary revision with identical content before updating its baseline', async () => {
+    const index = new MirrorIndex(ad()); await index.load();
+    await index.set('img.png', ENTRY({ mimeType: 'image/png', headRevisionId: 'r1', md5Checksum: 'same-content' }));
+    const state = new SelectiveSyncState(ad()); await state.load(); await state.setFileSynced('img.png', true);
+    const drive = driveObj();
+    const revision = vi.spyOn(drive, 'getRevision').mockResolvedValue({ headRevisionId: 'r3', md5Checksum: 'same-content' });
+    const download = vi.spyOn(drive, 'readBinary');
+    const { vault } = vaultObj('');
+    const write = vi.spyOn(vault, 'writeBinary');
+    const pull = new PullManager({ index, state, vault, drive });
+    expect(await pull.refreshFile('img.png', undefined, { fileId: 'D', headRevisionId: 'r2', md5Checksum: 'same-content' })).toBe('up-to-date');
+    expect(revision).toHaveBeenCalledOnce();
+    expect(download).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(index.get('img.png')).toMatchObject({ headRevisionId: 'r3', md5Checksum: 'same-content' });
+  });
+
   it.each([false, true])('preserves edits made during a remote download (binary=%s)', async (binary) => {
     const path = binary ? 'img.png' : 'n.md';
     const bin = (s: string) => new TextEncoder().encode(s).buffer;

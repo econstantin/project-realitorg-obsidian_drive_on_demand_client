@@ -298,11 +298,19 @@ export class DriveClient {
    *  current parents of the file, allowing detection of renames/moves.
    *  Account-wide metadata only; callers must filter to the working folder. */
   async listChanges(pageToken: string, report?: ReportDriveRead): Promise<{
-    changes: { fileId: string; removed: boolean; name?: string; parents?: string[]; mimeType?: string }[];
+    changes: {
+      fileId: string;
+      removed: boolean;
+      name?: string;
+      parents?: string[];
+      mimeType?: string;
+      headRevisionId?: string;
+      md5Checksum?: string;
+    }[];
     newStartPageToken?: string;
     nextPageToken?: string;
   }> {
-    const fields = 'newStartPageToken,nextPageToken,changes(fileId,removed,file(name,parents,trashed,mimeType))';
+    const fields = 'newStartPageToken,nextPageToken,changes(fileId,removed,file(name,parents,trashed,mimeType,headRevisionId,md5Checksum))';
     const url =
       `${API}/changes?pageToken=${encodeURIComponent(pageToken)}` +
       `&pageSize=200&fields=${encodeURIComponent(fields)}`;
@@ -323,7 +331,7 @@ export class DriveClient {
       changes?: {
         fileId: string;
         removed?: boolean;
-        file?: { name?: string; parents?: string[]; trashed?: boolean; mimeType?: string };
+        file?: Partial<DriveMeta> & { trashed?: boolean };
       }[];
       newStartPageToken?: string;
       nextPageToken?: string;
@@ -334,6 +342,8 @@ export class DriveClient {
       name: c.file?.name,
       parents: c.file?.parents,
       mimeType: c.file?.mimeType,
+      headRevisionId: c.file?.headRevisionId,
+      md5Checksum: c.file?.md5Checksum,
     }));
     return { changes, newStartPageToken: j.newStartPageToken, nextPageToken: j.nextPageToken };
   }

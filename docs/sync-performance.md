@@ -59,3 +59,21 @@ written to the in-memory metric adapters. Obsidian writes the wider plugin data
 store, and actual devices and Google Drive can have different network, quota,
 storage and suspension behavior. The note-heavy case demonstrates fewer
 requests and saves with roughly the same wall time. A live iOS trial is pending.
+
+## Change-feed content markers, 2026-12-19
+
+The Changes response now includes blob revision IDs and checksums. A matching
+revision can skip the revision lookup inside the existing pull path lock, after
+checking file identity, hydration, selection and pending uploads. Changed or
+incomplete markers, cursor recovery and deferred items use fresh metadata.
+Rename validation and transfer authorization retain their existing checks.
+
+The nested-note integration case reduced an unchanged upload echo from five HTTP
+requests to one. With the 537-subfolder fixture and the same 15 ms simulated
+request latency, an echo used one Changes request, zero metadata/media/listing
+requests and zero saves. A clean poll retained the same counts. A tracked edit
+retained nine requests including one download. A nested folder-and-note addition
+retained 23 requests including two listings and one download. Initial discovery
+retained 9,243 requests and 2,150 saves. Request counts are the comparison here.
+This run completed initial discovery in 60.5 seconds, and its timing also reflects
+host load. Live Google Drive and desktop/iPhone measurements remain pending.

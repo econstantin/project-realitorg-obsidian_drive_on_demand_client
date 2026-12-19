@@ -24,6 +24,8 @@ interface Change {
   name?: string;
   parents?: string[];
   mimeType?: string;
+  headRevisionId?: string;
+  md5Checksum?: string;
 }
 
 type RecoveryReason = 'rejected' | 'missing' | 'rootChanged' | 'unbound';
@@ -92,7 +94,7 @@ export interface RemoteFile {
   size?: string;
 }
 interface RemotePull {
-  refreshFile(path: string, report?: ReportDriveRead): Promise<unknown>;
+  refreshFile(path: string, report?: ReportDriveRead, knownContent?: Pick<Change, 'fileId' | 'headRevisionId' | 'md5Checksum'>): Promise<unknown>;
 }
 interface RemoteVault {
   rename(oldPath: string, newPath: string): Promise<void>;
@@ -653,7 +655,11 @@ export class RemoteChangeSync {
     assertCurrent();
     if (!entry.isFolder && !isIgnored(target)) {
       if (this.opts.hasPendingPush?.(target)) throw new LocalSyncError(`Remote edit will retry after the local upload settles: ${target}`);
-      const result = await (onRead ? this.opts.pull.refreshFile(target, onRead) : this.opts.pull.refreshFile(target));
+      // Recovery and deferred items always recheck live content. Feed markers
+      // can skip an unchanged revision only inside the pull's shared path lock.
+      const result = !recovering && !this.pendingChanges.has(change.fileId) && change.headRevisionId
+        ? await this.opts.pull.refreshFile(target, onRead, change)
+        : await (onRead ? this.opts.pull.refreshFile(target, onRead) : this.opts.pull.refreshFile(target));
       if (result === 'deferred') throw new LocalSyncError(`Remote edit will retry after the local upload settles: ${target}`);
     }
   }

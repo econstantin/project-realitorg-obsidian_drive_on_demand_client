@@ -1,4 +1,4 @@
-import { assertUniqueDrivePaths, isFolder, type DriveClient, type DriveNode } from '../drive/drive-client';
+import { assertUniqueDrivePaths, isFolder, localName, type DriveClient, type DriveMeta, type DriveNode } from '../drive/drive-client';
 import { isIgnored } from '../mirror/tree-mirror';
 import type { VaultOps } from '../mirror/tree-mirror';
 import { CancelToken, CancelledError } from '../util/cancel-token';
@@ -10,22 +10,26 @@ import type { WorkingRoot } from './working-root';
 import type { SyncEngine } from './sync-engine';
 import type { CreateManager } from './create-manager';
 import type { TreeNode } from './tree-model';
+import type { DiscoveryReason } from './incremental-root-scan';
+
+export type RootSyncReason = DiscoveryReason | 'manual';
 
 export interface DiscoveryProgress {
   phase: 'listing' | 'syncing' | 'uploading';
   foldersListed: number;
   foldersFound: number;
   filesProcessed: number;
+  filesFound: number;
   current: string;
 }
 
 export interface FolderRootSyncOptions {
   root: () => WorkingRoot | null;
-  drive: Pick<DriveClient, 'children'>;
-  engine: Pick<SyncEngine, 'syncFileAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically'>;
+  drive: Pick<DriveClient, 'children' | 'verifySyncTarget'>;
+  engine: Pick<SyncEngine, 'syncRootChildrenAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically' | 'discoveryIdentities' | 'preserveFullAncestors'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
-  onStart?: (cancel: CancelToken) => void;
+  onStart?: (cancel: CancelToken, reason: RootSyncReason) => void;
   onProgress?: (progress: DiscoveryProgress) => void;
   onFinish?: (error: unknown, progress: DiscoveryProgress) => void;
 }
@@ -37,10 +41,27 @@ interface DirectoryListing {
   children?: DriveNode[];
   parent?: DirectoryListing;
   failed?: boolean;
+  descend?: ReadonlySet<string>;
+}
+
+export interface DiscoveryFolder {
+  id: string;
+  path: string;
+  /** Recurse into these immediate child folders. The listing still validates all siblings. */
+  descend: ReadonlySet<string>;
+}
+
+export interface DiscoveryOptions {
+  targets?: readonly DiscoveryFolder[];
+  verifyInventory?: (listed: ReadonlyMap<string, DriveNode>) => Promise<void>;
+  reconcileProjections?: (ids: readonly string[]) => Promise<void>;
+  deferLocalSweep?: boolean;
 }
 
 interface DiscoveryRun {
   root: WorkingRoot;
+  reason: RootSyncReason;
+  options: DiscoveryOptions;
   callers: Set<CancelToken>;
   promise: Promise<void>;
 }
@@ -55,14 +76,14 @@ export class FolderRootSync {
 
   whenIdle(): Promise<void> { return this.queue; }
 
-  sync(cancel?: CancelToken): Promise<void> {
+  sync(cancel?: CancelToken, reason: RootSyncReason = 'manual', options: DiscoveryOptions = {}): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
-    if (this.active?.root === root) {
+    if (!options.targets && this.active?.root === root && !this.active.options.targets) {
       if (cancel) this.active.callers.add(cancel);
       return this.active.promise;
     }
-    const request: DiscoveryRun = { root, callers: new Set(cancel ? [cancel] : []), promise: Promise.resolve() };
+    const request: DiscoveryRun = { root, reason, options, callers: new Set(cancel ? [cancel] : []), promise: Promise.resolve() };
     const run = this.queue.then(() => this.apply(request)).finally(() => {
       if (this.active === request) this.active = undefined;
     });
@@ -72,8 +93,41 @@ export class FolderRootSync {
     return run;
   }
 
+  /** Sweep missed local creates only after a successful, current remote inventory. */
+  sweepLocal(valid: () => boolean = () => true): Promise<void> {
+    const root = this.options.root();
+    if (!root) return Promise.resolve();
+    const run = this.queue.then(async () => {
+      const token = new class extends CancelToken {
+        override throwIfCancelled(): void {
+          if (!valid() || root !== thisRoot()) throw new CancelledError();
+        }
+      }();
+      const thisRoot = this.options.root;
+      const failures: string[] = [];
+      await this.walkLocal('', token, () => {}, failures);
+      if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async walkLocal(parent: string, token: CancelToken, report: (path: string) => void, failures: string[]): Promise<void> {
+    token.throwIfCancelled();
+    for (const child of this.options.vault.listChildren(parent)) {
+      const path = toNfc(parent ? `${parent}/${child.name}` : child.name);
+      if (isIgnored(path)) continue;
+      token.throwIfCancelled(); report(path);
+      try { await this.options.create.handleCreate(path, child.isFolder); }
+      catch (error) { token.throwIfCancelled(); failures.push(`${path}: ${errorText(error)}`); }
+      token.throwIfCancelled();
+      if (child.isFolder) await this.walkLocal(path, token, report, failures);
+    }
+  }
+
   private async apply(request: DiscoveryRun): Promise<void> {
-    const { root, callers } = request;
+    const { root, reason, callers, options } = request;
+    const { targets } = options;
     const current = () => this.options.root() === root && this.options.root()?.id === root.id;
     const token = new class extends CancelToken {
       override throwIfCancelled(): void {
@@ -81,20 +135,62 @@ export class FolderRootSync {
         if (!current() || [...callers].some(c => c.isCancelled)) throw new CancelledError();
       }
     }();
-    const progress: DiscoveryProgress = { phase: 'listing', foldersListed: 0, foldersFound: 1, filesProcessed: 0, current: root.name };
+    const seeds = targets && [...targets].sort((a, b) => a.path.length - b.path.length);
+    const progress: DiscoveryProgress = { phase: 'listing', foldersListed: 0, foldersFound: seeds?.length ?? 1, filesProcessed: 0, filesFound: 0, current: root.name };
     const report = (phase: DiscoveryProgress['phase'], path: string) => {
       progress.phase = phase; progress.current = path || root.name;
       this.options.onProgress?.({ ...progress });
     };
     const failures: string[] = [];
     const asTreeNode = (node: DriveNode): TreeNode => ({ ...node, meta: node });
-    const directories: DirectoryListing[] = [{ id: root.id, path: '' }];
+    const directories: DirectoryListing[] = targets ? [] : [{ id: root.id, path: '' }];
+    const unvisited = seeds?.map(target => ({
+      ...target,
+      node: target.path ? { id: target.id, path: target.path, name: target.path.split('/').at(-1)!,
+        mimeType: 'application/vnd.google-apps.folder', modifiedTime: '', isFolder: true } : undefined,
+    })) ?? [];
     const identities = new Map<string, string>([[root.id, '']]);
+    const scheduled = new Set(directories.map(d => d.id));
+    // Prefetch independent directory listings, but validate and apply them in
+    // discovery order. Each children() call retains its own live scope check.
+    const listings = new Map<DirectoryListing, Promise<{ ok: true; children: DriveMeta[] } | { ok: false; error: unknown }>>();
+    const running = new Set<Promise<void>>();
+    let nextListing = 0;
+    let consumed = 0;
+    let listingConcurrency = 1;
+    let stopping = false;
+    const prefetch = () => {
+      while (!stopping && !token.isCancelled && current() && ![...callers].some(c => c.isCancelled)
+        && running.size < listingConcurrency && nextListing < directories.length && nextListing < consumed + 4) {
+        const directory = directories[nextListing++];
+        const listing = this.options.drive.children(directory.id).then(
+          children => ({ ok: true as const, children }), (error: unknown) => ({ ok: false as const, error }),
+        );
+        listings.set(directory, listing);
+        const pending = listing.then(() => { running.delete(pending); if (listingConcurrency > 1) prefetch(); });
+        running.add(pending);
+      }
+    };
     try {
       token.throwIfCancelled();
-      this.options.onStart?.(token);
-      for (let i = 0; i < directories.length; i++) {
+      this.options.onStart?.(token, reason);
+      let tracked = this.options.engine.discoveryIdentities();
+      const restoreAncestors = seeds && this.options.engine.preserveFullAncestors(seeds.map(seed => seed.path));
+      const listed = new Map<string, DriveNode>();
+      prefetch();
+      for (let i = 0; i < directories.length || unvisited.length > 0; i++) {
+        if (i === directories.length) {
+          // Exhaust earlier recursive branches before admitting a deeper
+          // shallow seed. An overlapping seed is already covered at that point.
+          const seed = unvisited.shift()!;
+          if (scheduled.has(seed.id)) { progress.foldersFound--; i--; continue; }
+          directories.push(seed);
+          scheduled.add(seed.id);
+          consumed = i;
+          prefetch();
+        }
         const directory = directories[i];
+        consumed = i;
         const markFailed = () => {
           for (let entry: DirectoryListing | undefined = directory; entry; entry = entry.parent) entry.failed = true;
         };
@@ -102,8 +198,17 @@ export class FolderRootSync {
         report('listing', directory.path);
         try {
           // children() finishes ALL pages and retains its live ancestry checks.
-          const children = await this.options.drive.children(directory.id);
+          const listing = await listings.get(directory)!;
           token.throwIfCancelled();
+          if (!listing.ok) throw listing.error;
+          // A prefetched listing does not authorize later local mutations after
+          // its folder has moved or been renamed.
+          await this.options.drive.verifySyncTarget(directory.id, {
+            folder: true, parentId: directory.parent?.id,
+            name: directory.parent ? directory.node?.name : undefined, path: directory.path,
+          });
+          token.throwIfCancelled();
+          const children = listing.children;
           const nodes = children.map(meta => {
             // A Drive name is one path component. Separators could otherwise alias
             // a file discovered later, after an early download had already begun.
@@ -114,41 +219,54 @@ export class FolderRootSync {
           });
           assertUniqueDrivePaths(nodes);
           const listedIdentities = new Map<string, string>();
+          const displaced: string[] = [];
           for (const node of nodes) {
+            const path = localName(node.path, node.mimeType);
             const previous = listedIdentities.get(node.id) ?? identities.get(node.id);
-            if (previous !== undefined && previous !== node.path) throw new LocalSyncError(`Ambiguous Drive identity: ${node.path}`);
-            listedIdentities.set(node.id, node.path);
+            if (previous !== undefined && previous !== path) throw new LocalSyncError(`Ambiguous Drive identity: ${path} also listed at ${previous}`);
+            listedIdentities.set(node.id, path);
+            const prior = tracked.get(node.id);
+            if (prior !== undefined && prior !== path) displaced.push(node.id);
+          }
+          if (displaced.length > 0) {
+            await options.reconcileProjections?.([...new Set(displaced)]);
+            token.throwIfCancelled();
+            tracked = this.options.engine.discoveryIdentities();
+            for (const id of displaced) {
+              const prior = tracked.get(id);
+              if (prior !== undefined && prior !== listedIdentities.get(id)) {
+                throw new LocalSyncError(`Drive item changed paths during discovery: ${prior}`);
+              }
+            }
           }
           // Identical entries repeated across pages must not be processed twice.
           directory.children = [...new Map(nodes.map(n => [n.id, n])).values()].filter(n => !isIgnored(n.path));
-          for (const node of directory.children) identities.set(node.id, node.path);
-          progress.foldersListed++;
-          progress.foldersFound += directory.children.filter(n => n.isFolder).length;
-          report('syncing', directory.path);
-          let failed: string[] = [];
-          if (directory.node) {
-            const result = await this.options.engine.syncFolderChildrenAutomatically(asTreeNode(directory.node), directory.children, token, path => {
-              progress.filesProcessed++; report('syncing', path);
-            });
-            failed = result.failed;
-            failures.push(...failed);
-          } else {
-            for (const node of directory.children.filter(n => !n.isFolder)) {
-              token.throwIfCancelled(); report('syncing', node.path);
-              try { await this.options.engine.syncFileAutomatically(asTreeNode(node), token); }
-              catch (error) {
-                token.throwIfCancelled();
-                if (isNetworkError(error)) throw error;
-                failed.push(node.path); failures.push(`${node.path}: ${errorText(error)}`);
-              }
-              progress.filesProcessed++; report('syncing', node.path);
-            }
+          for (const node of directory.children) {
+            identities.set(node.id, localName(node.path, node.mimeType));
+            if (options.verifyInventory && tracked.has(node.id)) listed.set(node.id, node);
           }
-          if (failed.length > 0) markFailed();
+          progress.foldersListed++;
+          progress.foldersFound += directory.children.filter(n => n.isFolder && (!directory.descend || directory.descend.has(n.id))).length;
+          progress.filesFound += directory.children.filter(n => !n.isFolder).length;
+          report('syncing', directory.path);
+          const onFileDone = (path: string) => {
+            progress.filesProcessed++; report('syncing', path);
+          };
+          const { failed, blockedFolders } = directory.node
+            ? await this.options.engine.syncFolderChildrenAutomatically(asTreeNode(directory.node), directory.children, token, onFileDone)
+            : await this.options.engine.syncRootChildrenAutomatically(directory.id, directory.children, token, onFileDone);
+          failures.push(...failed, ...blockedFolders.map(path => `${path}: Deletion is pending`));
+          if (failed.length > 0 || blockedFolders.length > 0) markFailed();
           token.throwIfCancelled();
           for (const node of directory.children.filter(n => n.isFolder)) {
-            if (!failed.some(p => p === node.path || node.path.startsWith(p + '/'))) directories.push({ id: node.id, path: node.path, node, parent: directory });
+            if ((!directory.descend || directory.descend.has(node.id)) && !scheduled.has(node.id)
+              && !blockedFolders.includes(node.path)) {
+              directories.push({ id: node.id, path: node.path, node, parent: directory });
+              scheduled.add(node.id);
+            }
           }
+          if (i > 0) listingConcurrency = 4;
+          prefetch();
         } catch (error) {
           token.throwIfCancelled();
           if (isNetworkError(error)) throw error;
@@ -157,6 +275,7 @@ export class FolderRootSync {
           // No items from an invalid/ambiguous sibling listing were applied.
           // Independent directories can still be discovered and downloaded.
         }
+        prefetch();
       }
       // Children finish before their parents can claim full offline availability.
       for (const directory of [...directories].reverse()) {
@@ -167,24 +286,19 @@ export class FolderRootSync {
       }
       // Do not upload against an incomplete or ambiguous remote inventory.
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
-      const walk = async (parent: string): Promise<void> => {
-        token.throwIfCancelled();
-        for (const child of this.options.vault.listChildren(parent)) {
-          const path = toNfc(parent ? `${parent}/${child.name}` : child.name);
-          if (isIgnored(path)) continue;
-          token.throwIfCancelled(); report('uploading', path);
-          try { await this.options.create.handleCreate(path, child.isFolder); }
-          catch (error) { token.throwIfCancelled(); failures.push(`${path}: ${errorText(error)}`); }
-          token.throwIfCancelled();
-          if (child.isFolder) await walk(path);
-        }
-      };
-      await walk('');
+      await restoreAncestors?.(token);
+      await options.verifyInventory?.(listed);
+      token.throwIfCancelled();
+      if (!targets && !options.deferLocalSweep) await this.walkLocal('', token, path => report('uploading', path), failures);
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
       this.options.onFinish?.(undefined, { ...progress });
     } catch (error) {
       this.options.onFinish?.(error, { ...progress });
       throw error;
+    } finally {
+      // A root transition must drain every admitted request before proceeding.
+      stopping = true;
+      await Promise.allSettled([...running]);
     }
   }
 }

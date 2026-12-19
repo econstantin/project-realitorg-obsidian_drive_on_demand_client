@@ -5,6 +5,9 @@ import { hashContent } from '../util/content-hash';
 import { md5 } from '../util/md5';
 import { toNfc } from '../util/nfc';
 import { LocalSyncError } from '../util/local-sync-error';
+import type { CancelToken } from '../util/cancel-token';
+
+export type HydrationContent = { text: string } | { binary: ArrayBuffer };
 
 export type HydrateResult =
   | 'hydrated' | 'already' | 'not-mirrored' | 'folder' | 'google-native';
@@ -25,11 +28,11 @@ export class Hydrator {
     private drive: DriveClient,
   ) {}
 
-  hydrate(path: string): Promise<HydrateResult> {
+  hydrate(path: string, prefetched?: HydrationContent, token?: CancelToken): Promise<HydrateResult> {
     const normalized = toNfc(path);
     const pending = this.pending.get(normalized);
     if (pending) return pending;
-    const run = this.hydrateNow(normalized).finally(() => {
+    const run = this.hydrateNow(normalized, prefetched, token).finally(() => {
       if (this.pending.get(normalized) === run) this.pending.delete(normalized);
     });
     this.pending.set(normalized, run);
@@ -43,7 +46,7 @@ export class Hydrator {
     if (!empty) throw new LocalSyncError(`Cannot hydrate over local content: ${path}`);
   }
 
-  private async hydrateNow(path: string): Promise<HydrateResult> {
+  private async hydrateNow(path: string, prefetched?: HydrationContent, token?: CancelToken): Promise<HydrateResult> {
     const e = this.index.get(path);
     if (!e) return 'not-mirrored';
     if (e.isFolder) return 'folder';
@@ -53,21 +56,22 @@ export class Hydrator {
     const text = isText(e.mimeType, path);
     await this.assertEmpty(path, text);
     if (text) {
-      const content = await this.drive.readText(e.driveId);
+      const content = prefetched && 'text' in prefetched ? prefetched.text : await this.drive.readText(e.driveId);
       await this.assertEmpty(path, true);
+      token?.throwIfCancelled();
       if (this.index.get(path) !== e || e.hydrated) throw new LocalSyncError(`Hydration target changed while downloading: ${path}`);
       await this.vault.writeText(path, content);
-      await this.index.setSyncedHash(path, hashContent(content));
+      await this.index.completeHydration(path, e, { syncedHash: hashContent(content) });
     } else {
       // binary (PDF, image, etc.): downloaded as is; its MD5 serves as the baseline to
       // know whether it was modified here.
-      const buffer = await this.drive.readBinary(e.driveId);
+      const buffer = prefetched && 'binary' in prefetched ? prefetched.binary : await this.drive.readBinary(e.driveId);
       await this.assertEmpty(path, false);
+      token?.throwIfCancelled();
       if (this.index.get(path) !== e || e.hydrated) throw new LocalSyncError(`Hydration target changed while downloading: ${path}`);
       await this.vault.writeBinary(path, buffer);
-      await this.index.setMd5(path, md5(buffer));
+      await this.index.completeHydration(path, e, { md5Checksum: md5(buffer) });
     }
-    await this.index.markHydrated(path);
     return 'hydrated';
   }
 }

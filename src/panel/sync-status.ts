@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import type { Job } from './activity';
 
 /** Synchronization state shown in the panel: on mobile, Obsidian has no status
  *  bar, the panel is the only place to see it. */
@@ -39,6 +40,13 @@ export interface StatusLine {
   tone: StatusTone;
   text: string;
   action?: 'reconnect' | 'retry';
+}
+
+/** Keep live discovery counts on separate lines in the narrow mobile panel. */
+export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText'>): string {
+  if (job.total > 0) return t('band.job', { title: job.title, done: job.done, total: job.total });
+  if (!job.progressText) return job.title;
+  return `${job.title}${job.progressText.includes('\n') ? '\n' : ' · '}${job.progressText}`;
 }
 
 export function ago(ms: number): string {

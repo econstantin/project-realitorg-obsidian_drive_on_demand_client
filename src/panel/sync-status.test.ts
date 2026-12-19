@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { statusLine, SyncStatusStore, type SyncStatusSnapshot } from './sync-status';
+import { runningJobStatusText, statusLine, SyncStatusStore, type SyncStatusSnapshot } from './sync-status';
+import { setLang, t } from '../i18n';
 
 const base: SyncStatusSnapshot = { online: true, busy: false, pending: 0, authNeeded: false, conflicts: 0 };
 
@@ -33,5 +34,16 @@ describe('SyncStatusStore', () => {
     s.update({ pending: 2 });
     expect(cb).toHaveBeenCalledTimes(1);
     expect(s.get().pending).toBe(2);
+  });
+});
+
+describe('running job banner', () => {
+  it('shows discovery status, folders and files on three lines', () => {
+    setLang('en');
+    const progressText = `${t('activity.discoveryFound', { folders: 184, files: 1245 })}\n${t('activity.discoveryScanned', { foldersDone: 41, foldersFound: 184, filesChecked: 300 })}`;
+    const title = t('activity.jobDiscoveryReason', { reason: t('activity.discoveryReason.driveChanged') });
+    expect(runningJobStatusText({ title, done: 300, total: 0, progressText }))
+      .toBe('Drive scan · Drive changes\nFound: 184 folders · 1245 files\nScanned: 41/184 folders · 300 files checked');
+    expect(runningJobStatusText({ title: 'Download', done: 3, total: 8 })).toBe('Download · 3/8');
   });
 });

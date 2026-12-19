@@ -25,8 +25,8 @@ export interface SyncSchedulerOptions {
   isSynced: (path: string) => boolean;
   isOnline: () => boolean;
   intervalMs?: number;
-  /** Full scan (renames/moves/content of ALL synchronized files),
-   *  run periodically — every `fullScanEvery` iterations. */
+  /** Drive change check, run every `fullScanEvery` iterations. The inventory
+   * coordinator decides whether the check requires any discovery. */
   fullScan?: () => Promise<void>;
   fullScanEvery?: number | (() => number);
   onError?: (err: unknown) => void;
@@ -56,8 +56,7 @@ export class SyncScheduler {
     return new Promise(resolve => { this.idleWaiters.add(resolve); });
   }
 
-  /** `forceFullScan`: full scan right away (return to the app), without waiting
-   *  for its turn. */
+  /** A forced tick immediately checks for Drive changes on foreground resume. */
   async tick(forceFullScan = false): Promise<void> {
     if (forceFullScan) this.forcePending = true;
     if (this.running || !this.opts.isOnline()) return;
@@ -81,7 +80,7 @@ export class SyncScheduler {
       }
       // start and return to the app: catches up local changes that had no event
       if (force || this.ticks === 1) await this.opts.push.pushDirty?.();
-      // full scan: from the 1st tick (establishes the reference point), then periodically
+      // Check for Drive changes on the first tick and at the configured interval.
       const every = typeof this.opts.fullScanEvery === 'function' ? this.opts.fullScanEvery() : this.opts.fullScanEvery ?? DEFAULT_DRIVE_POLL_SECONDS / 5;
       if (this.opts.fullScan && (force || this.ticks === 1 || this.ticksSinceScan >= every)) {
         this.ticksSinceScan = 0;

@@ -79,7 +79,7 @@ it('pulls a child edit after its parent is renamed in the same change page', asy
       listChanges: async () => ({ changes: [{ fileId: 'F', removed: false, name: 'new', parents: ['ROOT'] },
         { fileId: 'A', removed: false, name: 'a.md', parents: ['F'] }], newStartPageToken: 'NEXT' }) },
     vault: { rename: async () => {}, trashToVault: async () => {} }, pull });
-  await sync.load(); await sync.scan();
+  await sync.load(); await sync.scan({ valid: () => true, discover: async () => {} });
   expect(pull.refreshFile).toHaveBeenCalledWith('new/a.md');
   expect((await persistence.load()).changesToken).toBe('NEXT');
 });

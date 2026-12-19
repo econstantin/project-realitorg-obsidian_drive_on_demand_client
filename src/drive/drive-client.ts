@@ -1,4 +1,4 @@
-import { FolderScope, type FolderGuard, type ScopeMetadata } from './folder-scope';
+import { DriveItemOutOfScopeError, FolderScope, type FolderGuard, type ScopeMetadata } from './folder-scope';
 import type { HttpFn, HttpRequest } from '../http';
 import { toNfc } from '../util/nfc';
 import type { CancelToken } from '../util/cancel-token';
@@ -66,6 +66,18 @@ export interface DriveClientOptions {
   scopeIdentity?: () => unknown;
 }
 
+export class DriveChangesError extends Error {
+  constructor(readonly status: number, readonly invalidCursor = false) {
+    super(`Drive changes ${status}${invalidCursor ? ': saved cursor rejected' : ''}`);
+  }
+}
+
+type SyncTarget = { parentId?: string; name?: string; mimeType?: string; folder?: boolean; path?: string };
+interface DiscoveryChecks {
+  guard: FolderGuard;
+  load: (id: string) => Promise<ScopeMetadata | undefined>;
+}
+
 export class DriveClient {
   private scope?: FolderScope;
   constructor(
@@ -83,8 +95,9 @@ export class DriveClient {
     return response;
   }
 
-  private async rawMetadata(id: string, guard: FolderGuard): Promise<ScopeMetadata | undefined> {
-    const res = await this.request({ url: `${API}/files/${encodeURIComponent(id)}?fields=parents,mimeType,trashed` }, guard);
+  private async rawMetadata(id: string, guard: FolderGuard, includeName = false): Promise<ScopeMetadata | undefined> {
+    const fields = includeName ? 'name,parents,mimeType,trashed' : 'parents,mimeType,trashed';
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(id)}?fields=${fields}` }, guard);
     if (res.status === 404) return undefined;
     if (res.status !== 200) throw new Error(`Drive ancestry ${res.status}`);
     return res.json<ScopeMetadata>();
@@ -95,15 +108,94 @@ export class DriveClient {
     return guard;
   }
 
-  /** Validate native link targets before local materialization, which otherwise has no content request. */
-  async verifySyncTarget(fileId: string): Promise<void> { await this.authorize(fileId); }
+  /** One bounded discovery phase. Check each item independently against a
+   * shared set of fresh ancestor reads. Never reuse this across media I/O. */
+  discoveryChecks(phase: 'transfer' | 'materialize'): DiscoveryChecks | undefined {
+    const guard = this.scope?.capture();
+    if (!guard) return;
+    const reads = new Map<string, Promise<ScopeMetadata | undefined>>();
+    return { guard, load: id => {
+      // Media authorization must read each target and then walk its current
+      // parents. Only the root lookup, which precedes either, can be shared.
+      if (phase === 'transfer' && id !== guard.root) return this.rawMetadata(id, guard);
+      let read = reads.get(id);
+      if (!read) {
+        read = this.rawMetadata(id, guard, phase === 'materialize' && id !== guard.root);
+        reads.set(id, read);
+      }
+      return read;
+    } };
+  }
+
+  /** Revalidate scope and, when supplied, the path before local materialization. */
+  async verifySyncTarget(fileId: string, expected?: SyncTarget, checks?: DiscoveryChecks): Promise<void> {
+    if (!expected) { await this.authorize(fileId); return; }
+    const guard = checks?.guard ?? this.scope?.capture();
+    if (!guard) return;
+    const validId = (id: string) => Boolean(id) && id !== 'root' && /^[\w-]+$/.test(id);
+    if (!validId(fileId) || (expected.parentId !== undefined && !validId(expected.parentId))) {
+      throw new Error('Invalid scoped Drive item');
+    }
+    // These reads belong only to this verification. Loading the known nodes in
+    // parallel avoids serial round trips without carrying membership forward
+    // from the earlier prefetch or from a different operation.
+    const ids = [...new Set([guard.root, fileId, expected.parentId].filter((id): id is string => id !== undefined))];
+    const read = (id: string) => checks?.load(id) ?? this.rawMetadata(id, guard,
+      (id === fileId && expected.name !== undefined) || (expected.path !== undefined && id !== guard.root));
+    const results = await Promise.allSettled(ids.map(read));
+    guard.assertCurrent();
+    const metadata = new Map<string, ScopeMetadata | undefined>();
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason as unknown;
+      metadata.set(ids[i], result.value);
+    }
+    const load = async (id: string) => {
+      if (!metadata.has(id)) metadata.set(id, await read(id));
+      const meta = metadata.get(id);
+      if (id === fileId && meta && ((expected.parentId !== undefined && !meta.parents?.includes(expected.parentId))
+        || (expected.name !== undefined && meta.name !== expected.name)
+        || (expected.mimeType !== undefined && meta.mimeType !== expected.mimeType))) {
+        throw new Error('Drive item moved, was renamed, or changed type during discovery');
+      }
+      return meta;
+    };
+    await this.scope!.authorize(guard, fileId, load, { folder: expected.folder });
+    // The target may have multiple parents. Its expected projection must itself
+    // remain within the selected root, even if another parent does.
+    if (expected.parentId !== undefined) await this.scope!.authorize(guard, expected.parentId, load, { folder: true });
+    if (expected.path !== undefined) {
+      const segments = expected.path ? expected.path.split('/') : [];
+      const matches = async (id: string, index: number, seen: Set<string>): Promise<boolean> => {
+        guard.assertCurrent();
+        if (index < 0) return id === guard.root;
+        if (id === guard.root) return false;
+        if (!validId(id) || seen.has(id) || seen.size >= 128) throw new Error('Unsafe Drive ancestry (cycle or depth limit)');
+        const meta = await load(id);
+        guard.assertCurrent();
+        if (!meta || meta.trashed || toNfc(meta.name ?? '') !== segments[index]
+          || ((index < segments.length - 1 || expected.folder) && meta.mimeType !== FOLDER_MIME)) return false;
+        const parents = id === fileId && expected.parentId !== undefined ? [expected.parentId] : meta.parents ?? [];
+        if (id === fileId && expected.parentId !== undefined && !meta.parents?.includes(expected.parentId)) return false;
+        const next = new Set(seen); next.add(id);
+        for (const parent of parents) if (await matches(parent, index - 1, next)) return true;
+        return false;
+      };
+      if (!await matches(fileId, segments.length - 1, new Set())) {
+        throw new Error('Drive item moved or was renamed during discovery');
+      }
+      guard.assertCurrent();
+    }
+  }
 
   async children(folderId: string): Promise<DriveMeta[]> {
     const guard = await this.authorize(folderId, { folder: true });
-    const fields = 'nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size,parents)';
+    const fields = 'nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size,parents)';
     const out: DriveMeta[] = [];
     let pageToken: string | undefined;
+    const visited = new Set<string>();
     do {
+      if (pageToken && visited.has(pageToken)) throw new Error('Drive folder listing repeated a page token');
+      if (pageToken) visited.add(pageToken);
       if (pageToken) await this.authorize(folderId, { folder: true }, guard);
       const url =
         `${API}/files?q=${q(`'${folderId.replace(/'/g, "\\'")}' in parents and trashed=false`)}` +
@@ -111,7 +203,8 @@ export class DriveClient {
         (pageToken ? `&pageToken=${pageToken}` : '');
       const res = await this.request({ url }, guard);
       if (res.status !== 200) throw new Error(`Drive children ${res.status}: ${res.text}`);
-      const j = res.json<{ nextPageToken?: string; files?: DriveMeta[] }>();
+      const j = res.json<{ nextPageToken?: string; incompleteSearch?: boolean; files?: DriveMeta[] }>();
+      if (j.incompleteSearch) throw new Error('Drive returned an incomplete folder listing');
       out.push(...(j.files ?? []));
       pageToken = j.nextPageToken;
     } while (pageToken);
@@ -144,8 +237,10 @@ export class DriveClient {
 
   async getStartPageToken(): Promise<string> {
     const res = await this.request({ url: `${API}/changes/startPageToken` });
-    if (res.status !== 200) throw new Error(`Drive startPageToken ${res.status}: ${res.text}`);
-    return res.json<{ startPageToken: string }>().startPageToken;
+    if (res.status !== 200) throw new DriveChangesError(res.status);
+    const token = res.json<{ startPageToken?: string }>().startPageToken;
+    if (typeof token !== 'string' || !token) throw new Error('Drive omitted its start page token');
+    return token;
   }
 
   /** Lists Drive changes since `pageToken` (efficient: one call = everything that has
@@ -163,7 +258,17 @@ export class DriveClient {
       `${API}/changes?pageToken=${encodeURIComponent(pageToken)}` +
       `&pageSize=200&fields=${encodeURIComponent(fields)}`;
     const res = await this.request({ url });
-    if (res.status !== 200) throw new Error(`Drive changes ${res.status}: ${res.text}`);
+    if (res.status !== 200) {
+      let invalidCursor = res.status === 410;
+      if (res.status === 400) {
+        try {
+          const details = res.json<{ error?: { errors?: { reason?: string; location?: string }[] } }>();
+          invalidCursor = details.error?.errors?.some(e => e.reason === 'invalidPageToken'
+            || (e.reason === 'invalid' && e.location === 'pageToken')) ?? false;
+        } catch { /* An unrecognized 400 must not reset the cursor. */ }
+      }
+      throw new DriveChangesError(res.status, invalidCursor);
+    }
     const j = res.json<{
       changes?: {
         fileId: string;
@@ -183,15 +288,21 @@ export class DriveClient {
     return { changes, newStartPageToken: j.newStartPageToken, nextPageToken: j.nextPageToken };
   }
 
-  async readText(fileId: string): Promise<string> {
-    const guard = await this.authorize(fileId);
+  private async authorizeDownload(fileId: string, checks?: DiscoveryChecks): Promise<FolderGuard | undefined> {
+    if (!checks) return this.authorize(fileId);
+    await this.scope!.authorize(checks.guard, fileId, checks.load);
+    return checks.guard;
+  }
+
+  async readText(fileId: string, checks?: DiscoveryChecks): Promise<string> {
+    const guard = await this.authorizeDownload(fileId, checks);
     const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?alt=media` }, guard);
     if (res.status !== 200) throw new Error(`Drive readText ${res.status}`);
     return res.text;
   }
 
-  async readBinary(fileId: string): Promise<ArrayBuffer> {
-    const guard = await this.authorize(fileId);
+  async readBinary(fileId: string, checks?: DiscoveryChecks): Promise<ArrayBuffer> {
+    const guard = await this.authorizeDownload(fileId, checks);
     const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?alt=media` }, guard);
     if (res.status !== 200 || !res.arrayBuffer) throw new Error(`Drive readBinary ${res.status}`);
     return res.arrayBuffer;
@@ -351,12 +462,25 @@ export class DriveClient {
 
   /** Current state of an item: absent (permanently deleted or inaccessible), in the
    *  trash, or present with its parents. */
-  async fileStatus(fileId: string): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string }> {
-    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=trashed,parents,name` });
+  async fileStatus(fileId: string): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string; mimeType?: string }> {
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(fileId)}?fields=trashed,parents,name,mimeType` });
     if (res.status === 404) return { gone: true };
     if (res.status !== 200) throw new Error(`Drive fileStatus ${res.status}: ${res.text}`);
-    const j = res.json<{ trashed?: boolean; parents?: string[]; name?: string }>();
-    return j.trashed ? { gone: true } : { gone: false, parents: j.parents ?? [], name: j.name };
+    const j = res.json<{ trashed?: boolean; parents?: string[]; name?: string; mimeType?: string }>();
+    return j.trashed ? { gone: true } : { gone: false, parents: j.parents ?? [], name: j.name, ...(j.mimeType ? { mimeType: j.mimeType } : {}) };
+  }
+
+  /** Before removing a local copy, check whether the Drive item is still live
+   * under the selected root. Transport, auth and root errors remain failures. */
+  async isPresentInSyncRoot(fileId: string): Promise<boolean> {
+    const guard = this.scope?.capture();
+    if (!guard) return !(await this.fileStatus(fileId)).gone;
+    try {
+      return await this.scope!.authorize(guard, fileId, id => this.rawMetadata(id, guard)) === 'present';
+    } catch (error) {
+      if (error instanceof DriveItemOutOfScopeError) return false;
+      throw error;
+    }
   }
 
   /** Trash one file only if its captured content baseline still matches. Missing

@@ -14,16 +14,33 @@ The vault's configuration and plugin credentials remain excluded from normal syn
    copying or per-file approval is needed.
 3. Choose a **working folder** in the plugin's folder picker. Use a disposable
    folder for the first trial. No content transfers occur until a folder is chosen.
-4. Open the Drive panel. Discovery of the chosen folder is recursive, runs on
-   startup/reconnect and periodically (every 15 seconds by default). Change **Drive polling interval**
-   in settings to choose 10, 15, 30, 60, 120 or 300 seconds without reloading. **Sync now** also
-   discovers remote additions and local files whose creation events were missed.
+4. Open the Drive panel. The plugin checks Drive changes every 15 seconds by default;
+   change **Drive polling interval** in settings to choose 10, 15, 30, 60, 120 or
+   300 seconds without reloading. **Sync now** runs a full check, including remote
+   discovery and local files whose creation events were missed.
+
+The plugin checks the Changes API on ordinary polls and when Obsidian returns
+to the foreground. An unchanged poll, a tracked content edit, an upload echo,
+or a change verified outside the working folder does not trigger a full scan.
+New notes and structural changes are checked in the affected folders. A folder
+moved into the working folder is checked recursively so its existing files can
+be found even when Drive reports only the folder move.
+
+Full recursive discovery runs at startup, when the working folder changes, on
+**Sync now**, and on the first check at least one hour after a completed inventory.
+A rejected Changes cursor or unresolved inventory ambiguity can also require a
+full scan. Cursor recovery captures a fresh Drive reference before inventory,
+saves it after validation, and replays the intervening changes before sweeping
+local-only files. HTTP, authentication, and connection failures stay visible and
+retry with backoff. The plugin does not treat those failures as cursor resets.
 
 Initial discovery validates each folder's complete listing, then downloads eligible
 files before scanning the remaining folders. Notes can appear while the rest of a
 large vault is still being discovered. **See activity** and the Drive panel show
-folders scanned, files checked, and the current folder or file. The folder count
-can grow as subfolders are found; it is not a fixed-total download percentage.
+the scan reason, folders and files found, and folders scanned/files checked on
+separate lines.
+The current folder or file appears in Activity. The totals grow as folder listings
+arrive; these counts are not a fixed-total download percentage.
 Overlapping discovery requests share the running scan. Completed downloads and
 their sync baselines survive cancellation or restart; an unfinished scan resumes
 by discovering again without replacing those copies. Ambiguous names block the

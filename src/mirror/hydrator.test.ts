@@ -107,6 +107,15 @@ describe('Hydrator.hydrate', () => {
     expect(index.get('n.md')?.hydrated).toBe(false);
   });
 
+  it('does not mark a replacement entry hydrated if the path changes during the write', async () => {
+    const index = idx(); await index.load();
+    await index.set('n.md', entry({ driveId: 'OLD' }));
+    const { vault } = fakeVault();
+    vi.spyOn(vault, 'writeText').mockImplementation(async () => { await index.set('n.md', entry({ driveId: 'NEW' })); });
+    await expect(new Hydrator(vault, index, driveReturning('remote')).hydrate('n.md')).rejects.toThrow('target changed');
+    expect(index.get('n.md')).toMatchObject({ driveId: 'NEW', hydrated: false });
+  });
+
   it('downloads the text, writes the file, marks hydrated', async () => {
     const index = idx(); await index.load();
     await index.set('n.md', entry({ driveId: 'D1' }));
@@ -167,5 +176,43 @@ describe('Hydrator.hydrate', () => {
     const h = new Hydrator(vault, index, driveReturning('# contenu'));
     await h.hydrate('n.md');
     expect(index.get('n.md')?.syncedHash).toBeTruthy();
+  });
+});
+
+describe('hydration checkpoint', () => {
+  it('persists the content baseline and hydrated flag in one checkpoint', async () => {
+    let stored: Record<string, unknown> = {};
+    const snapshots: Record<string, unknown>[] = [];
+    const adapter: PersistAdapter = {
+      load: async () => structuredClone(stored),
+      save: async data => { stored = structuredClone(data); snapshots.push(structuredClone(data)); },
+    };
+    const index = new MirrorIndex(adapter); await index.load();
+    await index.set('n.md', entry({}));
+    snapshots.length = 0;
+    const { vault } = fakeVault();
+    await new Hydrator(vault, index, driveReturning('remote')).hydrate('n.md');
+    expect(snapshots).toHaveLength(1);
+    const restored = new MirrorIndex(adapter); await restored.load();
+    expect(restored.get('n.md')?.hydrated).toBe(true);
+    expect(typeof restored.get('n.md')?.syncedHash).toBe('string');
+  });
+
+  it('retains an incomplete durable entry if the checkpoint fails', async () => {
+    let stored: Record<string, unknown> = {};
+    let fail = false;
+    const adapter: PersistAdapter = {
+      load: async () => structuredClone(stored),
+      save: async data => { if (fail) throw new Error('disk failure'); stored = structuredClone(data); },
+    };
+    const index = new MirrorIndex(adapter); await index.load();
+    await index.set('n.md', entry({}));
+    const { vault, written } = fakeVault();
+    fail = true;
+    await expect(new Hydrator(vault, index, driveReturning('remote')).hydrate('n.md')).rejects.toThrow('disk failure');
+    expect(index.get('n.md')?.hydrated).toBe(false);
+    const restored = new MirrorIndex(adapter); await restored.load();
+    expect(restored.get('n.md')?.hydrated).toBe(false);
+    expect(written['n.md']).toBe('remote');
   });
 });

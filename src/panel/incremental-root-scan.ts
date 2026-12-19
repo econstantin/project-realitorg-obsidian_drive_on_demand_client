@@ -1,0 +1,111 @@
+import { CancelToken, CancelledError } from '../util/cancel-token';
+import { LocalSyncError } from '../util/local-sync-error';
+import { errorText } from '../util/error-text';
+import type { DiscoveryOptions } from './folder-root-sync';
+import type { RemoteScanContext } from './remote-change-sync';
+
+const DEFAULT_RECONCILE_MS = 3_600_000;
+const FIRST_RETRY_MS = 30_000;
+const MAX_RETRY_MS = 300_000;
+
+export type DiscoveryReason = 'startup' | 'rootChanged' | 'driveChanged' | 'scheduled' | 'recovery' | 'retry' | 'manual';
+
+interface ScanRun<T> {
+  root: T;
+  token: CancelToken;
+  inventory: boolean;
+  promise: Promise<void>;
+}
+
+/** One inventory coordinator per device. Polls use the account change feed,
+ * and only a completed full inventory resets the periodic verification clock. */
+export class IncrementalRootScan<T extends object> {
+  private verified?: T;
+  private verifiedAt = 0;
+  private lastRoot?: T;
+  private initialRoot: T | null;
+  private active?: ScanRun<T>;
+  private failure?: { error: Error; retryAt: number; delay: number };
+
+  constructor(private options: {
+    root: () => T | null;
+    changes: (context: RemoteScanContext) => Promise<void>;
+    discover: (reason: DiscoveryReason, token: CancelToken, options: DiscoveryOptions) => Promise<void>;
+    sweepLocal: (valid: () => boolean) => Promise<void>;
+    now?: () => number;
+    reconcileMs?: number;
+  }) { this.initialRoot = options.root(); }
+
+  pendingIssue(): Error | undefined { return this.failure?.error; }
+
+  scan(): Promise<void> { return this.start(); }
+
+  retryNow(): void {
+    if (this.failure) this.failure.retryAt = 0;
+  }
+
+  manual(cancel: CancelToken): Promise<void> {
+    const run = this.active;
+    if (run?.root === this.options.root()) {
+      // Join an inventory already in progress. If a clean poll is running,
+      // defer the explicit manual check until that poll has completed.
+      if (run.inventory) return run.promise.then(() => cancel.throwIfCancelled());
+      return run.promise.catch(() => undefined).then(() => this.manual(cancel));
+    }
+    return this.start(cancel);
+  }
+
+  private start(manual?: CancelToken): Promise<void> {
+    const root = this.options.root();
+    if (!root) return Promise.resolve();
+    if (this.active?.root === root) return this.active.promise;
+    const token = manual ?? new CancelToken();
+    const run = { root, token, inventory: false, promise: Promise.resolve() };
+    run.promise = this.active?.promise.catch(() => undefined).then(() => this.apply(run, Boolean(manual)))
+      ?? this.apply(run, Boolean(manual));
+    this.active = run;
+    void run.promise.finally(() => { if (this.active === run) this.active = undefined; }).catch(() => undefined);
+    return run.promise;
+  }
+
+  private async apply(run: ScanRun<T>, manual: boolean): Promise<void> {
+    const { root, token } = run;
+    const now = () => this.options.now?.() ?? Date.now();
+    const valid = () => !token.isCancelled && this.options.root() === root;
+    if (!valid()) throw new CancelledError();
+    const newRoot = this.lastRoot !== root;
+    if (newRoot) this.failure = undefined;
+    if (!manual && this.failure && now() < this.failure.retryAt) throw this.failure.error;
+    const due = now() < this.verifiedAt || now() - this.verifiedAt >= (this.options.reconcileMs ?? DEFAULT_RECONCILE_MS);
+    const reason: DiscoveryReason | undefined = manual ? 'manual'
+      : newRoot ? !this.lastRoot && this.initialRoot === root ? 'startup' : 'rootChanged'
+      : this.verified !== root ? 'retry' : due ? 'scheduled' : undefined;
+    this.lastRoot = root;
+    run.inventory = reason !== undefined;
+    try {
+      await this.options.changes({
+        valid, inventoryDue: run.inventory,
+        discover: async (targets, recovery, hooks) => {
+          if (!valid()) throw new CancelledError();
+          if (!targets) { run.inventory = true; this.verified = undefined; }
+          await this.options.discover(recovery ? 'recovery' : targets ? 'driveChanged' : reason ?? 'driveChanged', token,
+            { ...hooks, targets, deferLocalSweep: true });
+          if (!valid()) throw new CancelledError();
+          if (!targets) {
+            this.verified = root;
+            this.verifiedAt = now();
+          }
+        },
+      });
+      if (!valid()) throw new CancelledError();
+      await this.options.sweepLocal(valid);
+      this.failure = undefined;
+    } catch (error) {
+      if (!valid()) throw new CancelledError();
+      const delay = Math.min(MAX_RETRY_MS, this.failure ? this.failure.delay * 2 : FIRST_RETRY_MS);
+      const issue = error instanceof Error ? error : new LocalSyncError(errorText(error));
+      this.failure = { error: issue, delay, retryAt: now() + delay };
+      throw issue;
+    }
+  }
+}

@@ -403,7 +403,27 @@
 }
 .gdrive-fod-band-icon { display: inline-flex; flex: 0 0 auto; }
 .gdrive-fod-band-icon .svg-icon { width: 16px; height: 16px; }
-.gdrive-fod-band-text { flex: 1 1 140px; min-width: 0; color: var(--text-normal); }
+.gdrive-fod-band-text { flex: 1 1 140px; min-width: 0; color: var(--text-normal); white-space: pre-line; }
+.gdrive-fod-band.is-discovery {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+}
+.gdrive-fod-band.is-discovery .gdrive-fod-band-icon { grid-column: 1; grid-row: 1; }
+.gdrive-fod-band.is-discovery .gdrive-fod-band-text {
+  grid-column: 2;
+  grid-row: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gdrive-fod-band.is-discovery .gdrive-fod-band-actions { grid-column: 3; grid-row: 1; }
+.gdrive-fod-band-counts {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  color: var(--text-muted);
+}
+.gdrive-fod-band-counts > div { white-space: nowrap; }
 .gdrive-fod-band.is-ok .gdrive-fod-band-icon { color: var(--color-green, #3ba55d); }
 .gdrive-fod-band.is-ok .gdrive-fod-band-text { color: var(--text-muted); }
 .gdrive-fod-band.is-busy .gdrive-fod-band-icon { color: var(--text-muted); animation: gdrive-fod-spin 1s linear infinite; }
@@ -673,6 +693,8 @@
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
 }
+
+.dod-job-meta > span:first-child { white-space: pre-line; }
 
 .dod-job-current {
   flex: 1;

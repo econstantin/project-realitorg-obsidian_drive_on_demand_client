@@ -14,7 +14,7 @@ import type { WorkingRoot } from './working-root';
 import { errorText } from '../util/error-text';
 
 const FOLDER = 'application/vnd.google-apps.folder';
-const item = (id: string, name: string, parent = 'ROOT', folder = false): DriveMeta => ({ id, name, parents: [parent], mimeType: folder ? FOLDER : 'text/markdown', modifiedTime: 't', headRevisionId: 'r' });
+const item = (id: string, name: string, parent = 'ROOT', folder = false): DriveMeta => ({ id, name, parents: [parent], mimeType: folder ? FOLDER : 'text/markdown', modifiedTime: 't', headRevisionId: 'r', size: '15' });
 const adapter = () => { let data = {}; return { load: async () => data, save: async (next: object) => { data = next; } }; };
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
 
@@ -58,7 +58,7 @@ async function fixture(items: DriveMeta[]) {
     onProgress: update => { progress.push(update); job.progress(update.filesProcessed, 0, update.current, `${update.foldersListed}/${update.foldersFound} folders`); },
     onFinish: error => { if (error) job.fail(errorText(error)); else job.finish('Done'); },
   });
-  return { sync, files, folders, requests, metas, progress, activity, state, index,
+  return { sync, drive, files, folders, requests, metas, progress, activity, state, index,
     before: (callback: typeof beforeRequest) => { beforeRequest = callback; },
     paginate: (size: number) => { pageSize = size; },
     changeRoot: () => { root = { id: 'OTHER', name: 'Other' }; },
@@ -118,6 +118,182 @@ describe('incremental discovery through the scoped Drive client', () => {
     await expect(f.sync.sync()).rejects.toThrow('outside the working folder');
     expect(f.files.get('note.md')).not.toBe('downloaded note');
     expect(f.requests.some(r => r.url.includes('alt=media'))).toBe(false);
+  });
+
+  it('does not fetch a prefetched note whose live ancestry moved outside the root', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('FIRST', 'first.md', 'DIR'), item('MOVED', 'moved.md', 'DIR')]);
+    f.before(async request => {
+      if (new URL(request.url).pathname.endsWith('/MOVED')) f.metas.get('MOVED')!.parents = ['OUTSIDE'];
+    });
+    await expect(f.sync.sync()).rejects.toThrow('moved.md');
+    expect(f.files.get('notes/first.md')).toBe('downloaded note');
+    expect(f.files.has('notes/moved.md')).toBe(false);
+    expect(f.requests.some(r => new URL(r.url).pathname.endsWith('/MOVED') && new URL(r.url).searchParams.get('alt') === 'media')).toBe(false);
+  });
+
+  it('walks a note’s parent after its own live metadata before sending a media request', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('A', 'a.md', 'DIR'), item('B', 'b.md', 'DIR')]);
+    const reached = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'parents,mimeType,trashed') {
+        reached.resolve(); await release.promise;
+      }
+    });
+    const result = f.sync.sync().catch(error => error as unknown);
+    await reached.promise;
+    f.metas.get('DIR')!.parents = ['OUTSIDE'];
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.requests.some(request => request.url.includes('/B?alt=media'))).toBe(false);
+    expect(f.files.has('notes/b.md')).toBe(false);
+  });
+
+  it('starts a verified write without waiting for an unrelated final metadata response', async () => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('A', 'a.md', 'DIR'), item('B', 'b.md', 'DIR')]);
+    const reached = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'name,parents,mimeType,trashed') {
+        reached.resolve(); await release.promise;
+      }
+    });
+    const running = f.sync.sync();
+    await reached.promise;
+    try {
+      await vi.waitFor(() => expect(f.files.get('notes/a.md')).toBe('downloaded note'), { timeout: 500 });
+    } finally {
+      release.resolve(); await running;
+    }
+    expect(f.files.get('notes/b.md')).toBe('downloaded note');
+  });
+
+  it.each(['OUTSIDE', 'OTHER', 'RENAME', 'RETYPE'])('does not apply prefetched content after it changes to %s', async parent => {
+    const f = await fixture([item('DIR', 'notes', 'ROOT', true), item('OTHER', 'other', 'ROOT', true),
+      item('FIRST', 'first.md', 'DIR'), item('BLOCK', 'block.md', 'DIR'), item('MOVED', 'moved.md', 'DIR')]);
+    const fetched = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/BLOCK') && url.searchParams.get('alt') === 'media') await release.promise;
+    });
+    const read = f.drive.readText.bind(f.drive);
+    vi.spyOn(f.drive, 'readText').mockImplementation(async (id, checks) => {
+      const content = await read(id, checks);
+      if (id === 'MOVED') fetched.resolve();
+      return content;
+    });
+    const result = f.sync.sync().then(() => undefined, error => error as unknown);
+    await fetched.promise;
+    if (parent === 'RENAME') f.metas.get('MOVED')!.name = 'renamed.md';
+    else if (parent === 'RETYPE') f.metas.get('MOVED')!.mimeType = 'application/pdf';
+    else f.metas.get('MOVED')!.parents = [parent];
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.files.get('notes/first.md')).toBe('downloaded note');
+    expect(f.files.has('notes/moved.md')).toBe(false);
+    expect(f.index.has('notes/moved.md')).toBe(false);
+    expect(f.state.isSynced('notes/moved.md')).toBe(false);
+    Object.assign(f.metas.get('MOVED')!, { parents: ['DIR'], name: 'moved.md', mimeType: 'text/markdown' });
+    await f.sync.sync();
+    expect(f.files.get('notes/moved.md')).toBe('downloaded note');
+    expect(f.state.isSynced('notes/moved.md')).toBe(true);
+  });
+
+  it('does not apply prefetched content under a renamed ancestor', async () => {
+    const f = await fixture([item('DIR', 'old', 'ROOT', true), item('FIRST', 'first.md', 'DIR'),
+      item('BLOCK', 'block.md', 'DIR'), item('NOTE', 'note.md', 'DIR')]);
+    const fetched = deferred(); const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/BLOCK') && url.searchParams.get('alt') === 'media') await release.promise;
+    });
+    const read = f.drive.readText.bind(f.drive);
+    vi.spyOn(f.drive, 'readText').mockImplementation(async (id, checks) => {
+      const content = await read(id, checks);
+      if (id === 'NOTE') fetched.resolve();
+      return content;
+    });
+    const result = f.sync.sync().then(() => undefined, error => error as unknown);
+    await fetched.promise;
+    f.metas.get('DIR')!.name = 'new';
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.files.has('old/note.md')).toBe(false);
+    expect(f.index.has('old/note.md')).toBe(false);
+    f.metas.get('DIR')!.name = 'old';
+    await f.sync.sync();
+    expect(f.files.get('old/note.md')).toBe('downloaded note');
+  });
+
+  it.each(['OUTSIDE', 'OTHER', 'RENAME'])('does not apply a prefetched listing after its folder changes to %s', async parent => {
+    const f = await fixture([item('A', 'a', 'ROOT', true), item('BLOCK', 'block', 'ROOT', true),
+      item('MOVED', 'moved', 'ROOT', true), item('OTHER', 'other', 'ROOT', true)]);
+    const listed = deferred(); const release = deferred();
+    f.before(async request => {
+      const query = new URL(request.url).searchParams.get('q') ?? '';
+      if (query.startsWith("'BLOCK'")) await release.promise;
+    });
+    const children = f.drive.children.bind(f.drive);
+    vi.spyOn(f.drive, 'children').mockImplementation(async id => {
+      const nodes = await children(id);
+      if (id === 'MOVED') listed.resolve();
+      return nodes;
+    });
+    const result = f.sync.sync().then(() => undefined, error => error as unknown);
+    await listed.promise;
+    if (parent === 'RENAME') f.metas.get('MOVED')!.name = 'renamed';
+    else f.metas.get('MOVED')!.parents = [parent];
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.index.has('moved')).toBe(false);
+    expect(f.folders.has('moved')).toBe(false);
+    expect(f.state.folderState('moved')).toBe('unchecked');
+    Object.assign(f.metas.get('MOVED')!, { parents: ['ROOT'], name: 'moved' });
+    await f.sync.sync();
+    expect(f.index.get('moved')?.driveId).toBe('MOVED');
+    expect(f.folders.has('moved')).toBe(true);
+  });
+
+  it.each(['OUTSIDE', 'OTHER'])('does not index a child folder moved after its parent listing to %s', async parent => {
+    const f = await fixture([item('A', 'a', 'ROOT', true), item('BLOCK', 'block', 'ROOT', true),
+      item('DIR', 'dir', 'ROOT', true), item('OTHER', 'other', 'ROOT', true), item('MOVED', 'moved', 'DIR', true)]);
+    const listed = deferred(); const release = deferred();
+    f.before(async request => {
+      const query = new URL(request.url).searchParams.get('q') ?? '';
+      if (query.startsWith("'BLOCK'")) await release.promise;
+    });
+    const children = f.drive.children.bind(f.drive);
+    vi.spyOn(f.drive, 'children').mockImplementation(async id => {
+      const nodes = await children(id);
+      if (id === 'DIR') listed.resolve();
+      return nodes;
+    });
+    const result = f.sync.sync().then(() => undefined, error => error as unknown);
+    await listed.promise;
+    f.metas.get('MOVED')!.parents = [parent];
+    release.resolve();
+    expect(await result).toBeInstanceOf(Error);
+    expect(f.index.has('dir/moved')).toBe(false);
+    expect(f.folders.has('dir/moved')).toBe(false);
+  });
+
+  it('does not index a queued descendant after its ancestor moves within the root', async () => {
+    const f = await fixture([item('DIR', 'dir', 'ROOT', true), item('OTHER', 'other', 'ROOT', true),
+      item('CHILD', 'child', 'DIR', true), item('NOTE', 'note.md', 'CHILD')]);
+    const children = f.drive.children.bind(f.drive);
+    const listingSpy = vi.spyOn(f.drive, 'children').mockImplementation(async id => {
+      const nodes = await children(id);
+      if (id === 'CHILD') f.metas.get('DIR')!.parents = ['OTHER'];
+      return nodes;
+    });
+    await expect(f.sync.sync()).rejects.toThrow();
+    expect(f.folders.has('dir/child')).toBe(false);
+    expect(f.index.has('dir/child')).toBe(false);
+    expect(f.files.has('dir/child/note.md')).toBe(false);
+    listingSpy.mockRestore();
+    f.metas.get('DIR')!.parents = ['ROOT'];
+    await f.sync.sync();
+    expect(f.files.get('dir/child/note.md')).toBe('downloaded note');
   });
 
   it('rejects a delayed listing when the working-root object changes', async () => {

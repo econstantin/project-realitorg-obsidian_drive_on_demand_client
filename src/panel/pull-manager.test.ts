@@ -102,7 +102,7 @@ describe('PullManager.refreshFile', () => {
 
   it('local changes waiting to be pushed → no refresh (the push takes care of it)', async () => {
     const { pm, writes, getRevision } = await edited('autre', { hasLocalPending: () => true });
-    expect(await pm.refreshFile('n.md')).toBe('up-to-date');
+    expect(await pm.refreshFile('n.md')).toBe('deferred');
     expect(getRevision).not.toHaveBeenCalled();
     expect(writes).toEqual([]);
   });

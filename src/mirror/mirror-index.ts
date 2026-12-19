@@ -1,5 +1,6 @@
 import type { PersistAdapter } from '../auth/token-store';
 import { toNfc } from '../util/nfc';
+import { batchedSave, collectVaultSaves } from '../util/batched-save';
 
 export interface MirrorEntry {
   driveId: string;
@@ -13,8 +14,15 @@ export interface MirrorEntry {
   syncedHash?: string;
 }
 
+export interface PendingNativeLink {
+  driveId: string;
+  mimeType: string;
+  content: string;
+}
+
 export class MirrorIndex {
   private entries: Record<string, MirrorEntry> = {};
+  private nativeLinks = new Map<string, PendingNativeLink>();
 
   constructor(private adapter: PersistAdapter) {}
 
@@ -29,10 +37,69 @@ export class MirrorIndex {
         this.entries[toNfc(k)] = v;
       }
     }
+
+    this.nativeLinks.clear();
+    if (data.pendingNativeLinks && typeof data.pendingNativeLinks === 'object') {
+      for (const [path, link] of Object.entries(data.pendingNativeLinks as Record<string, Partial<PendingNativeLink> | null>)) {
+        if (typeof link?.driveId === 'string' && typeof link.mimeType === 'string' && typeof link.content === 'string') {
+          this.nativeLinks.set(toNfc(path), { driveId: link.driveId, mimeType: link.mimeType, content: link.content });
+        }
+      }
+    }
   }
 
-  private async persist(): Promise<void> {
-    await this.adapter.save({ entries: this.entries });
+  private persist = batchedSave(() => this.adapter.save({
+    entries: { ...this.entries },
+    ...(this.nativeLinks.size > 0 ? { pendingNativeLinks: Object.fromEntries(this.nativeLinks) } : {}),
+  }), collectVaultSaves);
+
+  pendingNativeLink(path: string): PendingNativeLink | undefined {
+    return this.nativeLinks.get(toNfc(path));
+  }
+
+  /** Keep the creation intent separate from tracked IDs until the link exists. */
+  async stageNativeLink(path: string, link: PendingNativeLink): Promise<void> {
+    const np = toNfc(path);
+    const previous = this.nativeLinks.get(np);
+    this.nativeLinks.set(np, link);
+    try { await this.persist(); }
+    catch (error) {
+      if (this.nativeLinks.get(np) === link) {
+        if (previous) this.nativeLinks.set(np, previous);
+        else this.nativeLinks.delete(np);
+      }
+      throw error;
+    }
+  }
+
+  async discardPendingNativeLink(path: string, pending: PendingNativeLink): Promise<void> {
+    const np = toNfc(path);
+    if (this.nativeLinks.get(np) !== pending) throw new Error(`Native link target changed while syncing: ${path}`);
+    this.nativeLinks.delete(np);
+    try { await this.persist(); }
+    catch (error) {
+      if (!this.nativeLinks.has(np)) this.nativeLinks.set(np, pending);
+      throw error;
+    }
+  }
+
+  /** Transfer the intent to the mirror in one durable checkpoint. */
+  async completeNativeLink(path: string, pending: PendingNativeLink, previous: MirrorEntry | undefined, entry: MirrorEntry): Promise<void> {
+    const np = toNfc(path);
+    if (this.nativeLinks.get(np) !== pending || this.entries[np] !== previous) {
+      throw new Error(`Native link target changed while syncing: ${path}`);
+    }
+    this.entries[np] = entry;
+    this.nativeLinks.delete(np);
+    try { await this.persist(); }
+    catch (error) {
+      if (this.entries[np] === entry) {
+        if (previous) this.entries[np] = previous;
+        else delete this.entries[np];
+        this.nativeLinks.set(np, pending);
+      }
+      throw error;
+    }
   }
 
   get(path: string): MirrorEntry | undefined {
@@ -62,7 +129,23 @@ export class MirrorIndex {
    *  were relative to the old root, they no longer make sense). */
   async clear(): Promise<void> {
     this.entries = {};
+    this.nativeLinks.clear();
     await this.persist();
+  }
+
+  /** Commit the content baseline and hydrated flag together after the file write. */
+  async completeHydration(path: string, expected: MirrorEntry, baseline: { syncedHash: string } | { md5Checksum: string }): Promise<void> {
+    const np = toNfc(path);
+    const previous = this.entries[np];
+    if (previous !== expected || previous.hydrated) throw new Error(`Hydration target changed while writing: ${path}`);
+    const completed = { ...previous, ...baseline, hydrated: true };
+    this.entries[np] = completed;
+    try { await this.persist(); }
+    catch (error) {
+      // Do not undo a different entry installed while persistence was pending.
+      if (this.entries[np] === completed) this.entries[np] = previous;
+      throw error;
+    }
   }
 
   async markHydrated(path: string): Promise<void> {

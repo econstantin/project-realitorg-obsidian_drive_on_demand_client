@@ -402,13 +402,16 @@ export default class GoogleDriveFodPlugin extends Plugin {
         job.step(t('activity.startupDrive'));
         let recovery: string | undefined;
         let lastStage: string | undefined;
+        let lastItem: string | undefined;
         return incrementalScan.scan(progress => {
           if (progress.stage === 'request') {
             job.request(progress.request);
             return;
           }
-          if (progress.stage !== lastStage) job.request();
+          const item = 'current' in progress ? progress.current : undefined;
+          if (progress.stage !== lastStage || item !== lastItem) job.request();
           lastStage = progress.stage;
+          lastItem = item;
           if (progress.stage === 'newCursor') recovery = t(`activity.cursorRecovery.${progress.reason}`);
           if (progress.stage === 'localSweep') {
             job.step(progress.current || progress.done > 0 ? t('activity.localFilesChecked', { count: progress.done })

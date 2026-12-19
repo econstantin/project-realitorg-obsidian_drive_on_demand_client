@@ -130,6 +130,83 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(report).toHaveBeenLastCalledWith({ stage: 'localSweep', done: 2 });
   });
 
+  it('reports a child’s new path and its pending revision request after applying a parent move', async () => {
+    const parent = item('moved-parent', 'old', 'ROOT', true);
+    const child = item('moved-child', 'note.md', parent.id);
+    const f = await discoveryFixture([parent, child]);
+    f.replayable();
+    await f.scanner.scan();
+
+    parent.name = 'new';
+    child.headRevisionId = 'r2';
+    f.setRemoteText(child.id, 'updated note');
+    f.changes([child, parent]);
+    const entered = deferred();
+    const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/moved-child') && url.searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum') {
+        entered.resolve();
+        await release.promise;
+      }
+    });
+    const restarted = await f.restart();
+    const report = vi.fn();
+    const scan = restarted.scanner.scan(report);
+    await entered.promise;
+    try {
+      expect(report).toHaveBeenCalledWith(expect.objectContaining({
+        stage: 'applyChanges', done: 1, total: 2, current: 'new/note.md',
+      }));
+      expect(report.mock.lastCall?.[0]).toMatchObject({
+        stage: 'request', request: {
+          endpoint: 'GET /drive/v3/files/{fileId}', fields: 'headRevisionId,modifiedTime,md5Checksum', phase: 'waiting',
+        },
+      });
+      expect((await f.checkpoints.cursor.load()).changesToken).toBe('0');
+    } finally {
+      release.resolve();
+      await scan;
+    }
+    expect(f.files.get('new/note.md')).toBe('updated note');
+  });
+
+  it.each(['partial feed entry', 'discovery projection'] as const)('shows the pending metadata read for a %s', async scenario => {
+    const note = item('tracked-note', 'tracked.md');
+    const f = await discoveryFixture([note]);
+    f.replayable();
+    await f.scanner.scan();
+    if (scenario === 'partial feed entry') f.changes([{ id: note.id }]);
+    const entered = deferred();
+    const release = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/tracked-note') && url.searchParams.get('fields') === 'trashed,parents,name,mimeType') {
+        entered.resolve();
+        await release.promise;
+      }
+    });
+
+    const restarted = await f.restart();
+    const report = vi.fn();
+    const scan = restarted.remote.scan({
+      valid: () => true, onProgress: report, inventoryDue: scenario === 'discovery projection',
+      discover: async (_targets, _recovery, hooks) => {
+        if (scenario === 'discovery projection') await hooks?.reconcileProjections?.([note.id]);
+      },
+    });
+    await entered.promise;
+    try {
+      expect(report.mock.lastCall?.[0]).toMatchObject({
+        stage: 'request', request: { endpoint: 'GET /drive/v3/files/{fileId}', phase: 'waiting' },
+      });
+    } finally {
+      release.resolve();
+      await scan;
+    }
+    expect(restarted.index.get('tracked.md')?.driveId).toBe(note.id);
+  });
+
   it('keeps the saved cursor across a failed recovery and replays a creation after its parent was listed', async () => {
     const changed = item('EDIT', 'edit.md');
     const gone = item('GONE', 'gone.md');

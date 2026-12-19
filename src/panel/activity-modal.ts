@@ -29,7 +29,7 @@ export class ActivityModal extends Modal {
       for (const job of this.store.jobs()) {
         if (job.state !== 'running') continue;
         this.renderElapsed(job);
-        if (job.request && job.request.phase !== 'response') this.renderDiagnostics(job);
+        if (job.request?.phase === 'waiting' || job.request?.phase === 'authorizing') this.renderDiagnostics(job);
       }
     }, 1000);
   }
@@ -124,15 +124,20 @@ export class ActivityModal extends Modal {
     if (job.details) lines.push(job.details);
     const request = job.request;
     if (request) {
-      const duration = this.duration(request.startedAt, request.phase === 'response' ? request.finishedAt : job.finishedAt);
+      const duration = this.duration(request.startedAt, 'finishedAt' in request ? request.finishedAt : job.finishedAt);
       lines.push(request.endpoint);
       if (request.fields) lines.push(t('activity.requestFields', { fields: request.fields }));
-      lines.push(request.phase === 'response' ? t('activity.requestResponse', { status: request.status, duration })
-        : t(job.state === 'running' ? `activity.request.${request.phase}` : `activity.lastRequest.${request.phase}`, { duration }));
-      if (request.phase !== 'response' && job.lastResponse) {
-        const { status, startedAt, finishedAt } = job.lastResponse;
-        lines.push(t('activity.previousResponse', { status, duration: this.duration(startedAt, finishedAt) }));
+      if (request.phase === 'response') {
+        lines.push(t('activity.requestResponse', { status: request.status, duration }));
+      } else {
+        const phase = request.phase === 'failed' ? request.during : request.phase;
+        const active = job.state === 'running' && request.phase !== 'failed';
+        lines.push(t(active ? `activity.request.${phase}` : `activity.lastRequest.${phase}`, { duration }));
       }
+    }
+    if (request?.phase !== 'response' && job.lastResponse) {
+      const { status, startedAt, finishedAt, endpoint } = job.lastResponse;
+      lines.push(t('activity.previousResponse', { status, duration: this.duration(startedAt, finishedAt), endpoint }));
     }
     el.setText(lines.join('\n'));
   }
@@ -175,7 +180,7 @@ export class ActivityModal extends Modal {
       }
     }
 
-    if (job.state === 'running' || job.context || job.details || job.request) {
+    if (job.state === 'running' || job.context || job.details || job.request || job.lastResponse) {
       this.diagnostics.set(job.id, card.createDiv({ cls: 'dod-job-diagnostics' }));
       this.renderDiagnostics(job);
     }

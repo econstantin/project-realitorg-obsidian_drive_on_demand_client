@@ -30,6 +30,7 @@ export interface Job {
   /** Named phase, independent of counts or other progress details. */
   step?: string;
   context?: string;
+  /** Latest metadata totals, kept when the operation advances to another step. */
   details?: string;
   request?: DriveReadProgress;
   lastResponse?: Extract<DriveReadProgress, { phase: 'response' }>;
@@ -91,18 +92,28 @@ export class ActivityStore {
       this.pruneFinished();
       this.emit();
     };
+    const activeRequests = new Map<symbol | undefined, DriveReadProgress>();
     return {
       step: (text, progress) => {
         Object.assign(job, {
           step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
-          context: progress?.context, details: progress?.details,
+          context: progress?.context, details: progress?.details ?? job.details,
         });
         this.emit();
       },
       request: request => {
         if (!request && !job.request) return;
-        job.request = request;
-        if (request?.phase === 'response') job.lastResponse = request;
+        if (!request) {
+          activeRequests.clear();
+          job.request = undefined;
+        } else if (request.phase === 'response' || request.phase === 'failed') {
+          activeRequests.delete(request.id);
+          if (request.phase === 'response') job.lastResponse = request;
+          job.request = [...activeRequests.values()].at(-1) ?? request;
+        } else {
+          activeRequests.set(request.id, request);
+          job.request = request;
+        }
         this.emit(true);
       },
       progress: (done, total, current, progressText) => {

@@ -12,12 +12,13 @@ interface DriveReadDetails {
   fields?: string;
 }
 
-export type DriveReadProgress = DriveReadDetails & { startedAt: number } & (
+export type DriveReadProgress = DriveReadDetails & { startedAt: number; id?: symbol } & (
   | { phase: 'authorizing' | 'waiting' }
   | { phase: 'response'; status: number; finishedAt: number }
+  | { phase: 'failed'; during: 'authorizing' | 'waiting'; finishedAt: number }
 );
 
-type ReportDriveRead = (progress: DriveReadProgress) => void;
+export type ReportDriveRead = (progress: DriveReadProgress) => void;
 
 export interface DriveMeta {
   id: string;
@@ -92,6 +93,7 @@ interface DiscoveryChecks {
 
 export class DriveClient {
   private scope?: FolderScope;
+  private reportRequest?: ReportDriveRead;
   constructor(
     private http: HttpFn,
     private token: () => Promise<string>,
@@ -99,19 +101,46 @@ export class DriveClient {
     options?: DriveClientOptions,
   ) { this.scope = options ? new FolderScope(options.syncRoot, options.scopeIdentity) : undefined; }
 
+  /** Observe this operation alone, with the same live scope and transport. */
+  withRequestProgress(report: ReportDriveRead): DriveClient {
+    const drive = new DriveClient(this.http, this.token, this.rootId);
+    drive.scope = this.scope;
+    drive.reportRequest = report;
+    return drive;
+  }
+
+  private requestDetails(req: HttpRequest): DriveReadDetails {
+    const url = new URL(req.url);
+    const file = /^(\/(?:upload\/)?drive\/v[23]\/files)\/[^/]+$/.exec(url.pathname);
+    const media = url.searchParams.get('alt') === 'media' ? '?alt=media' : '';
+    const path = file ? `${file[1]}/{fileId}${media}` : 'Google Drive API';
+    const fields = url.searchParams.get('fields');
+    return { endpoint: `${req.method ?? 'GET'} ${path}`, fields: fields && /^[\w(),*/]+$/.test(fields) ? fields : undefined };
+  }
+
   private async request(req: HttpRequest, guard?: FolderGuard,
     diagnostics?: { details: DriveReadDetails; report: ReportDriveRead }) {
-    if (diagnostics) diagnostics.report({ ...diagnostics.details, phase: 'authorizing', startedAt: performance.now() });
-    const accessToken = await this.token();
-    guard?.assertCurrent();
-    const startedAt = diagnostics ? performance.now() : 0;
-    if (diagnostics) diagnostics.report({ ...diagnostics.details, phase: 'waiting', startedAt });
-    const response = await this.http({ ...req, headers: { Authorization: `Bearer ${accessToken}`, ...req.headers } });
-    guard?.assertCurrent();
-    if (diagnostics) {
-      diagnostics.report({ ...diagnostics.details, phase: 'response', startedAt, finishedAt: performance.now(), status: response.status });
+    const report = diagnostics?.report ?? this.reportRequest;
+    const details = report && { ...(diagnostics?.details ?? this.requestDetails(req)), id: Symbol() };
+    let startedAt = details ? performance.now() : 0;
+    let phase: 'authorizing' | 'waiting' = 'authorizing';
+    if (details) report?.({ ...details, phase, startedAt });
+    try {
+      const accessToken = await this.token();
+      guard?.assertCurrent();
+      phase = 'waiting';
+      if (details) {
+        startedAt = performance.now();
+        report?.({ ...details, phase, startedAt });
+      }
+      const response = await this.http({ ...req, headers: { Authorization: `Bearer ${accessToken}`, ...req.headers } });
+      guard?.assertCurrent();
+      if (details) report?.({ ...details, phase: 'response', startedAt, finishedAt: performance.now(), status: response.status });
+      return response;
+    } catch (error) {
+      if (details) report?.({ ...details, phase: 'failed', during: phase, startedAt, finishedAt: performance.now() });
+      throw error;
     }
-    return response;
   }
 
   private async rawMetadata(id: string, guard: FolderGuard, includeName = false): Promise<ScopeMetadata | undefined> {

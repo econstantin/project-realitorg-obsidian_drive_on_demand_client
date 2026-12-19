@@ -7,7 +7,7 @@ import { isIgnored } from '../mirror/tree-mirror';
 import { toNfc } from '../util/nfc';
 import { isNetworkError } from '../util/network-error';
 import { errorText } from '../util/error-text';
-import { DriveChangesError, isFolder, isGoogleNative, localName, type DriveNode, type DriveReadProgress } from '../drive/drive-client';
+import { DriveChangesError, isFolder, isGoogleNative, localName, type DriveNode, type DriveReadProgress, type ReportDriveRead } from '../drive/drive-client';
 import { CancelledError, isCancelledError } from '../util/cancel-token';
 import type { DiscoveryFolder, DiscoveryOptions } from './folder-root-sync';
 import type { PersistAdapter } from '../auth/token-store';
@@ -41,9 +41,8 @@ export type RemoteScanProgress =
   | { stage: 'probeCursor' | 'verifyRoot' | 'saveCursor' };
 
 type ReportProgress = NonNullable<RemoteScanContext['onProgress']>;
-type ReportRead = (request: DriveReadProgress) => void;
 
-function reportRead(onProgress?: ReportProgress): ReportRead | undefined {
+function reportRead(onProgress?: ReportProgress): ReportDriveRead | undefined {
   return onProgress && (request => onProgress({ stage: 'request', request }));
 }
 
@@ -57,12 +56,13 @@ export interface RemoteScanContext {
 }
 
 interface RemoteDrive {
-  getStartPageToken(report?: ReportRead): Promise<string>;
+  withRequestProgress?(report: ReportDriveRead): RemoteDrive;
+  getStartPageToken(report?: ReportDriveRead): Promise<string>;
   isPresentInSyncRoot?(id: string): Promise<boolean>;
   verifySyncTarget?(id: string, expected: { folder: boolean; path: string; parentId?: string; name?: string }): Promise<void>;
   getRootFolderId(): Promise<string>;
-  fileStatus(fileId: string, report?: ReportRead): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string; mimeType?: string }>;
-  listChanges(pageToken: string, report?: ReportRead): Promise<{
+  fileStatus(fileId: string, report?: ReportDriveRead): Promise<{ gone: true } | { gone: false; parents: string[]; name?: string; mimeType?: string }>;
+  listChanges(pageToken: string, report?: ReportDriveRead): Promise<{
     changes: Change[];
     newStartPageToken?: string;
     nextPageToken?: string;
@@ -92,7 +92,7 @@ export interface RemoteFile {
   size?: string;
 }
 interface RemotePull {
-  refreshFile(path: string): Promise<unknown>;
+  refreshFile(path: string, report?: ReportDriveRead): Promise<unknown>;
 }
 interface RemoteVault {
   rename(oldPath: string, newPath: string): Promise<void>;
@@ -276,7 +276,7 @@ export class RemoteChangeSync {
 
   /** On restart, deferred file IDs are still reconciled with live metadata. */
   private async liveChanges(ids: readonly string[], assertCurrent: () => void, retryPending = false,
-    report?: (done: number, counts: MetadataCounts, fileId?: string) => void, onRead?: ReportRead): Promise<Change[]> {
+    report?: (done: number, counts: MetadataCounts, fileId?: string) => void, onRead?: ReportDriveRead): Promise<Change[]> {
     const changes: Change[] = [];
     const counts = { available: 0, unavailable: 0, deferred: 0 };
     for (const [done, fileId] of ids.entries()) {
@@ -305,16 +305,21 @@ export class RemoteChangeSync {
   }
 
   /** Cache the real id for the current working root, invalidating it on a root change. */
-  private async rootMapping(): Promise<string> {
+  private requestDrive(onRead?: ReportDriveRead): RemoteDrive {
+    const drive = this.opts.drive;
+    return onRead ? drive.withRequestProgress?.(onRead) ?? drive : drive;
+  }
+
+  private async rootMapping(onRead?: ReportDriveRead): Promise<string> {
     const root = this.opts.rootId();
     if (this.rootMappingId?.root !== root) {
-      const id = root === 'root' ? await this.opts.drive.getRootFolderId() : root;
+      const id = root === 'root' ? await this.requestDrive(onRead).getRootFolderId() : root;
       this.rootMappingId = { root, id };
     }
     return this.rootMappingId.id;
   }
 
-  private async discoveryPlan(changes: Change[], root: string, tracked: ReadonlyMap<string, string>) {
+  private async discoveryPlan(changes: Change[], root: string, tracked: ReadonlyMap<string, string>, onRead?: ReportDriveRead) {
     const targets = new Map<string, DiscoveryFolder & { descend: Set<string> }>();
     let full = false;
     let structural = false;
@@ -339,7 +344,7 @@ export class RemoteChangeSync {
 
       let parents = change.parents;
       if (parents?.length !== 1 && !entry) {
-        const status = await this.opts.drive.fileStatus(change.fileId);
+        const status = await this.opts.drive.fileStatus(change.fileId, onRead);
         if (status.gone || status.parents.length === 0) continue;
         parents = status.parents;
       }
@@ -360,7 +365,7 @@ export class RemoteChangeSync {
         }
         if (!/^[\w-]+$/.test(id) || visited.has(id) || visited.size >= 64) { full = true; break; }
         visited.add(id);
-        const folder = await this.folderStatus(id);
+        const folder = await this.folderStatus(id, onRead);
         if (!folder || folder.parents.length > 1) { full = true; break; }
         descend = id;
         id = folder.parents[0];
@@ -370,10 +375,10 @@ export class RemoteChangeSync {
     return { full, structural, targets: [...targets.values()] };
   }
 
-  private async folderStatus(id: string) {
+  private async folderStatus(id: string, onRead?: ReportDriveRead) {
     let folder = this.folders.get(id);
     if (folder === undefined) {
-      const status = await this.opts.drive.fileStatus(id);
+      const status = await this.opts.drive.fileStatus(id, onRead);
       folder = status.gone ? null : { name: status.name, parents: status.parents };
       this.folders.set(id, folder);
     }
@@ -386,7 +391,7 @@ export class RemoteChangeSync {
       if (!context.valid() || this.opts.rootId() !== root) throw new CancelledError();
     };
     assertCurrent();
-    const mapping = await this.rootMapping();
+    const mapping = await this.rootMapping(reportRead(context.onProgress));
     assertCurrent();
     if (this.pendingRoot !== undefined && this.pendingRoot !== root) {
       this.pendingChanges.clear();
@@ -446,7 +451,7 @@ export class RemoteChangeSync {
     assertCurrent();
     if (!probe.nextPageToken && !probe.newStartPageToken) throw new LocalSyncError('Drive changes response omitted its next token');
     context.onProgress?.({ stage: 'verifyRoot' });
-    await this.opts.drive.verifySyncTarget?.(mapping, { folder: true, path: '' });
+    await this.requestDrive(onRead).verifySyncTarget?.(mapping, { folder: true, path: '' });
     assertCurrent();
     this.folders.clear();
     const tracked = this.byId();
@@ -479,11 +484,12 @@ export class RemoteChangeSync {
     const changes = [...feed.changes, ...retry];
     if (changes.length) context.onProgress?.({ stage: 'planChanges', count: changes.length });
     const tracked = changes.length ? this.byId() : new Map<string, string>();
+    const onRead = reportRead(context.onProgress);
     for (const [i, change] of changes.entries()) {
       if (change.removed || !tracked.has(change.fileId) || change.name && change.parents?.length) continue;
       // Partial event metadata describes neither a safe move nor a deletion.
       // Use the live item to decide before applying or planning anything.
-      const [current] = await this.liveChanges([change.fileId], assertCurrent);
+      const [current] = await this.liveChanges([change.fileId], assertCurrent, false, undefined, onRead);
       changes[i] = current;
     }
     const unknownRemoval = changes.some(change => change.removed && !tracked.has(change.fileId));
@@ -496,7 +502,7 @@ export class RemoteChangeSync {
         this.opts.onRemoteChanges?.();
       }
     }
-    const plan = await this.discoveryPlan(changes, mapping, tracked);
+    const plan = await this.discoveryPlan(changes, mapping, tracked, onRead);
     assertCurrent();
     if (changes.length > 0) await this.applyChanges(changes, mapping, assertCurrent, false, context.onProgress);
     else await this.savePendingChanges();
@@ -509,7 +515,7 @@ export class RemoteChangeSync {
       return path === undefined ? [] : [{ ...target, path }];
     });
     if (plan.full && alreadyInventoried) throw new LocalSyncError('Drive changed during reconciliation; verification is pending');
-    const reconcileProjections = (ids: readonly string[]) => this.reconcileProjections(ids, mapping, assertCurrent);
+    const reconcileProjections = (ids: readonly string[]) => this.reconcileProjections(ids, mapping, assertCurrent, context.onProgress);
     const needsInventory = plan.full || context.inventoryDue;
     if (needsInventory) {
       const beforeInventory = new Set(this.byId().keys());
@@ -567,11 +573,13 @@ export class RemoteChangeSync {
     const ordered = changes.filter(c => tracked.has(c.fileId)).sort((a, b) => depth(a.fileId) - depth(b.fileId));
     const removed: string[] = [];
     const failed = new Set<string>();
+    const onRead = reportRead(onProgress);
     for (const [done, change] of ordered.entries()) {
       assertCurrent();
-      onProgress?.({ stage: 'applyChanges', done, total: ordered.length, current: tracked.get(change.fileId) });
+      const current = this.byId();
+      onProgress?.({ stage: 'applyChanges', done, total: ordered.length, current: current.get(change.fileId) });
       try {
-        await this.applyChange(change, root, this.byId(), removed, assertCurrent, recovering);
+        await this.applyChange(change, root, current, removed, assertCurrent, recovering, onRead);
       } catch (error) {
         if (isNetworkError(error) || isCancelledError(error)) throw error;
         failed.add(change.fileId);
@@ -604,7 +612,7 @@ export class RemoteChangeSync {
     });
     await this.applyRemovals(safe, deferRemoval, assertCurrent, true, async path => {
       const entry = this.opts.index.get(path);
-      if (entry && await this.opts.drive.isPresentInSyncRoot?.(entry.driveId)) {
+      if (entry && await this.requestDrive(onRead).isPresentInSyncRoot?.(entry.driveId)) {
         throw new LocalSyncError(`Drive item is present again; retry reconciliation: ${path}`);
       }
     }, onProgress && (progress => onProgress({ stage: 'verifyRemovals', ...progress })));
@@ -614,7 +622,7 @@ export class RemoteChangeSync {
   }
 
   private async applyChange(change: Change, root: string, byId: Map<string, string>, removed: string[],
-    assertCurrent: () => void, recovering: boolean): Promise<void> {
+    assertCurrent: () => void, recovering: boolean, onRead?: ReportDriveRead): Promise<void> {
     const path = byId.get(change.fileId);
     const entry = path === undefined ? undefined : this.opts.index.get(path);
     if (!entry || path === undefined) return;
@@ -628,16 +636,16 @@ export class RemoteChangeSync {
     if (recovering) {
       const name = this.nameOf(path, change.name, entry.mimeType);
       if (change.parents?.length !== 1) throw new LocalSyncError(`Ambiguous Drive ancestry: ${path}`);
-      target = await this.drivePath(name, change.parents, root, new Map(), true);
+      target = await this.drivePath(name, change.parents, root, new Map(), true, onRead);
     } else {
-      target = await this.targetPath(path, change, entry.mimeType, root, byId);
+      target = await this.targetPath(path, change, entry.mimeType, root, byId, onRead);
     }
     assertCurrent();
     if (target === null) { removed.push(path); return; }
     if (target !== path && !isIgnored(target)) {
       if (this.opts.index.has(target)) throw new LocalSyncError(`Rename destination already tracked: ${target}`);
       const rawTarget = isGoogleNative(entry.mimeType) ? target.slice(0, -3) : target;
-      await this.opts.drive.verifySyncTarget?.(change.fileId, { folder: entry.isFolder, path: rawTarget,
+      await this.requestDrive(onRead).verifySyncTarget?.(change.fileId, { folder: entry.isFolder, path: rawTarget,
         name: change.name, parentId: change.parents?.[0] });
       assertCurrent();
       await this.moveLocal(path, target, assertCurrent);
@@ -645,7 +653,7 @@ export class RemoteChangeSync {
     assertCurrent();
     if (!entry.isFolder && !isIgnored(target)) {
       if (this.opts.hasPendingPush?.(target)) throw new LocalSyncError(`Remote edit will retry after the local upload settles: ${target}`);
-      const result = await this.opts.pull.refreshFile(target);
+      const result = await (onRead ? this.opts.pull.refreshFile(target, onRead) : this.opts.pull.refreshFile(target));
       if (result === 'deferred') throw new LocalSyncError(`Remote edit will retry after the local upload settles: ${target}`);
     }
   }
@@ -884,6 +892,7 @@ export class RemoteChangeSync {
     rootMappingId: string,
     byId: Map<string, string>,
     strict = false,
+    onRead?: ReportDriveRead,
   ): Promise<string | null> {
     const segments = [name];
     let parent: string | undefined = parents[0];
@@ -893,7 +902,7 @@ export class RemoteChangeSync {
       if (known !== undefined && this.opts.index.get(known)?.isFolder) return [known, ...segments.reverse()].join('/');
       let folder = this.folders.get(parent);
       if (folder === undefined) {
-        const st = await this.opts.drive.fileStatus(parent);
+        const st = await this.opts.drive.fileStatus(parent, onRead);
         folder = st.gone ? null : { name: st.name, parents: st.parents };
         this.folders.set(parent, folder);
       }
@@ -1027,6 +1036,7 @@ export class RemoteChangeSync {
     mimeType: string,
     rootMappingId: string,
     byId: Map<string, string>,
+    onRead?: ReportDriveRead,
   ): Promise<string | null> {
     if (!c.name) return curPath;
     const name = localName(toNfc(c.name), mimeType);
@@ -1034,6 +1044,6 @@ export class RemoteChangeSync {
       const dir = curPath.split('/').slice(0, -1).join('/');
       return dir ? `${dir}/${name}` : name; // parent unknown: only the name changes
     }
-    return this.drivePath(name, c.parents, rootMappingId, byId);
+    return this.drivePath(name, c.parents, rootMappingId, byId, false, onRead);
   }
 }

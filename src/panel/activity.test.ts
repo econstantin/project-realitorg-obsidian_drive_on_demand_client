@@ -139,7 +139,7 @@ describe('ActivityStore', () => {
 
       expect(diagnostics.setText).toHaveBeenLastCalledWith([
         'Current item: notes/current.md', endpoint, 'Requested fields: trashed,parents,name,mimeType',
-        'Waiting for Drive response · 0:08', 'Last response: HTTP 200 after 0:01',
+        'Waiting for Drive response · 0:08', 'Last response: HTTP 200 after 0:01 · GET /drive/v3/files/{fileId}',
       ].join('\n'));
 
       job.fail('Drive request timed out');
@@ -147,11 +147,49 @@ describe('ActivityStore', () => {
       modal['renderJob'](card as never, store.jobs()[0]);
       expect(diagnostics.setText).toHaveBeenLastCalledWith([
         'Last item: notes/current.md', endpoint, 'Requested fields: trashed,parents,name,mimeType',
-        'Last request stopped while waiting for Drive · 0:08', 'Last response: HTTP 200 after 0:01',
+        'Last request stopped while waiting for Drive · 0:08', 'Last response: HTTP 200 after 0:01 · GET /drive/v3/files/{fileId}',
       ].join('\n'));
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps completed metadata counts and the last HTTP response when the next phase fails', () => {
+    setLang('en');
+    const store = new ActivityStore();
+    const job = store.start('Startup sync');
+    const diagnostics = { setText: vi.fn() };
+    const card = {
+      createDiv: ({ cls }: { cls: string }) => cls === 'dod-job-diagnostics' ? diagnostics : card,
+      createSpan: () => card,
+      setText: vi.fn(),
+    };
+    const modal = new ActivityModal({} as never, store, vi.fn());
+    job.step('Checking Drive metadata', { details: 'Available: 428 · Trashed or unavailable: 0 · Deferred: 0' });
+    job.request({ endpoint: 'GET /drive/v3/files/{fileId}', phase: 'response', status: 200, startedAt: 0, finishedAt: 1000 });
+    job.request();
+    job.step('Applying Drive changes');
+    job.fail('Could not apply change');
+    modal['renderJob'](card as never, store.jobs()[0]);
+
+    expect(diagnostics.setText).toHaveBeenLastCalledWith([
+      'Available: 428 · Trashed or unavailable: 0 · Deferred: 0',
+      'Last response: HTTP 200 after 0:01 · GET /drive/v3/files/{fileId}',
+    ].join('\n'));
+  });
+
+  it('continues showing an in-flight scope check after a parallel request completes', () => {
+    const store = new ActivityStore();
+    const job = store.start('Startup sync');
+    const target = { id: Symbol(), endpoint: 'GET /drive/v3/files/{fileId}', fields: 'name,parents', startedAt: 0 };
+    const root = { id: Symbol(), endpoint: 'GET /drive/v3/files/{fileId}', fields: 'parents', startedAt: 10 };
+    job.request({ ...target, phase: 'waiting' });
+    job.request({ ...root, phase: 'waiting' });
+    job.request({ ...root, phase: 'response', status: 200, finishedAt: 50 });
+    expect(store.running()).toMatchObject({
+      request: { id: target.id, phase: 'waiting' },
+      lastResponse: { id: root.id, phase: 'response', status: 200 },
+    });
   });
 
   it('keeps only the last 6 finished jobs, never drops a running one', () => {

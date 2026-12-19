@@ -7,6 +7,8 @@ import { FolderRootSync } from './panel/folder-root-sync';
 import { PushManager } from './panel/push-manager';
 import { PullManager } from './panel/pull-manager';
 import { RemoteChangeSync } from './panel/remote-change-sync';
+import { ActivityModal } from './panel/activity-modal';
+import type { Job } from './panel/activity';
 import { statusLine } from './panel/sync-status';
 import type { DriveTreeView } from './panel/tree-view';
 import { NetworkError } from './util/network-error';
@@ -238,6 +240,8 @@ describe('sync status after a restart', () => {
       el.appendChild(bandElement(type, childOptions));
     return Object.assign(el, {
       empty: () => el.replaceChildren(),
+      addClass: (cls: string) => el.classList.add(cls),
+      toggleClass: (cls: string, enabled: boolean) => el.classList.toggle(cls, enabled),
       setAttr: (name: string, value: string) => el.setAttribute(name, value),
       setText: (value: string) => { el.textContent = value; },
       createEl: create,
@@ -248,6 +252,97 @@ describe('sync status after a restart', () => {
       },
     });
   }
+
+  function activityCard(plugin: GoogleDriveFodPlugin, job: Job): HTMLElement {
+    const card = bandElement('div');
+    const modal = new ActivityModal({} as never, plugin.activity, vi.fn());
+    modal['renderJob'](card, job);
+    return card;
+  }
+
+  it('updates Settings repair when scheduled inventory starts during its content refresh', async () => {
+    let finishRefresh!: () => void;
+    const refreshing = new Promise<{ pulled: number; conflicts: number; failed: number }>(resolve => {
+      finishRefresh = () => resolve({ pulled: 0, conflicts: 0, failed: 0 });
+    });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    const children = vi.spyOn(DriveClient.prototype, 'children').mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'repair').mockResolvedValue({ renamed: 0, relinked: 0, removed: 0, relinkPending: 0, removalPending: 0, failed: 0 });
+    const refresh = vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockReturnValueOnce(refreshing);
+    const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementation(async ({ inventoryDue, discover }) => {
+      if (inventoryDue) await discover(undefined, false);
+    });
+    const { plugin, activity, view } = await startPlugin();
+    expect(activity.running()).toBeUndefined();
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledOnce();
+    const repairJob = activity.running()!;
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(children).toHaveBeenCalledOnce();
+    const owner = activity.running()!;
+    expect(owner).not.toBe(repairJob);
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    try {
+      expect(activity.jobs().filter(job => job.state === 'running')).toHaveLength(2);
+      expect(repairJob.progressText).toBe('Folders scanned: 0/1 found so far · Files checked: 0/0 found so far');
+      expect(repairJob.step).toBe('Scanning Drive folders… · Hourly check');
+      expect(activityCard(plugin, repairJob).textContent).toContain('Folders scanned: 0/1 found so far');
+      const band = bandElement('div');
+      Reflect.set(view, 'bandEl', band);
+      view['renderBand']();
+      expect(band.textContent).toContain('0/1');
+      expect(activity.running()).toBe(owner);
+    } finally { finishListing(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    expect(owner.state).toBe('done');
+    expect(repairJob.state).toBe('done');
+    expect(scan).toHaveBeenCalledTimes(2); // repair joined instead of starting another inventory
+  });
+
+  it('unpauses the Settings repair card and sidebar when inventory reconnects', async () => {
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.spyOn(RemoteChangeSync.prototype, 'repair').mockResolvedValue({ renamed: 0, relinked: 0, removed: 0, relinkPending: 0, removalPending: 0, failed: 0 });
+    vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockResolvedValue({ pulled: 0, conflicts: 0, failed: 0 });
+    let finishListing!: () => void;
+    const listing = new Promise<[]>(resolve => { finishListing = () => resolve([]); });
+    const children = vi.spyOn(DriveClient.prototype, 'children')
+      .mockRejectedValueOnce(new NetworkError('Synthetic offline failure'))
+      .mockReturnValueOnce(listing);
+    vi.spyOn(DriveClient.prototype, 'verifySyncTarget').mockResolvedValue(undefined);
+    vi.spyOn(RemoteChangeSync.prototype, 'scan')
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(async ({ discover }) => { await discover(undefined, false); });
+    const { plugin, activity, view } = await startPlugin();
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    const job = activity.running()!;
+    const band = bandElement('div');
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+    expect(job.paused).toBe(true);
+    expect(activityCard(plugin, job).classList.contains('is-paused')).toBe(true);
+    expect(band.textContent).toContain('paused');
+    await vi.advanceTimersByTimeAsync(4000); // waitUntilBack's foreground/network grace delay
+    try {
+      expect(children).toHaveBeenCalledTimes(2);
+      view['renderBand']();
+      expect(job.paused).toBe(false);
+      const card = activityCard(plugin, job);
+      expect(card.classList.contains('is-paused')).toBe(false);
+      for (const text of [card.textContent, band.textContent]) {
+        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Folders scanned: 0/1 found so far');
+        expect(text).not.toContain('paused');
+        expect(text).not.toContain('Paused:');
+      }
+    } finally { finishListing(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    expect(job.state).toBe('done');
+  });
 
   it.each(['startup first', 'repair first'])('keeps Settings repair live when it shares startup inventory, %s', async order => {
     let finishListing!: () => void;

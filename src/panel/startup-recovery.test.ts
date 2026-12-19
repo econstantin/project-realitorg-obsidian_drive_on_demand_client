@@ -5,7 +5,7 @@ import { ActivityStore } from './activity';
 import { DriveTreeView } from './tree-view';
 import { SyncStatusStore } from './sync-status';
 import { startupActivity } from './startup-activity';
-import { CancelToken } from '../util/cancel-token';
+import { CancelToken, CancelledError } from '../util/cancel-token';
 import { NetworkError } from '../util/network-error';
 import { setLang } from '../i18n';
 
@@ -48,7 +48,7 @@ function ui(activity: ActivityStore) {
     const card = element();
     modal['renderJob'](card, activity.running()!);
     view['renderBand']();
-    return { activity: card.textContent ?? '', sidebar: band.textContent ?? '', diagnostics: card.querySelector('.dod-job-diagnostics')?.textContent ?? '' };
+    return { paused: card.classList.contains('is-paused'), activity: card.textContent ?? '', sidebar: band.textContent ?? '', diagnostics: card.querySelector('.dod-job-diagnostics')?.textContent ?? '' };
   };
   return { store, band, retry, openActivity, reconnect, render };
 }
@@ -94,6 +94,97 @@ describe('startup recovery UI during real scoped discovery', () => {
       expect(job.plan?.remaining).toEqual([]);
       expect(job.progressText).toBeUndefined();
     }
+  });
+
+  it.each(['finish', 'cancel repair'])('shares observerless background inventory with a later repair: %s', async outcome => {
+    const f = await discoveryFixture([]);
+    f.replayable(); await f.scanner.scan();
+    f.add(item('SUB', 'sub', 'ROOT', true));
+    f.time(3_600_000);
+    const rootEntered = deferred(); const rootRelease = deferred();
+    const subEntered = deferred(); const subRelease = deferred();
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname !== '/drive/v3/files') return;
+      if (url.searchParams.get('q')?.includes("'ROOT'")) { rootEntered.resolve(); await rootRelease.promise; }
+      else { subEntered.resolve(); await subRelease.promise; }
+    });
+    const scan = f.scanner.scan(); // same entry point as a scheduled poll after startup
+    await rootEntered.promise;
+    const owner = f.activity.running()!;
+    const cancel = new CancelToken();
+    const progress = startupActivity(f.activity.start('Settings repair'), cancel);
+    const joined = f.scanner.manual(cancel, progress.report, progress.discovery);
+    const repair = joined.catch((error: unknown) => error);
+    try {
+      expect(f.activity.jobs().filter(job => job.state === 'running')).toHaveLength(2);
+      expect(owner.title).toBe('Discovery');
+      const display = ui(f.activity).render();
+      for (const text of [display.activity, display.sidebar]) {
+        expect(text).toContain('Folders scanned: 0/1 found so far');
+        expect(text).toContain('Hourly check');
+        expect(text).toContain('Save checkpoint');
+      }
+      expect(display.activity).toContain('GET /drive/v3/files');
+      expect(display.activity).toContain('Requested fields: nextPageToken');
+      expect(display.activity).toContain('Waiting for Drive response');
+      expect(display.diagnostics).not.toMatch(/fixture-only|ROOT|SUB|in parents/);
+      rootRelease.resolve(); await subEntered.promise;
+      const advanced = ui(f.activity).render();
+      for (const text of [advanced.activity, advanced.sidebar]) expect(text).toContain('Folders scanned: 1/2 found so far');
+      expect(owner.progressText).toBe('1/2 folders');
+      expect(f.activity.running()?.request?.phase).toBe('waiting');
+      if (outcome === 'cancel repair') {
+        f.activity.running()?.cancel?.();
+        expect(cancel.isCancelled).toBe(true);
+      }
+    } finally { rootRelease.resolve(); subRelease.resolve(); await Promise.all([scan, repair]); }
+    if (outcome === 'cancel repair') expect(await repair).toBeInstanceOf(CancelledError);
+    else expect(await repair).toBeUndefined();
+    expect(owner.state).toBe('done');
+    expect(f.reasons).toEqual(['startup', 'scheduled']);
+    expect(f.scanner.pendingIssue()).toBeUndefined();
+    expect(f.activity.running()?.request).toBeUndefined();
+    expect((await f.checkpoints.cursor.load()).inventoryVerifiedAt).toBe(3_600_000);
+  });
+
+  it('returns both views to live progress after a failed manual inventory is retried', async () => {
+    const f = await discoveryFixture([]);
+    f.replayable(); await f.scanner.scan();
+    const cancel = new CancelToken();
+    const handle = f.activity.start('Settings repair', () => cancel.cancel());
+    const first = startupActivity(handle, cancel);
+    f.before(async request => {
+      if (new URL(request.url).pathname === '/drive/v3/files') throw new NetworkError('Synthetic offline failure');
+    });
+    await expect(f.scanner.manual(cancel, first.report, first.discovery)).rejects.toThrow('Synthetic offline failure');
+    handle.pause(); // resumable() pauses this same job while waiting for reconnection
+    const paused = ui(f.activity).render();
+    expect(paused.paused).toBe(true);
+    expect(paused.activity).toContain('Paused: resumes');
+    expect(paused.sidebar).toContain('paused');
+    const entered = deferred(); const release = deferred();
+    f.before(async request => {
+      if (new URL(request.url).pathname === '/drive/v3/files') { entered.resolve(); await release.promise; }
+    });
+    const resumed = startupActivity(handle, cancel);
+    const retry = f.scanner.manual(cancel, resumed.report, resumed.discovery);
+    await entered.promise;
+    try {
+      const display = ui(f.activity).render();
+      expect(display.paused).toBe(false);
+      for (const text of [display.activity, display.sidebar]) {
+        expect(text).toContain('Recovery 1/3 · Scan Drive folders');
+        expect(text).toContain('Folders scanned: 0/1 found so far');
+        expect(text).not.toContain('paused');
+        expect(text).not.toContain('Paused:');
+      }
+      expect(display.activity).toContain('Waiting for Drive response');
+      expect(f.activity.running()?.cancel).toBeTypeOf('function');
+      expect(f.activity.jobs().filter(job => job.state === 'running')).toHaveLength(1);
+    } finally { release.resolve(); await retry; }
+    expect(f.scanner.pendingIssue()).toBeUndefined();
+    expect(f.activity.running()?.paused).toBe(false);
   });
 
   it('cancels a joining repair without cancelling the shared startup inventory', async () => {

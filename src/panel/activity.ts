@@ -56,6 +56,7 @@ export interface JobStep {
 }
 
 export interface JobHandle {
+  /** Active phase progress resumes a paused job, just like count progress. */
   step(text: string, progress?: JobStep): void;
   setCancel(cancel?: () => void): void;
   request(request?: DriveReadProgress): void;
@@ -110,7 +111,7 @@ export class ActivityStore {
         Object.assign(job, {
           step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
           context: progress?.context, details: progress?.details ?? job.details,
-          progressText: progress?.progressText, plan: progress?.plan,
+          progressText: progress?.progressText, plan: progress?.plan, paused: false,
         });
         this.emit();
       },

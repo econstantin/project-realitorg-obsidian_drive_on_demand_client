@@ -151,7 +151,9 @@ export class IncrementalRootScan<T extends object> {
           if (!targets) { run.inventory = true; this.verified = undefined; }
           const scanReason = recovery ? 'recovery' : targets ? 'driveChanged' : reason ?? 'driveChanged';
           onProgress({ stage: 'inventory', reason: scanReason, full: !targets });
-          const observer: DiscoveryObserver | undefined = run.discoveryObservers.size ? {
+          // Capture discovery even before an Activity subscriber exists. Card
+          // ownership stays with whichever operation started this discovery.
+          const observer: DiscoveryObserver = {
             onStart: (cancel, reason) => {
               run.discovery = { cancel, reason };
               for (const observer of run.discoveryObservers) observer.onStart?.(cancel, reason);
@@ -165,9 +167,11 @@ export class IncrementalRootScan<T extends object> {
               for (const observer of run.discoveryObservers) observer.onFinish?.(error, progress);
               run.discovery = undefined;
             },
-          } : undefined;
-          await this.options.discover(scanReason, token,
-            { ...hooks, targets, deferLocalSweep: true, observer });
+          };
+          await this.options.discover(scanReason, token, {
+            ...hooks, targets, deferLocalSweep: true,
+            ...(run.discoveryObservers.size ? { observer } : { listener: observer }),
+          });
           if (!valid()) throw new CancelledError();
           if (!targets) {
             this.verified = root;

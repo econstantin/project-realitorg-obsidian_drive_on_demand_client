@@ -83,11 +83,13 @@ describe('chosen-folder recursive discovery', () => {
     const f = await fixture(); let release!: () => void; let started!: () => void;
     const begun = new Promise<void>(resolve => { started = resolve; });
     f.children.mockImplementationOnce(async () => { started(); await new Promise<void>(resolve => { release = resolve; }); return []; });
-    const first = f.sync.sync(); const second = f.sync.sync(); await begun;
+    const first = f.sync.sync(undefined, 'startup'); const second = f.sync.sync(undefined, 'manual'); await begun;
     let idle = false; const drained = f.sync.whenIdle().then(() => { idle = true; });
     await Promise.resolve(); expect(idle).toBe(false); expect(f.children).toHaveBeenCalledTimes(1);
     release(); await Promise.all([first, second, drained]);
     expect(idle).toBe(true); expect(f.children).toHaveBeenCalledTimes(1);
+    expect(f.onStart).toHaveBeenCalledWith(expect.anything(), 'startup');
+    expect(f.onStart).toHaveBeenCalledTimes(1);
   });
   it('drains the cancelled old root before running a queued new-root discovery', async () => {
     const f = await fixture(); const original = f.children.getMockImplementation()!;

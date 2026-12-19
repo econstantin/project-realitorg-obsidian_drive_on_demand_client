@@ -401,7 +401,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
     const incrementalScan = new IncrementalRootScan({
       root: () => changingRoot ? null : workingRoot.get(),
       changes: () => remoteSync.scan(),
-      discover: () => rootSync.sync(),
+      discover: reason => rootSync.sync(undefined, reason),
       sweepLocal: valid => rootSync.sweepLocal(valid),
     });
     const scheduler = new SyncScheduler({
@@ -517,8 +517,8 @@ export default class GoogleDriveFodPlugin extends Plugin {
     let waitingDiscoveryJob: JobHandle | undefined;
     const rootSync = new FolderRootSync({
       root: () => changingRoot ? null : workingRoot.get(), drive: this.drive, engine, create, vault: vaultOps,
-      onStart: cancel => {
-        discoveryJob = this.activity.start(t('activity.jobDiscovery'), () => cancel.cancel());
+      onStart: (cancel, reason) => {
+        discoveryJob = this.activity.start(t('activity.jobDiscoveryReason', { reason: t(`activity.discoveryReason.${reason}`) }), () => cancel.cancel());
         statusStore.update({ error: undefined });
       },
       onProgress: progress => {
@@ -758,7 +758,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const allFailed: string[] = [];
         waitingDiscoveryJob = job;
         job.progress(0, 0, undefined, t('activity.discoveryWaiting'));
-        try { await resumable(() => rootSync.sync(cancel)); } catch (error) {
+        try { await resumable(() => rootSync.sync(cancel, 'manual')); } catch (error) {
           if (isCancelledError(error) || isNetworkError(error)) throw error;
           allFailed.push(workingRoot.get()?.name ?? 'folder'); job.issue(allFailed[0], errorText(error));
         } finally { waitingDiscoveryJob = undefined; }

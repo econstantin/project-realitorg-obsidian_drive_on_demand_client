@@ -13,10 +13,14 @@ describe('incremental root reconciliation', () => {
     const scan = new IncrementalRootScan({ root: () => root, changes, discover, sweepLocal, now: () => now, reconcileMs: 100 });
     await scan.scan(); await scan.scan();
     expect(discover).toHaveBeenCalledTimes(1); expect(sweepLocal).toHaveBeenCalledTimes(1);
+    expect(discover).toHaveBeenLastCalledWith('startup');
     changes.mockResolvedValueOnce(true); await scan.scan(); expect(discover).toHaveBeenCalledTimes(2);
+    expect(discover).toHaveBeenLastCalledWith('driveChanged');
     now = 100; await scan.scan(); expect(discover).toHaveBeenCalledTimes(3);
+    expect(discover).toHaveBeenLastCalledWith('scheduled');
     const restarted = new IncrementalRootScan({ root: () => root, changes, discover, sweepLocal });
     await restarted.scan(); expect(discover).toHaveBeenCalledTimes(4);
+    expect(discover).toHaveBeenLastCalledWith('startup');
   });
 
   it('does not repeat an unchanged full inventory until the hourly verification window', async () => {
@@ -40,8 +44,10 @@ describe('incremental root reconciliation', () => {
     await expect(scan.scan()).rejects.toThrow('ambiguous listing');
     expect(sweepLocal).not.toHaveBeenCalled();
     await scan.scan(); expect(discover).toHaveBeenCalledTimes(2);
+    expect(discover).toHaveBeenLastCalledWith('retry');
     await scan.scan(); expect(sweepLocal).toHaveBeenCalledTimes(1);
     scan.invalidate(); await scan.scan(); expect(discover).toHaveBeenCalledTimes(3);
+    expect(discover).toHaveBeenLastCalledWith('retry');
   });
 
   it('retries discovery after a change was acknowledged but its inventory failed', async () => {
@@ -133,10 +139,22 @@ describe('incremental root reconciliation', () => {
     const scan = new IncrementalRootScan({ root: () => root, changes, discover, sweepLocal });
     await scan.scan(); root = { id: 'two' }; await scan.scan();
     expect(discover).toHaveBeenCalledTimes(2);
+    expect(discover).toHaveBeenLastCalledWith('rootChanged');
     changes.mockRejectedValueOnce(new Error('invalid cursor'));
     await expect(scan.scan()).rejects.toThrow('invalid cursor');
     expect(discover).toHaveBeenCalledTimes(3);
+    expect(discover).toHaveBeenLastCalledWith('recovery');
     await scan.scan(); expect(discover).toHaveBeenCalledTimes(4);
+    expect(discover).toHaveBeenLastCalledWith('retry');
     expect(sweepLocal).not.toHaveBeenCalled();
+  });
+
+  it('labels a first scan after selecting a root as a new folder', async () => {
+    let root: { id: string } | null = null;
+    const discover = vi.fn(async () => {});
+    const scan = new IncrementalRootScan({ root: () => root, changes: async () => false, discover, sweepLocal: async () => {} });
+    root = { id: 'selected' };
+    await scan.scan();
+    expect(discover).toHaveBeenCalledWith('rootChanged');
   });
 });

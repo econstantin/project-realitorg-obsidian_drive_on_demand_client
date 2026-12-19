@@ -10,6 +10,9 @@ import type { WorkingRoot } from './working-root';
 import type { SyncEngine } from './sync-engine';
 import type { CreateManager } from './create-manager';
 import type { TreeNode } from './tree-model';
+import type { DiscoveryReason } from './incremental-root-scan';
+
+export type RootSyncReason = DiscoveryReason | 'manual';
 
 export interface DiscoveryProgress {
   phase: 'listing' | 'syncing' | 'uploading';
@@ -26,7 +29,7 @@ export interface FolderRootSyncOptions {
   engine: Pick<SyncEngine, 'syncFileAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
-  onStart?: (cancel: CancelToken) => void;
+  onStart?: (cancel: CancelToken, reason: RootSyncReason) => void;
   onProgress?: (progress: DiscoveryProgress) => void;
   onFinish?: (error: unknown, progress: DiscoveryProgress) => void;
 }
@@ -42,6 +45,7 @@ interface DirectoryListing {
 
 interface DiscoveryRun {
   root: WorkingRoot;
+  reason: RootSyncReason;
   callers: Set<CancelToken>;
   promise: Promise<void>;
 }
@@ -56,14 +60,14 @@ export class FolderRootSync {
 
   whenIdle(): Promise<void> { return this.queue; }
 
-  sync(cancel?: CancelToken): Promise<void> {
+  sync(cancel?: CancelToken, reason: RootSyncReason = 'manual'): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
     if (this.active?.root === root) {
       if (cancel) this.active.callers.add(cancel);
       return this.active.promise;
     }
-    const request: DiscoveryRun = { root, callers: new Set(cancel ? [cancel] : []), promise: Promise.resolve() };
+    const request: DiscoveryRun = { root, reason, callers: new Set(cancel ? [cancel] : []), promise: Promise.resolve() };
     const run = this.queue.then(() => this.apply(request)).finally(() => {
       if (this.active === request) this.active = undefined;
     });
@@ -106,7 +110,7 @@ export class FolderRootSync {
   }
 
   private async apply(request: DiscoveryRun): Promise<void> {
-    const { root, callers } = request;
+    const { root, reason, callers } = request;
     const current = () => this.options.root() === root && this.options.root()?.id === root.id;
     const token = new class extends CancelToken {
       override throwIfCancelled(): void {
@@ -145,7 +149,7 @@ export class FolderRootSync {
     };
     try {
       token.throwIfCancelled();
-      this.options.onStart?.(token);
+      this.options.onStart?.(token, reason);
       prefetch();
       for (let i = 0; i < directories.length; i++) {
         const directory = directories[i];

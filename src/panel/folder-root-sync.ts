@@ -16,6 +16,7 @@ export interface DiscoveryProgress {
   foldersListed: number;
   foldersFound: number;
   filesProcessed: number;
+  filesFound: number;
   current: string;
 }
 
@@ -113,7 +114,7 @@ export class FolderRootSync {
         if (!current() || [...callers].some(c => c.isCancelled)) throw new CancelledError();
       }
     }();
-    const progress: DiscoveryProgress = { phase: 'listing', foldersListed: 0, foldersFound: 1, filesProcessed: 0, current: root.name };
+    const progress: DiscoveryProgress = { phase: 'listing', foldersListed: 0, foldersFound: 1, filesProcessed: 0, filesFound: 0, current: root.name };
     const report = (phase: DiscoveryProgress['phase'], path: string) => {
       progress.phase = phase; progress.current = path || root.name;
       this.options.onProgress?.({ ...progress });
@@ -186,6 +187,7 @@ export class FolderRootSync {
           for (const node of directory.children) identities.set(node.id, node.path);
           progress.foldersListed++;
           progress.foldersFound += directory.children.filter(n => n.isFolder).length;
+          progress.filesFound += directory.children.filter(n => !n.isFolder).length;
           report('syncing', directory.path);
           let failed: string[] = [];
           if (directory.node) {

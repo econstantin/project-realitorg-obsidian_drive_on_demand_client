@@ -46,6 +46,17 @@ async function fixture(mobile = false) {
 }
 
 describe('chosen-folder recursive discovery', () => {
+  it('reports checked and found file totals as complete folder listings arrive', async () => {
+    const f = await fixture(true);
+    f.setPlan([node('root.md'), node('docs', true), node('docs/note.md'), node('docs/image.png')]);
+    await f.sync.sync();
+    expect(f.onProgress).toHaveBeenCalledWith(expect.objectContaining({ foldersListed: 1, foldersFound: 2, filesProcessed: 0, filesFound: 1 }));
+    expect(f.onProgress).toHaveBeenCalledWith(expect.objectContaining({ foldersListed: 2, foldersFound: 2, filesProcessed: 1, filesFound: 3 }));
+    expect(f.onFinish).toHaveBeenCalledWith(undefined, expect.objectContaining({ foldersListed: 2, filesProcessed: 3, filesFound: 3 }));
+    expect(f.content.get('docs/note.md')).toBe('remote');
+    expect(f.content.has('docs/image.png')).toBe(false);
+  });
+
   it('discovers new root files, subfolders and grandchildren on repeated passes', async () => {
     const f = await fixture(); f.setPlan([node('one.md')]); await f.sync.sync();
     f.setPlan([node('one.md'), node('new', true), node('new/deep', true), node('new/deep/two.md')]); await f.sync.sync();

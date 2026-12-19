@@ -1,7 +1,7 @@
 import { errorText } from '../util/error-text';
 // src/panel/tree-view.ts
 import { ItemView, WorkspaceLeaf, Notice, setIcon } from 'obsidian';
-import { statusLine, type SyncStatusStore } from './sync-status';
+import { runningJobStatusText, statusLine, type SyncStatusStore } from './sync-status';
 import type { ActivityStore } from './activity';
 
 /** What the panel shows and triggers around synchronization (provided by the plugin). */
@@ -91,17 +91,19 @@ export class DriveTreeView extends ItemView {
     else if (running && line.tone !== 'error') {
       line = running.paused
         ? { tone: 'warn', text: t('band.paused', { title: running.title }) }
-        : { tone: 'busy', text: running.total > 0 ? t('band.job', { title: running.title, done: running.done, total: running.total }) : running.progressText ? `${running.title} · ${running.progressText}` : running.title };
+        : { tone: 'busy', text: runningJobStatusText(running) };
     } else if (awaiting?.action && line.tone === 'ok') {
       line = { tone: 'warn', text: awaiting.action.label };
     }
+    const discoveryLines = running && line.tone === 'busy' && running.total === 0 && running.progressText?.includes('\n')
+      ? line.text.split('\n') : undefined;
     el.empty();
-    el.className = `gdrive-fod-band is-${line.tone} is-clickable`;
+    el.className = `gdrive-fod-band is-${line.tone} is-clickable${discoveryLines ? ' is-discovery' : ''}`;
     el.onclick = () => src.openActivity();
     el.setAttr('aria-label', t('band.openActivity'));
     const icon = el.createSpan({ cls: 'gdrive-fod-band-icon' });
     setIcon(icon, line.tone === 'ok' ? 'check-circle-2' : line.tone === 'busy' ? 'refresh-cw' : line.tone === 'warn' ? (this.signedOut ? 'user-x' : running?.paused ? 'pause-circle' : awaiting && !running ? 'inbox' : 'cloud-off') : 'alert-triangle');
-    el.createSpan({ cls: 'gdrive-fod-band-text', text: line.text });
+    el.createSpan({ cls: 'gdrive-fod-band-text', text: discoveryLines?.[0] ?? line.text });
     const actions = el.createDiv({ cls: 'gdrive-fod-band-actions' });
     const chip = (label: string, cls: string, onClick: () => void, iconName?: string) => {
       const b = actions.createEl('button', { cls: `gdrive-fod-chip ${cls}` });
@@ -114,6 +116,10 @@ export class DriveTreeView extends ItemView {
     if (line.action === 'retry') chip(t('band.retry'), '', () => src.retry());
     if (snap.conflicts > 0) chip(t('band.conflicts', { count: snap.conflicts }), 'is-warning', () => src.openConflicts(), 'git-merge');
     chip(t('band.activity'), 'is-quiet', () => src.openActivity(), 'activity');
+    if (discoveryLines) {
+      const counts = el.createDiv({ cls: 'gdrive-fod-band-counts' });
+      for (const count of discoveryLines.slice(1)) counts.createDiv({ text: count });
+    }
     if (running && running.total > 0) {
       const bar = el.createDiv({ cls: 'gdrive-fod-band-bar' });
       bar.createDiv({ cls: 'gdrive-fod-band-fill' }).setCssProps({ '--dod-progress': `${Math.round((running.done / running.total) * 100)}%` });

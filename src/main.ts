@@ -522,10 +522,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
         statusStore.update({ error: undefined });
       },
       onProgress: progress => {
-        const phase = t(progress.phase === 'listing' ? 'activity.discoveryListing' : progress.phase === 'syncing' ? 'activity.discoverySyncing' : 'activity.discoveryUploading');
-        const text = t('activity.discoveryProgress', {
-          phase, listed: progress.foldersListed, found: progress.foldersFound, files: progress.filesProcessed,
-        });
+        const text = `${t('activity.discoveryFolders', { done: progress.foldersListed, found: progress.foldersFound })}\n${t('activity.discoveryFiles', { done: progress.filesProcessed, found: progress.filesFound })}`;
         discoveryJob?.progress(progress.filesProcessed, 0, progress.current, text);
         waitingDiscoveryJob?.progress(progress.filesProcessed, 0, progress.current, text);
       },

@@ -22,8 +22,9 @@ The vault's configuration and plugin credentials remain excluded from normal syn
 Initial discovery validates each folder's complete listing, then downloads eligible
 files before scanning the remaining folders. Notes can appear while the rest of a
 large vault is still being discovered. **See activity** and the Drive panel show
-folders scanned, files checked, and the current folder or file. The folder count
-can grow as subfolders are found; it is not a fixed-total download percentage.
+the status, folders scanned/found, and files checked/found on separate lines.
+The current folder or file appears in Activity. The totals grow as folder listings
+arrive; these counts are not a fixed-total download percentage.
 Overlapping discovery requests share the running scan. Completed downloads and
 their sync baselines survive cancellation or restart; an unfinished scan resumes
 by discovering again without replacing those copies. Ambiguous names block the

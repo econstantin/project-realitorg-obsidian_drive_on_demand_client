@@ -95,8 +95,8 @@ export interface RemoteChangeSyncOptions {
   /** A NEW file appeared on Drive in a fully synced folder: re-syncs that folder
    *  (materializes the new items, idempotent). */
   resyncFullFolder?: (folderPath: string) => Promise<void>;
-  /** Drive reported changes (tracked or not): the panel must re-read the tree,
-   *  its persistent cache never expires on its own. */
+  /** Relevant Drive changes, including content-only edits, invalidate the
+   *  panel's persistent tree cache. */
   onRemoteChanges?: () => void;
   /** True if `path` (or its content) has local changes not yet pushed. */
   hasPendingPush?: (path: string) => boolean;
@@ -141,6 +141,7 @@ export class RemoteChangeSync {
     return run;
   }
 
+  /** Apply the change feed and report whether a full root discovery is needed. */
   scan(): Promise<boolean> { return this.run(() => this.scanNow()); }
   reconcileOrphans(paths: string[]): Promise<void> { return this.run(() => this.reconcileOrphansNow(paths)); }
   repair(options: RepairOptions = {}): Promise<RepairResult> { return this.run(() => this.repairNow(options)); }
@@ -205,23 +206,35 @@ export class RemoteChangeSync {
     return this.rootMappingId.id;
   }
 
-  /** Untracked changes elsewhere in the account do not require a new inventory
-   * of the selected root. Unknown ancestry is treated as relevant so discovery
-   * remains the safe fallback. */
-  private async changeTouchesRoot(
-    change: { fileId: string; removed: boolean; parents?: string[] },
+  /** A complete, unchanged projection of an already-synced file can be handled
+   * by applyChanges alone. Structural or uncertain changes need a new inventory. */
+  private async classifyChange(
+    change: { fileId: string; removed: boolean; name?: string; parents?: string[]; mimeType?: string },
     rootMappingId: string,
-    tracked: ReadonlySet<string>,
-  ): Promise<boolean> {
-    if (change.fileId === rootMappingId || tracked.has(change.fileId)) return true;
-    if (!change.parents?.length) return true;
+    tracked: ReadonlyMap<string, string>,
+  ): Promise<'unrelated' | 'incremental' | 'discovery'> {
+    if (change.fileId === rootMappingId) return 'discovery';
+    const path = tracked.get(change.fileId);
+    if (path !== undefined) {
+      const entry = this.opts.index.get(path);
+      const separator = path.lastIndexOf('/');
+      const parentPath = separator < 0 ? '' : path.slice(0, separator);
+      const parent = parentPath ? this.opts.index.get(parentPath) : undefined;
+      const expectedParent = parentPath ? (parent?.isFolder ? parent.driveId : undefined) : rootMappingId;
+      const expectedName = change.name && change.mimeType ? localName(toNfc(change.name), change.mimeType) : undefined;
+      return !change.removed && entry && !entry.isFolder && entry.hydrated && this.opts.state.isSynced(path)
+        && change.mimeType === entry.mimeType && expectedName === path.slice(separator + 1)
+        && change.parents?.length === 1 && change.parents[0] === expectedParent
+        ? 'incremental' : 'discovery';
+    }
+    if (!change.parents?.length) return 'discovery';
     const pending = [...change.parents.map(id => ({ id, depth: 0 }))];
     const visited = new Set<string>();
     while (pending.length) {
       const { id, depth } = pending.pop()!;
-      if (id === rootMappingId || tracked.has(id)) return true;
+      if (id === rootMappingId || tracked.has(id)) return 'discovery';
       if (visited.has(id)) continue;
-      if (depth >= 64 || !/^[\w-]+$/.test(id)) return true;
+      if (depth >= 64 || !/^[\w-]+$/.test(id)) return 'discovery';
       visited.add(id);
       let folder = this.folders.get(id);
       if (folder === undefined) {
@@ -231,13 +244,13 @@ export class RemoteChangeSync {
           this.folders.set(id, folder);
         } catch (error) {
           if (isNetworkError(error)) throw error;
-          return true;
+          return 'discovery';
         }
       }
-      if (!folder) return true;
+      if (!folder) return 'discovery';
       for (const parent of folder.parents) pending.push({ id: parent, depth: depth + 1 });
     }
-    return false;
+    return 'unrelated';
   }
 
   private async scanNow(): Promise<boolean> {
@@ -255,14 +268,17 @@ export class RemoteChangeSync {
     // continue while blocked items remain retryable after restart.
     let pageToken: string | undefined = this.token;
     const visited = new Set<string>();
-    let any = retrying;
+    let relevant = retrying;
+    let needsDiscovery = retrying;
     while (pageToken) {
       if (visited.has(pageToken)) throw new LocalSyncError('Drive changes pagination repeated a token');
       visited.add(pageToken);
       const r = await this.opts.drive.listChanges(pageToken);
-      const tracked = new Set(this.byId().keys());
+      const tracked = this.byId();
       for (const change of r.changes) {
-        if (await this.changeTouchesRoot(change, rootMappingId, tracked)) { any = true; break; }
+        const kind = await this.classifyChange(change, rootMappingId, tracked);
+        if (kind !== 'unrelated') relevant = true;
+        if (kind === 'discovery') { needsDiscovery = true; break; }
       }
       await this.applyChanges(r.changes, rootMappingId);
       const next = r.nextPageToken ?? r.newStartPageToken;
@@ -270,10 +286,10 @@ export class RemoteChangeSync {
       if (next !== this.token) await this.saveToken(next);
       pageToken = r.nextPageToken;
     }
-    if (any) this.opts.onRemoteChanges?.();
+    if (relevant) this.opts.onRemoteChanges?.();
     const issue = this.pendingIssue();
     if (issue) throw new LocalSyncError(issue);
-    return any;
+    return needsDiscovery;
   }
 
   private async applyChanges(

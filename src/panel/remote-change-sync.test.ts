@@ -18,7 +18,7 @@ function ad() {
 const fileEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'text/markdown', isFolder: false, hydrated: true, pinned: true, syncedHash: hashContent(''), md5Checksum: md5(new ArrayBuffer(0)) });
 const folderEntry = (driveId: string): MirrorEntry => ({ driveId, mimeType: 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true });
 
-type Change = { fileId: string; removed: boolean; name?: string; parents?: string[] };
+type Change = { fileId: string; removed: boolean; name?: string; parents?: string[]; mimeType?: string };
 function makeDrive(changes: Change[], rootId = 'REALROOT') {
   return {
     getStartPageToken: vi.fn(async () => 'START'),
@@ -303,6 +303,66 @@ describe('RemoteChangeSync', () => {
     expect(discover).toHaveBeenCalledTimes(1);
     expect(sweepLocal).toHaveBeenCalledTimes(1);
     expect(f.raw.changesToken).toBe('NEXT');
+  });
+
+  it('refreshes a tracked content edit without restarting discovery', async () => {
+    const f = await setup([], async (index, state) => {
+      await index.set('note.md', fileEntry('NOTE'));
+      await state.setFileSynced('note.md', true);
+    });
+    const root = { id: 'REALROOT' };
+    const discover = vi.fn(async () => {}); const sweepLocal = vi.fn(async () => {});
+    const scan = new IncrementalRootScan({ root: () => root, changes: () => f.rcs.scan(), discover, sweepLocal });
+    await scan.scan();
+    f.drive.listChanges.mockResolvedValueOnce({ changes: [
+      { fileId: 'NOTE', removed: false, name: 'note.md', parents: ['REALROOT'], mimeType: 'text/markdown' },
+    ], newStartPageToken: 'AFTER' });
+    await scan.scan();
+    expect(f.pull.refreshFile).toHaveBeenCalledWith('note.md');
+    expect(f.onRemoteChanges).toHaveBeenCalledTimes(1);
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(sweepLocal).toHaveBeenCalledTimes(1);
+    expect(f.raw.changesToken).toBe('AFTER');
+  });
+
+  it.each([
+    { path: 'dir/note.md', name: 'note.md', mimeType: 'text/markdown' },
+    { path: 'dir/Budget.md', name: 'Budget', mimeType: 'application/vnd.google-apps.document' },
+  ])('handles a nested tracked $mimeType without rediscovering the tree', async ({ path, name, mimeType }) => {
+    const f = await setup([{ fileId: 'NOTE', removed: false, name, parents: ['DIR'], mimeType }], async (index, state) => {
+      await index.set('dir', folderEntry('DIR'));
+      await index.set(path, { ...fileEntry('NOTE'), mimeType });
+      await state.setFileSynced(path, true);
+    });
+    expect(await f.rcs.scan()).toBe(false);
+    expect(f.pull.refreshFile).toHaveBeenCalledWith(path);
+    expect(f.onRemoteChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('still requests discovery for tracked structural or incomplete changes', async () => {
+    const seed = async (index: MirrorIndex, state: SelectiveSyncState) => {
+      await index.set('note.md', fileEntry('NOTE'));
+      await state.setFileSynced('note.md', true);
+    };
+    const rename = await setup([{ fileId: 'NOTE', removed: false, name: 'renamed.md', parents: ['REALROOT'], mimeType: 'text/markdown' }], seed);
+    expect(await rename.rcs.scan()).toBe(true);
+    expect(rename.vault.rename).toHaveBeenCalledWith('note.md', 'renamed.md');
+
+    const moved = await setup([{ fileId: 'NOTE', removed: false, name: 'note.md', parents: ['DIR'], mimeType: 'text/markdown' }],
+      async (index, state) => { await seed(index, state); await index.set('dir', folderEntry('DIR')); });
+    expect(await moved.rcs.scan()).toBe(true);
+    expect(moved.vault.rename).toHaveBeenCalledWith('note.md', 'dir/note.md');
+
+    const unknown = await setup([{ fileId: 'NOTE', removed: false, name: 'note.md', parents: ['REALROOT'] }], seed);
+    expect(await unknown.rcs.scan()).toBe(true); // missing type cannot prove a content-only edit
+
+    const partial = await setup([{ fileId: 'NOTE', removed: false, name: 'note.md', parents: ['REALROOT'], mimeType: 'text/markdown' }],
+      async (index, _state) => { await index.set('note.md', { ...fileEntry('NOTE'), hydrated: false }); });
+    expect(await partial.rcs.scan()).toBe(true); // incomplete download still needs discovery
+
+    const folder = await setup([{ fileId: 'DIR', removed: false, name: 'dir', parents: ['REALROOT'], mimeType: 'application/vnd.google-apps.folder' }],
+      async (index, _state) => { await index.set('dir', folderEntry('DIR')); });
+    expect(await folder.rcs.scan()).toBe(true);
   });
 
   it('requests discovery when an untracked change has unknown ancestry', async () => {

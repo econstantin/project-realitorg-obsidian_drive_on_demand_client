@@ -18,6 +18,7 @@ export class IncrementalRootScan<T extends object> {
   private sweepIssue?: Error;
   constructor(private options: {
     root: () => T | null;
+    /** Applies remote changes; true only if the root inventory may have changed. */
     changes: () => Promise<boolean>;
     discover: (reason: DiscoveryReason) => Promise<void>;
     sweepLocal: (valid: () => boolean) => Promise<void>;

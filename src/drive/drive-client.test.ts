@@ -244,7 +244,7 @@ describe('DriveClient.getStartPageToken / listChanges', () => {
   it('listChanges reports fileId + removed (removed or trashed) + current name/parents', async () => {
     const http = vi.fn(async () => res(200, {
       changes: [
-        { fileId: 'A', file: { name: 'Renamed.md', parents: ['P1'], trashed: false } },
+        { fileId: 'A', file: { name: 'Renamed.md', parents: ['P1'], trashed: false, headRevisionId: 'r2', md5Checksum: 'checksum' } },
         { fileId: 'B', removed: true },
         { fileId: 'C', file: { trashed: true } },
       ],
@@ -252,14 +252,14 @@ describe('DriveClient.getStartPageToken / listChanges', () => {
     })) as unknown as HttpFn;
     const r = await new DriveClient(http, token).listChanges('TOK1');
     expect(r.changes).toEqual([
-      { fileId: 'A', removed: false, name: 'Renamed.md', parents: ['P1'], mimeType: undefined },
-      { fileId: 'B', removed: true, name: undefined, parents: undefined, mimeType: undefined },
-      { fileId: 'C', removed: true, name: undefined, parents: undefined, mimeType: undefined },
+      { fileId: 'A', removed: false, name: 'Renamed.md', parents: ['P1'], mimeType: undefined, headRevisionId: 'r2', md5Checksum: 'checksum' },
+      { fileId: 'B', removed: true, name: undefined, parents: undefined, mimeType: undefined, headRevisionId: undefined, md5Checksum: undefined },
+      { fileId: 'C', removed: true, name: undefined, parents: undefined, mimeType: undefined, headRevisionId: undefined, md5Checksum: undefined },
     ]);
     expect(r.newStartPageToken).toBe('TOK2');
     const call = vi.mocked(http).mock.calls[0][0];
     expect(call.url).toContain('pageToken=TOK1');
-    expect(call.url).toContain(encodeURIComponent('file(name,parents,trashed,mimeType)'));
+    expect(call.url).toContain(encodeURIComponent('file(name,parents,trashed,mimeType,headRevisionId,md5Checksum)'));
   });
 
   it.each([

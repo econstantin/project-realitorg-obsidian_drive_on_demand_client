@@ -1,5 +1,5 @@
 import type { VaultOps } from '../mirror/tree-mirror';
-import type { DriveClient, ReportDriveRead } from '../drive/drive-client';
+import type { DriveClient, DriveMeta, ReportDriveRead } from '../drive/drive-client';
 import type { MirrorIndex } from '../mirror/mirror-index';
 import type { SelectiveSyncState } from './selective-sync-state';
 import { hashContent } from '../util/content-hash';
@@ -12,6 +12,7 @@ import { isNetworkError } from '../util/network-error';
 import { errorText } from '../util/error-text';
 
 export type RefreshResult = 'up-to-date' | 'pulled' | 'conflict' | 'not-synced' | 'deferred';
+type ContentHint = Pick<DriveMeta, 'headRevisionId' | 'md5Checksum'> & { fileId: string };
 
 export interface PullManagerOptions {
   vault: VaultOps;
@@ -35,12 +36,12 @@ export class PullManager {
     return (this.opts.now ?? (() => defaultConflictLabel()))();
   }
 
-  refreshFile(path: string, report?: ReportDriveRead): Promise<RefreshResult> {
-    const refresh = () => this.refreshNow(path, report);
+  refreshFile(path: string, report?: ReportDriveRead, knownContent?: ContentHint): Promise<RefreshResult> {
+    const refresh = () => this.refreshNow(path, report, knownContent);
     return this.opts.locks ? this.opts.locks.run(path, refresh) : refresh();
   }
 
-  private async refreshNow(path: string, report?: ReportDriveRead): Promise<RefreshResult> {
+  private async refreshNow(path: string, report?: ReportDriveRead, knownContent?: ContentHint): Promise<RefreshResult> {
     const entry = this.opts.index.get(path);
     if (!entry || !this.opts.state.isSynced(path)) return 'not-synced';
     const driveId = entry.driveId;
@@ -48,6 +49,11 @@ export class PullManager {
       && entry.driveId === driveId && this.opts.state.isSynced(path);
     if (isGoogleNative(entry.mimeType)) return 'up-to-date'; // static link, nothing to re-download/compare
     if (this.opts.hasLocalPending?.(path)) return 'deferred';
+    // A matching feed revision needs no transfer. Changed/unknown revisions
+    // still take the normal live metadata and authorized download path.
+    if (entry.hydrated && knownContent?.fileId === driveId && knownContent.headRevisionId
+      && knownContent.headRevisionId === entry.headRevisionId
+      && (!knownContent.md5Checksum || !entry.md5Checksum || knownContent.md5Checksum === entry.md5Checksum)) return 'up-to-date';
     const drive = report ? this.opts.drive.withRequestProgress(report) : this.opts.drive;
     const remote = await drive.getRevision(driveId);
     if (!isCurrent()) return 'not-synced';

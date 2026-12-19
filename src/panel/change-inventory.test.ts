@@ -16,6 +16,45 @@ const deferred = () => {
 };
 
 describe('change feed through scoped discovery and durable storage', () => {
+  it.each([false, true])('replays an applied edit after a failed cursor save (restart=%s)', async restart => {
+    const note = item('NOTE', 'note.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    note.headRevisionId = 'r2';
+    f.changes([note]); f.setRemoteText(note.id, 'updated bytes');
+    const save = vi.spyOn(f.checkpoints.cursor, 'save').mockRejectedValueOnce(new Error('cursor save failed'));
+    await expect(f.scanner.scan()).rejects.toThrow('cursor save failed');
+    expect(f.files.get('note.md')).toBe('updated bytes');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '0', inventoryVerifiedAt: 0 });
+    const disk = await f.restart();
+    expect(disk.index.get('note.md')).toMatchObject({ headRevisionId: 'r2', syncedHash: hashContent('updated bytes') });
+    save.mockRestore(); f.requests.length = 0; f.time(30_000);
+    await (restart ? disk : f).scanner.scan();
+    expect(listed(f.requests)).toEqual([]);
+    expect(f.requests.some(request => request.url.includes('alt=media'))).toBe(false);
+    expect(f.files.get('note.md')).toBe('updated bytes');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '1', pendingChanges: [] });
+  });
+
+  it.each([false, true])('holds the cursor when a deferred edit cannot be saved (restart=%s)', async restart => {
+    const note = item('NOTE', 'note.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    note.headRevisionId = 'r2';
+    f.pendingLocal.add('note.md'); f.changes([note]); f.setRemoteText(note.id, 'remote bytes');
+    const save = vi.spyOn(f.checkpoints.cursor, 'save').mockRejectedValueOnce(new Error('deferred save failed'));
+    await expect(f.scanner.scan()).rejects.toThrow('deferred save failed');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '0', pendingChanges: [] });
+    expect(f.files.get('note.md')).toBe('downloaded note');
+    save.mockRestore(); f.pendingLocal.clear(); f.time(30_000);
+    const resumed = restart ? await f.restart() : f;
+    await resumed.scanner.scan();
+    const disk = await f.restart();
+    expect(disk.index.get('note.md')).toMatchObject({ driveId: note.id, headRevisionId: 'r2', syncedHash: hashContent('remote bytes') });
+    expect(f.files.get('note.md')).toBe('remote bytes');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '1', pendingChanges: [] });
+  });
+
   it('recovers pending local work and polls the saved cursor without listing folders after a restart', async () => {
     const f = await discoveryFixture([item('DIR', 'dir', 'ROOT', true), item('NOTE', 'note.md', 'DIR')]);
     f.replayable();
@@ -421,6 +460,7 @@ describe('change feed through scoped discovery and durable storage', () => {
     f.requests.length = 0;
     f.changes([{ ...note, mimeType: 'text/plain' }]); // Drive's multipart upload echo
     await f.scanner.scan();
+    expect(f.requests).toHaveLength(1); // The feed already identifies the synced content revision.
     expect(listed(f.requests)).toEqual([]);
     expect(f.requests.some(r => r.url.includes('alt=media'))).toBe(false);
     expect(f.files.get('dir/note.md')).toBe('offline edit');
@@ -428,6 +468,85 @@ describe('change feed through scoped discovery and durable storage', () => {
     expect(restored.index.get('dir/note.md')).toMatchObject({ driveId: 'NOTE', headRevisionId: 'r2', syncedHash: hashContent('new revision') });
     expect(restored.state.isSynced('dir/note.md')).toBe(true);
     expect((await f.checkpoints.cursor.load()).changesToken).toBe('2');
+  });
+
+  it.each([false, true])('refreshes a deferred matching revision after restart (repeated echo=%s)', async repeatedEcho => {
+    const note = item('NOTE', 'note.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    f.pendingLocal.add('note.md'); f.changes([note]);
+    await expect(f.scanner.scan()).rejects.toThrow('Remote edit will retry');
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '1', pendingChanges: [expect.objectContaining({ fileId: note.id })] });
+    f.pendingLocal.clear(); note.headRevisionId = 'r2';
+    f.setRemoteText(note.id, 'newer remote bytes'); // No new event. The deferred item requires a live retry.
+    if (repeatedEcho) f.changes([{ ...note, headRevisionId: 'r' }]);
+    f.requests.length = 0;
+    const disk = await f.restart();
+    await disk.scanner.scan();
+    expect(f.files.get('note.md')).toBe('newer remote bytes');
+    expect(disk.index.get('note.md')).toMatchObject({ headRevisionId: 'r2', syncedHash: hashContent('newer remote bytes') });
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ pendingChanges: [] });
+    expect(f.requests.some(request => request.url.includes('alt=media'))).toBe(true);
+  });
+
+  it('validates a matching-revision rename before moving the local file', async () => {
+    const note = item('NOTE', 'before.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    note.name = 'after.md'; f.changes([note]); f.requests.length = 0;
+    let validated = false;
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (!validated && url.pathname.endsWith('/files/NOTE') && url.searchParams.get('fields')?.includes('parents')) {
+        expect(f.files.has('before.md')).toBe(true);
+        expect(f.files.has('after.md')).toBe(false);
+        validated = true;
+      }
+    });
+    await f.scanner.scan();
+    expect(validated).toBe(true);
+    expect(f.requests.some(request => new URL(request.url).searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum')).toBe(false);
+    expect(f.requests.some(request => request.url.includes('/files/NOTE'))).toBe(true);
+    expect(f.files.has('before.md')).toBe(false);
+    expect(f.files.get('after.md')).toBe('downloaded note');
+    const disk = await f.restart();
+    expect(disk.index.get('after.md')).toMatchObject({ driveId: note.id, headRevisionId: 'r' });
+    expect(disk.state.isSynced('after.md')).toBe(true);
+  });
+
+  it.each(['changed', 'missing', 'partial'] as const)('reads fresh content metadata for a %s feed hint', async hint => {
+    const note = item('NOTE', 'note.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    note.headRevisionId = 'r3'; f.setRemoteText(note.id, 'latest remote content');
+    f.changes([{ ...note, headRevisionId: hint === 'changed' ? 'r2' : hint === 'partial' ? 'r' : undefined,
+      parents: hint === 'partial' ? undefined : note.parents }]);
+    f.requests.length = 0;
+    await f.scanner.scan();
+    expect(f.requests.some(request => new URL(request.url).searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum')).toBe(true);
+    expect(f.requests.filter(request => request.url.includes('alt=media'))).toHaveLength(1);
+    expect(f.files.get('note.md')).toBe('latest remote content');
+    const disk = await f.restart();
+    expect(disk.index.get('note.md')).toMatchObject({ headRevisionId: 'r3', syncedHash: hashContent('latest remote content') });
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ changesToken: '1', pendingChanges: [] });
+  });
+
+  it('rejects an out-of-root rename even when its feed revision matches', async () => {
+    const note = item('NOTE', 'before.md');
+    const f = await discoveryFixture([note]);
+    f.replayable(); await f.scanner.scan();
+    note.name = 'after.md'; f.changes([note]); f.requests.length = 0;
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/files/NOTE')) note.parents = ['OUTSIDE'];
+    });
+    await expect(f.scanner.scan()).rejects.toThrow('Drive item moved, was renamed, or changed type during discovery');
+    expect(f.files.get('before.md')).toBe('downloaded note');
+    expect(f.files.has('after.md')).toBe(false);
+    expect(f.requests.some(request => request.url.includes('alt=media'))).toBe(false);
+    const disk = await f.restart();
+    expect(disk.index.get('before.md')?.driveId).toBe(note.id);
+    expect(await f.checkpoints.cursor.load()).toMatchObject({ pendingChanges: [expect.objectContaining({ fileId: note.id })] });
   });
   it('coalesces an incomplete folder event and a shallow child target, preserving the full ancestor', async () => {
     const parent = item('TOP', 'top', 'ROOT', true);

@@ -41,6 +41,8 @@ describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', ()
     f.setRemoteText(files[0].id, 'edited note');
     f.changes([files[0]]);
     const trackedEdit = await measure();
+    f.changes([files[0]]);
+    const uploadEcho = await measure();
     const added = [item('NEWF', 'new-folder', 'D0', true), item('NEWN', 'new.md', 'NEWF')];
     items.push(...added); f.changes(added);
     for (const entry of added) f.metas.set(entry.id, entry);
@@ -51,7 +53,9 @@ describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', ()
     const repeatedError = await measure(true);
     f.time(30_000);
     const retriedError = await measure(true);
-    console.log(JSON.stringify({ initial, repeat, unrelated, trackedEdit, incremental, changesError, repeatedError, retriedError, downloaded: f.files.size }));
+    console.log(JSON.stringify({ initial, repeat, unrelated, trackedEdit, uploadEcho, incremental, changesError, repeatedError, retriedError, downloaded: f.files.size }));
+    expect(repeat).toMatchObject({ requests: 1, listings: 0, metadata: 0, media: 0, saves: 0 });
+    expect(uploadEcho).toMatchObject({ requests: 1, listings: 0, metadata: 0, media: 0, saves: 0 });
     expect(changesError.error).toContain('503');
     expect(repeatedError.error).toContain('503');
     expect(changesError.listings).toBe(0);

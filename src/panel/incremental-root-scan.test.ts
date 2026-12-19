@@ -19,6 +19,19 @@ describe('incremental root reconciliation', () => {
     await restarted.scan(); expect(discover).toHaveBeenCalledTimes(4);
   });
 
+  it('does not repeat an unchanged full inventory until the hourly verification window', async () => {
+    const root = { id: 'root' }; let now = 0;
+    const discover = vi.fn(async () => {}); const sweepLocal = vi.fn(async () => {});
+    const scan = new IncrementalRootScan({ root: () => root, changes: async () => false,
+      discover, sweepLocal, now: () => now });
+    await scan.scan();
+    now = 3_599_999; await scan.scan();
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(sweepLocal).toHaveBeenCalledTimes(1);
+    now = 3_600_000; await scan.scan();
+    expect(discover).toHaveBeenCalledTimes(2);
+  });
+
   it('retries incomplete inventories before allowing local uploads', async () => {
     const root = { id: 'root' }; const changes = vi.fn().mockResolvedValue(false);
     const discover = vi.fn().mockRejectedValueOnce(new Error('ambiguous listing')).mockResolvedValue(undefined);

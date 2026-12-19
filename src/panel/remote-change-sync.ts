@@ -205,6 +205,41 @@ export class RemoteChangeSync {
     return this.rootMappingId.id;
   }
 
+  /** Untracked changes elsewhere in the account do not require a new inventory
+   * of the selected root. Unknown ancestry is treated as relevant so discovery
+   * remains the safe fallback. */
+  private async changeTouchesRoot(
+    change: { fileId: string; removed: boolean; parents?: string[] },
+    rootMappingId: string,
+    tracked: ReadonlySet<string>,
+  ): Promise<boolean> {
+    if (change.fileId === rootMappingId || tracked.has(change.fileId)) return true;
+    if (!change.parents?.length) return true;
+    const pending = [...change.parents.map(id => ({ id, depth: 0 }))];
+    const visited = new Set<string>();
+    while (pending.length) {
+      const { id, depth } = pending.pop()!;
+      if (id === rootMappingId || tracked.has(id)) return true;
+      if (visited.has(id)) continue;
+      if (depth >= 64 || !/^[\w-]+$/.test(id)) return true;
+      visited.add(id);
+      let folder = this.folders.get(id);
+      if (folder === undefined) {
+        try {
+          const status = await this.opts.drive.fileStatus(id);
+          folder = status.gone ? null : { name: status.name, parents: status.parents };
+          this.folders.set(id, folder);
+        } catch (error) {
+          if (isNetworkError(error)) throw error;
+          return true;
+        }
+      }
+      if (!folder) return true;
+      for (const parent of folder.parents) pending.push({ id: parent, depth: depth + 1 });
+    }
+    return false;
+  }
+
   private async scanNow(): Promise<boolean> {
     this.folders.clear();
     if (!this.token) {
@@ -225,7 +260,10 @@ export class RemoteChangeSync {
       if (visited.has(pageToken)) throw new LocalSyncError('Drive changes pagination repeated a token');
       visited.add(pageToken);
       const r = await this.opts.drive.listChanges(pageToken);
-      if (r.changes.length > 0) any = true;
+      const tracked = new Set(this.byId().keys());
+      for (const change of r.changes) {
+        if (await this.changeTouchesRoot(change, rootMappingId, tracked)) { any = true; break; }
+      }
       await this.applyChanges(r.changes, rootMappingId);
       const next = r.nextPageToken ?? r.newStartPageToken;
       if (!next) throw new LocalSyncError('Drive changes response omitted its next token');

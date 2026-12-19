@@ -364,6 +364,24 @@ describe('working-folder enforcement', () => {
     expect(http).toHaveBeenCalledTimes(6);
   });
 
+  it('checks every expected ancestor name and parent before using a projected path', async () => {
+    const items: Record<string, { name: string; parents: string[]; mimeType: string }> = {
+      selected: { name: 'LifeOS', parents: [], mimeType: folderMime },
+      parent: { name: 'cafe\u0301', parents: ['selected'], mimeType: folderMime },
+      child: { name: 'child', parents: ['parent'], mimeType: folderMime },
+      file: { name: 'note.md', parents: ['child'], mimeType: 'text/markdown' },
+      other: { name: 'other', parents: ['selected'], mimeType: folderMime },
+    };
+    const http = vi.fn<HttpFn>(async req => res(200, items[new URL(req.url).pathname.split('/').pop()!]));
+    const drive = new DriveClient(http, token, 'root', { syncRoot: () => 'selected' });
+    const expected = { parentId: 'child', name: 'note.md', path: 'café/child/note.md' };
+    await drive.verifySyncTarget('file', expected);
+    items.parent.name = 'renamed';
+    await expect(drive.verifySyncTarget('file', expected)).rejects.toThrow('moved');
+    items.parent.name = 'cafe\u0301'; items.parent.parents = ['other'];
+    await expect(drive.verifySyncTarget('file', expected)).rejects.toThrow('moved');
+  });
+
   it('drains the revalidation reads and rejects if the selected root changes', async () => {
     let root = 'selected'; let release!: () => void; let started!: () => void;
     const gate = new Promise<void>(r => { release = r; });

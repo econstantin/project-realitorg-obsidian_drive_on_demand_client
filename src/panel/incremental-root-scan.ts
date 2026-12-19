@@ -3,6 +3,8 @@ import { LocalSyncError } from '../util/local-sync-error';
 import { errorText } from '../util/error-text';
 import { isCancelledError } from '../util/cancel-token';
 
+const DEFAULT_RECONCILE_MS = 3_600_000;
+
 /** A successful inventory is valid only for this root and this process. Changes,
  * failures, restarts and periodic reconciliation all require a new inventory. */
 export class IncrementalRootScan<T extends object> {
@@ -38,7 +40,8 @@ export class IncrementalRootScan<T extends object> {
       issue = error instanceof Error ? error : new LocalSyncError(errorText(error));
     }
     const now = this.options.now?.() ?? Date.now();
-    if (issue || changed || this.verified !== root || (now < this.verifiedAt || now - this.verifiedAt >= (this.options.reconcileMs ?? 300_000))) {
+    const due = now < this.verifiedAt || now - this.verifiedAt >= (this.options.reconcileMs ?? DEFAULT_RECONCILE_MS);
+    if (issue || changed || this.verified !== root || due) {
       this.verified = null;
       await this.options.discover();
       if (!issue && this.options.root() === root) {

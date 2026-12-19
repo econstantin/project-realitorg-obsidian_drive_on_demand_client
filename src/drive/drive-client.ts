@@ -97,7 +97,7 @@ export class DriveClient {
   }
 
   /** Revalidate scope and, when supplied, the path component before local materialization. */
-  async verifySyncTarget(fileId: string, expected?: { parentId?: string; name?: string; mimeType?: string; folder?: boolean }): Promise<void> {
+  async verifySyncTarget(fileId: string, expected?: { parentId?: string; name?: string; mimeType?: string; folder?: boolean; path?: string }): Promise<void> {
     if (!expected) { await this.authorize(fileId); return; }
     const guard = this.scope?.capture();
     if (!guard) return;
@@ -109,7 +109,8 @@ export class DriveClient {
     // parallel avoids serial round trips without carrying membership forward
     // from the earlier prefetch or from a different operation.
     const ids = [...new Set([guard.root, fileId, expected.parentId].filter((id): id is string => id !== undefined))];
-    const results = await Promise.allSettled(ids.map(id => this.rawMetadata(id, guard, id === fileId && expected.name !== undefined)));
+    const results = await Promise.allSettled(ids.map(id => this.rawMetadata(id, guard,
+      (id === fileId && expected.name !== undefined) || (expected.path !== undefined && id !== guard.root))));
     guard.assertCurrent();
     const metadata = new Map<string, ScopeMetadata | undefined>();
     for (const [i, result] of results.entries()) {
@@ -117,7 +118,7 @@ export class DriveClient {
       metadata.set(ids[i], result.value);
     }
     const load = async (id: string) => {
-      if (!metadata.has(id)) metadata.set(id, await this.rawMetadata(id, guard));
+      if (!metadata.has(id)) metadata.set(id, await this.rawMetadata(id, guard, expected.path !== undefined));
       const meta = metadata.get(id);
       if (id === fileId && meta && ((expected.parentId !== undefined && !meta.parents?.includes(expected.parentId))
         || (expected.name !== undefined && meta.name !== expected.name)
@@ -130,6 +131,28 @@ export class DriveClient {
     // The target may have multiple parents. Its expected projection must itself
     // remain within the selected root, even if another parent does.
     if (expected.parentId !== undefined) await this.scope!.authorize(guard, expected.parentId, load, { folder: true });
+    if (expected.path !== undefined) {
+      const segments = expected.path ? expected.path.split('/') : [];
+      const matches = async (id: string, index: number, seen: Set<string>): Promise<boolean> => {
+        guard.assertCurrent();
+        if (index < 0) return id === guard.root;
+        if (id === guard.root) return false;
+        if (!validId(id) || seen.has(id) || seen.size >= 128) throw new Error('Unsafe Drive ancestry (cycle or depth limit)');
+        const meta = await load(id);
+        guard.assertCurrent();
+        if (!meta || meta.trashed || toNfc(meta.name ?? '') !== segments[index]
+          || ((index < segments.length - 1 || expected.folder) && meta.mimeType !== FOLDER_MIME)) return false;
+        const parents = id === fileId && expected.parentId !== undefined ? [expected.parentId] : meta.parents ?? [];
+        if (id === fileId && expected.parentId !== undefined && !meta.parents?.includes(expected.parentId)) return false;
+        const next = new Set(seen); next.add(id);
+        for (const parent of parents) if (await matches(parent, index - 1, next)) return true;
+        return false;
+      };
+      if (!await matches(fileId, segments.length - 1, new Set())) {
+        throw new Error('Drive item moved or was renamed during discovery');
+      }
+      guard.assertCurrent();
+    }
   }
 
   async children(folderId: string): Promise<DriveMeta[]> {

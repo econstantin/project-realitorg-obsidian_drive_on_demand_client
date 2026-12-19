@@ -7,6 +7,8 @@ import { hashContent } from '../util/content-hash';
 import { md5 } from '../util/md5';
 import { PathLocks } from '../util/path-locks';
 import { LocalSyncError } from '../util/local-sync-error';
+import { IncrementalRootScan } from './incremental-root-scan';
+import { NetworkError } from '../util/network-error';
 
 function ad() {
   const raw: Record<string, unknown> = {};
@@ -266,13 +268,62 @@ describe('RemoteChangeSync', () => {
     expect(index.has('dir/gone.md')).toBe(true);
   });
 
-  it('Drive changes, even untracked → the panel is notified; no change → nothing', async () => {
-    const withChanges = await setup([{ fileId: 'INCONNU', removed: false, name: 'x.md', parents: ['AILLEURS'] }], async () => {});
+  it('an untracked change within the selected root requests discovery; no change does not', async () => {
+    const withChanges = await setup([{ fileId: 'INCONNU', removed: false, name: 'x.md', parents: ['REALROOT'] }], async () => {});
     expect(await withChanges.rcs.scan()).toBe(true);
     expect(withChanges.onRemoteChanges).toHaveBeenCalledTimes(1);
     const without = await setup([], async () => {});
     expect(await without.rcs.scan()).toBe(false);
     expect(without.onRemoteChanges).not.toHaveBeenCalled();
+  });
+
+  it('does not request root discovery for unrelated account changes, but follows new nested folders', async () => {
+    const outside = await setup([{ fileId: 'OTHERFILE', removed: false, name: 'other.md', parents: ['OTHERDIR'] }], async () => {});
+    outside.drive.fileStatus.mockImplementation(async id => ({ gone: false, name: id, parents: id === 'OTHERDIR' ? ['OUTSIDEROOT'] : [] }));
+    expect(await outside.rcs.scan()).toBe(false);
+    expect(outside.raw.changesToken).toBe('NEXT');
+    expect(outside.onRemoteChanges).not.toHaveBeenCalled();
+
+    const nested = await setup([{ fileId: 'NEWNOTE', removed: false, name: 'new.md', parents: ['NEWFOLDER'] }], async () => {});
+    nested.drive.fileStatus.mockResolvedValue({ gone: false, name: 'new', parents: ['REALROOT'] } as never);
+    expect(await nested.rcs.scan()).toBe(true);
+    expect(nested.onRemoteChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the verified inventory on an unrelated Drive change while advancing its cursor', async () => {
+    const changes: Change[] = [];
+    const f = await setup(changes, async () => {});
+    f.drive.fileStatus.mockResolvedValue({ gone: false, parents: ['OUTSIDEROOT'] });
+    const root = { id: 'REALROOT' };
+    const discover = vi.fn(async () => {}); const sweepLocal = vi.fn(async () => {});
+    const scan = new IncrementalRootScan({ root: () => root, changes: () => f.rcs.scan(), discover, sweepLocal });
+    await scan.scan();
+    changes.push({ fileId: 'OUTSIDEFILE', removed: false, name: 'note.md', parents: ['OUTSIDEDIR'] });
+    await scan.scan();
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(sweepLocal).toHaveBeenCalledTimes(1);
+    expect(f.raw.changesToken).toBe('NEXT');
+  });
+
+  it('requests discovery when an untracked change has unknown ancestry', async () => {
+    const f = await setup([{ fileId: 'UNKNOWN', removed: false, name: 'note.md' }], async () => {});
+    expect(await f.rcs.scan()).toBe(true);
+    expect(f.onRemoteChanges).toHaveBeenCalledTimes(1);
+    const removed = await setup([{ fileId: 'UNKNOWN', removed: true }], async () => {});
+    expect(await removed.rcs.scan()).toBe(true);
+  });
+
+  it('filters an unrelated removal when its reported parent remains outside the root', async () => {
+    const f = await setup([{ fileId: 'REMOVED', removed: true, parents: ['OTHERDIR'] }], async () => {});
+    f.drive.fileStatus.mockResolvedValue({ gone: false, parents: ['OUTSIDEROOT'] });
+    expect(await f.rcs.scan()).toBe(false);
+  });
+
+  it('does not advance the change cursor when ancestry cannot be checked offline', async () => {
+    const f = await setup([{ fileId: 'NEW', removed: false, name: 'new.md', parents: ['UNKNOWNPARENT'] }], async () => {});
+    f.drive.fileStatus.mockRejectedValueOnce(new NetworkError('offline'));
+    await expect(f.rcs.scan()).rejects.toThrow('offline');
+    expect(f.raw.changesToken).toBe('CUR');
   });
 
   it('rejects an incomplete or cyclic changes cursor rather than reporting a clean poll', async () => {

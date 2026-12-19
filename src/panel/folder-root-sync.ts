@@ -162,8 +162,8 @@ export class FolderRootSync {
           // A prefetched listing does not authorize later local mutations after
           // its folder has moved or been renamed.
           await this.options.drive.verifySyncTarget(directory.id, directory.node
-            ? { folder: true, parentId: directory.parent!.id, name: directory.node.name }
-            : { folder: true });
+            ? { folder: true, parentId: directory.parent!.id, name: directory.node.name, path: directory.path }
+            : { folder: true, path: '' });
           token.throwIfCancelled();
           const children = listing.children;
           const nodes = children.map(meta => {

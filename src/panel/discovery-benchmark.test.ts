@@ -93,11 +93,16 @@ describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', ()
       return { ms: Math.round(performance.now() - start), requests: requests.length, listings: requests.filter(r => new URL(r.url).pathname.endsWith('/files')).length, media: requests.filter(r => new URL(r.url).searchParams.get('alt') === 'media').length, metadata: requests.filter(r => new URL(r.url).pathname.includes('/files/') && new URL(r.url).searchParams.get('alt') !== 'media').length, changes: requests.filter(r => new URL(r.url).pathname.includes('/changes')).length, saves: metrics.saves - saves, bytes: metrics.bytes - bytes };
     };
     const initial = await measure(); const repeat = await measure();
+    const external = item('EXTERNAL', 'external.md', 'UNRELATED');
+    f.metas.set('UNRELATED', item('UNRELATED', 'unrelated', 'DRIVEROOT', true));
+    f.metas.set('DRIVEROOT', { ...item('DRIVEROOT', 'My Drive', 'ROOT', true), parents: [] });
+    f.metas.set(external.id, external); f.changes([external]);
+    const unrelated = await measure();
     const added = [item('NEWF', 'new-folder', 'D0', true), item('NEWN', 'new.md', 'NEWF')];
     items.push(...added); f.changes(added);
     for (const entry of added) f.metas.set(entry.id, entry);
     const incremental = await measure();
-    console.log(JSON.stringify({ initial, repeat, incremental, downloaded: f.files.size }));
+    console.log(JSON.stringify({ initial, repeat, unrelated, incremental, downloaded: f.files.size }));
     expect(f.files.size).toBe(1236);
     for (let i = 0; i < 1235; i++) {
       const path = `folder-${i % dirs.length}/file-${i}.md`;

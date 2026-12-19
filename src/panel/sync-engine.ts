@@ -277,6 +277,12 @@ export class SyncEngine {
     if (meta && this.options.isPendingDelete?.(meta.id)) throw new Error(`Deletion is pending: ${node.path}`);
     if (!meta) return; // "local-only" node: uploaded via CreateManager.uploadLocal, not here
     let localPath = node.path;
+    if (isGoogleNative(meta.mimeType)) localPath = SyncEngine.googleNativeLocalPath(node.path);
+    if (!(await this.vault.exists(localPath)) || this.index.get(localPath)?.hydrated === false) {
+      await this.drive.verifySyncTarget(meta.id, { parentId: meta.parents?.[0], name: meta.name,
+        mimeType: meta.mimeType, path: node.path });
+      token?.throwIfCancelled();
+    }
     if (isGoogleNative(meta.mimeType)) {
       localPath = await this.materializeGoogleNativeLink(node.path, meta);
     } else {
@@ -392,10 +398,11 @@ export class SyncEngine {
           reads.delete(i);
           token?.throwIfCancelled();
           if (read?.failed) throw read.error;
-          if (read?.value) {
-            // Cached bytes are not permission to materialize an item that moved
-            // or was renamed while an earlier file was being processed.
-            await this.drive.verifySyncTarget(f.id, { parentId: node.id, name: f.name, mimeType: f.mimeType });
+          // A directory listing or prefetched bytes do not authorize writing at
+          // a stale projection after any ancestor moves within the root.
+          if (read?.value || !alreadyPresent || this.index.get(localPath)?.hydrated === false) {
+            await this.drive.verifySyncTarget(f.id, { parentId: node.id, name: f.name,
+              mimeType: f.mimeType, path: f.path });
             token?.throwIfCancelled();
           }
           if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);

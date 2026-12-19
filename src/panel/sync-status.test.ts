@@ -40,9 +40,9 @@ describe('SyncStatusStore', () => {
 describe('running job banner', () => {
   it('shows discovery status, folders and files on three lines', () => {
     setLang('en');
-    const progressText = `${t('activity.discoveryFolders', { done: 41, found: 184 })}\n${t('activity.discoveryFiles', { done: 300, found: 1245 })}`;
+    const progressText = `${t('activity.discoveryFound', { folders: 184, files: 1245 })}\n${t('activity.discoveryScanned', { foldersDone: 41, foldersFound: 184, filesChecked: 300 })}`;
     expect(runningJobStatusText({ title: t('activity.jobDiscovery'), done: 300, total: 0, progressText }))
-      .toBe('Discovering Drive files\nFolders scanned: 41/184\nFiles checked: 300/1245');
+      .toBe('Discovering Drive files\nFound: 184 folders · 1245 files\nScanned: 41/184 folders · 300 files checked');
     expect(runningJobStatusText({ title: 'Download', done: 3, total: 8 })).toBe('Download · 3/8');
   });
 });

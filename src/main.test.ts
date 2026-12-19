@@ -1,7 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import GoogleDriveFodPlugin from './main';
-import { Platform } from 'obsidian';
+import { Platform, type ViewCreator, type WorkspaceLeaf } from 'obsidian';
 import { deviceLocalAdapter } from './auth/device-storage';
+import { PushManager } from './panel/push-manager';
+import { RemoteChangeSync } from './panel/remote-change-sync';
+import { statusLine, type SyncStatusStore } from './panel/sync-status';
+import { NetworkError } from './util/network-error';
+import { setLang } from './i18n';
 
 describe('automatic uploads outside selected folders', () => {
   it.each([
@@ -79,5 +84,69 @@ describe('Drive polling preferences', () => {
     const restarted = { data: { get: () => saved } };
     expect(GoogleDriveFodPlugin.prototype.getDrivePollingIntervalSeconds.call(restarted as never)).toBe(seconds);
     expect(blob.prefs.autoUpload).toBe(false); expect(persist).toHaveBeenCalledOnce();
+  });
+});
+
+describe('sync status after a restart', () => {
+  it('shows startup work, reports a failed check, and waits for a successful Drive scan', async () => {
+    vi.useFakeTimers();
+    setLang('en');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let failStartup!: (error: Error) => void;
+      const startup = new Promise<void>((_resolve, reject) => { failStartup = reject; });
+      vi.spyOn(PushManager.prototype, 'flushPending').mockReturnValueOnce(startup);
+      const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan')
+        .mockRejectedValueOnce(new NetworkError('Load failed'))
+        .mockResolvedValue(undefined);
+      const layoutReady: Array<() => void> = [];
+      const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
+      const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
+      Object.assign(plugin, {
+        app: {
+          vault: { configDir: '.obsidian', on: vi.fn(), getFiles: () => [], getRoot: () => null },
+          workspace: {
+            onLayoutReady: (cb: () => void) => layoutReady.push(cb),
+            on: vi.fn(), iterateAllLeaves: vi.fn(), getLeavesOfType: () => [],
+          },
+          loadLocalStorage: (key: string) => key.endsWith('installation-id') ? 'a'.repeat(43) : null,
+        },
+        loadData: async () => ({
+          deviceInstallationId: 'a'.repeat(43), drivePermissionModel: 'folder-sync-v1',
+          accountBinding: { accountId: 'fixture-account' },
+          workingRoot: { workingRoot: { id: 'fixture-root', name: 'Vault' } },
+          scheduler: { changesRootId: 'fixture-root', changesToken: 'fixture-cursor' },
+        }),
+        addStatusBarItem: () => ({ addClass() {}, empty() {}, removeClasses() {}, setAttr() {} }),
+        addCommand: vi.fn(), registerInterval: vi.fn(), registerView, addRibbonIcon: vi.fn(),
+        registerObsidianProtocolHandler: vi.fn(), addSettingTab: vi.fn(), placePanelOnce: vi.fn(),
+      });
+      await plugin.onload();
+      const view = registerView.mock.calls[0][1]({} as WorkspaceLeaf);
+      const { store } = Reflect.get(view, 'statusSource') as { store: SyncStatusStore };
+      const banner = () => statusLine(store.get(), Date.now());
+      layoutReady.forEach(cb => cb());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scan).not.toHaveBeenCalled();
+      expect(banner()).toEqual({ tone: 'busy', text: 'Syncing…' });
+
+      failStartup(new NetworkError('Connection lost'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(scan).not.toHaveBeenCalled();
+      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(scan).toHaveBeenCalledTimes(2);
+      expect(banner()).toMatchObject({ tone: 'ok' });
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
   });
 });

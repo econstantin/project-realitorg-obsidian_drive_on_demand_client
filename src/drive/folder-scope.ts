@@ -1,4 +1,4 @@
-export interface ScopeMetadata { parents?: string[]; mimeType?: string; trashed?: boolean }
+export interface ScopeMetadata { name?: string; parents?: string[]; mimeType?: string; trashed?: boolean }
 export interface FolderGuard { readonly root: string; assertCurrent(): void }
 const FOLDER = 'application/vnd.google-apps.folder';
 

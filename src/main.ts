@@ -417,8 +417,12 @@ export default class GoogleDriveFodPlugin extends Plugin {
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
       onTick: (err) => {
-        if (err === undefined && discoveryFailure === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: pendingCount() });
-        else reportFailure(err ?? discoveryFailure);
+        const issue = discoveryFailure ?? incrementalScan.pendingIssue();
+        if (err === undefined && issue === undefined) statusStore.update({ lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending: pendingCount() });
+        else {
+          if (err !== undefined) reportFailure(err);
+          if (issue !== undefined && issue !== err) reportFailure(issue);
+        }
       },
     });
     this.register(() => scheduler.dispose());
@@ -528,6 +532,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       onFinish: (error, progress) => {
         discoveryFailure = error;
         if (error !== undefined) incrementalScan.invalidate();
+        else incrementalScan.discoverySucceeded();
         if (error === undefined) discoveryJob?.finish(t('activity.discoveryDone', { folders: progress.foldersListed, files: progress.filesProcessed }));
         else if (isCancelledError(error)) discoveryJob?.cancelled();
         else {

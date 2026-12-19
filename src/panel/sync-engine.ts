@@ -331,15 +331,17 @@ export class SyncEngine {
       .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
     token?.throwIfCancelled();
     await this.vault.createFolder(node.path);
-    for (const f of folders) {
+    // Recursive discovery validates each child folder when its own listing is
+    // consumed. Do not create or index it based on its parent's stale listing.
+    if (!incremental) for (const f of folders) {
       token?.throwIfCancelled();
       await this.vault.createFolder(f.path);
     }
-    // index the root folder and the subfolders
+    // Index the root folder; manual subtree sync also indexes its subfolders.
     await this.index.set(node.path, {
       driveId: node.id, mimeType: node.meta?.mimeType ?? 'application/vnd.google-apps.folder', isFolder: true, hydrated: true, pinned: true,
     });
-    for (const f of folders) {
+    if (!incremental) for (const f of folders) {
       await this.index.set(f.path, {
         driveId: f.id, mimeType: f.mimeType, isFolder: true, hydrated: true, pinned: true,
       });
@@ -390,6 +392,12 @@ export class SyncEngine {
           reads.delete(i);
           token?.throwIfCancelled();
           if (read?.failed) throw read.error;
+          if (read?.value) {
+            // Cached bytes are not permission to materialize an item that moved
+            // or was renamed while an earlier file was being processed.
+            await this.drive.verifySyncTarget(f.id, { parentId: node.id, name: f.name, mimeType: f.mimeType });
+            token?.throwIfCancelled();
+          }
           if (this.options.isPendingDelete?.(node.id) || this.options.isPendingDelete?.(f.id)) throw new Error(`Deletion is pending: ${localPath}`);
           if (isNative) await this.materializeGoogleNativeLink(f.path, f);
           else await this.materialize(f.path, f, read?.value, incremental ? token : undefined);

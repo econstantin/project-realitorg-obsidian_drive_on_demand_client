@@ -21,7 +21,7 @@ export interface DiscoveryProgress {
 
 export interface FolderRootSyncOptions {
   root: () => WorkingRoot | null;
-  drive: Pick<DriveClient, 'children'>;
+  drive: Pick<DriveClient, 'children' | 'verifySyncTarget'>;
   engine: Pick<SyncEngine, 'syncFileAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically'>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
@@ -159,6 +159,12 @@ export class FolderRootSync {
           const listing = await listings.get(directory)!;
           token.throwIfCancelled();
           if (!listing.ok) throw listing.error;
+          // A prefetched listing does not authorize later local mutations after
+          // its folder has moved or been renamed.
+          await this.options.drive.verifySyncTarget(directory.id, directory.node
+            ? { folder: true, parentId: directory.parent!.id, name: directory.node.name }
+            : { folder: true });
+          token.throwIfCancelled();
           const children = listing.children;
           const nodes = children.map(meta => {
             // A Drive name is one path component. Separators could otherwise alias

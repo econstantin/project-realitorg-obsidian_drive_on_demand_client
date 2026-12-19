@@ -83,8 +83,9 @@ export class DriveClient {
     return response;
   }
 
-  private async rawMetadata(id: string, guard: FolderGuard): Promise<ScopeMetadata | undefined> {
-    const res = await this.request({ url: `${API}/files/${encodeURIComponent(id)}?fields=parents,mimeType,trashed` }, guard);
+  private async rawMetadata(id: string, guard: FolderGuard, includeName = false): Promise<ScopeMetadata | undefined> {
+    const fields = includeName ? 'name,parents,mimeType,trashed' : 'parents,mimeType,trashed';
+    const res = await this.request({ url: `${API}/files/${encodeURIComponent(id)}?fields=${fields}` }, guard);
     if (res.status === 404) return undefined;
     if (res.status !== 200) throw new Error(`Drive ancestry ${res.status}`);
     return res.json<ScopeMetadata>();
@@ -95,8 +96,41 @@ export class DriveClient {
     return guard;
   }
 
-  /** Validate native link targets before local materialization, which otherwise has no content request. */
-  async verifySyncTarget(fileId: string): Promise<void> { await this.authorize(fileId); }
+  /** Revalidate scope and, when supplied, the path component before local materialization. */
+  async verifySyncTarget(fileId: string, expected?: { parentId?: string; name?: string; mimeType?: string; folder?: boolean }): Promise<void> {
+    if (!expected) { await this.authorize(fileId); return; }
+    const guard = this.scope?.capture();
+    if (!guard) return;
+    const validId = (id: string) => Boolean(id) && id !== 'root' && /^[\w-]+$/.test(id);
+    if (!validId(fileId) || (expected.parentId !== undefined && !validId(expected.parentId))) {
+      throw new Error('Invalid scoped Drive item');
+    }
+    // These reads belong only to this verification. Loading the known nodes in
+    // parallel avoids serial round trips without carrying membership forward
+    // from the earlier prefetch or from a different operation.
+    const ids = [...new Set([guard.root, fileId, expected.parentId].filter((id): id is string => id !== undefined))];
+    const results = await Promise.allSettled(ids.map(id => this.rawMetadata(id, guard, id === fileId && expected.name !== undefined)));
+    guard.assertCurrent();
+    const metadata = new Map<string, ScopeMetadata | undefined>();
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason as unknown;
+      metadata.set(ids[i], result.value);
+    }
+    const load = async (id: string) => {
+      if (!metadata.has(id)) metadata.set(id, await this.rawMetadata(id, guard));
+      const meta = metadata.get(id);
+      if (id === fileId && meta && ((expected.parentId !== undefined && !meta.parents?.includes(expected.parentId))
+        || (expected.name !== undefined && meta.name !== expected.name)
+        || (expected.mimeType !== undefined && meta.mimeType !== expected.mimeType))) {
+        throw new Error('Drive item moved, was renamed, or changed type during discovery');
+      }
+      return meta;
+    };
+    await this.scope!.authorize(guard, fileId, load, { folder: expected.folder });
+    // The target may have multiple parents. Its expected projection must itself
+    // remain within the selected root, even if another parent does.
+    if (expected.parentId !== undefined) await this.scope!.authorize(guard, expected.parentId, load, { folder: true });
+  }
 
   async children(folderId: string): Promise<DriveMeta[]> {
     const guard = await this.authorize(folderId, { folder: true });

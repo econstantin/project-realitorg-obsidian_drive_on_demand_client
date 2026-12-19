@@ -332,6 +332,63 @@ describe('working-folder enforcement', () => {
     ['trash', (d, id) => d.trashFile(id, {})],
     ['move', (d, id) => d.moveFile(id, { addParentId: 'selected' })],
   ];
+  it.each([
+    ['bad/id', 'child'], ['file', '../outside'], ['root', 'child'], ['file', ''],
+  ])('rejects unsafe verification IDs before making metadata requests', async (id, parentId) => {
+    const { drive, http } = fixture();
+    await expect(drive.verifySyncTarget(id, { parentId })).rejects.toThrow('Invalid scoped Drive item');
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it('revalidates the root, target, and expected parent concurrently without sharing a later check', async () => {
+    let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const allStarted = new Promise<void>(r => { started = r; });
+    const items: Record<string, { name: string; parents: string[]; mimeType: string }> = {
+      selected: { name: 'selected', parents: ['drive-root'], mimeType: folderMime },
+      child: { name: 'child', parents: ['selected'], mimeType: folderMime },
+      file: { name: 'file.md', parents: ['child'], mimeType: 'text/plain' },
+    };
+    const http = vi.fn<HttpFn>(async req => {
+      if (http.mock.calls.length === 3) started();
+      await gate;
+      const id = new URL(req.url).pathname.split('/').pop()!;
+      return res(200, items[id]);
+    });
+    const drive = new DriveClient(http, token, 'root', { syncRoot: () => 'selected' });
+    const verify = drive.verifySyncTarget('file', { parentId: 'child', name: 'file.md', mimeType: 'text/plain' });
+    await allStarted; expect(http).toHaveBeenCalledTimes(3);
+    release(); await verify;
+    items.file.parents = ['outside'];
+    await expect(drive.verifySyncTarget('file', { parentId: 'child', name: 'file.md' })).rejects.toThrow('moved');
+    expect(http).toHaveBeenCalledTimes(6);
+  });
+
+  it('drains the revalidation reads and rejects if the selected root changes', async () => {
+    let root = 'selected'; let release!: () => void; let started!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const allStarted = new Promise<void>(r => { started = r; });
+    const http = vi.fn<HttpFn>(async req => {
+      if (http.mock.calls.length === 3) started();
+      await gate;
+      const id = new URL(req.url).pathname.split('/').pop()!;
+      return res(200, { name: id === 'file' ? 'file.md' : id,
+        parents: id === 'file' ? ['child'] : ['selected'], mimeType: id === 'file' ? 'text/plain' : folderMime });
+    });
+    const drive = new DriveClient(http, token, 'root', { syncRoot: () => root });
+    const outcome = drive.verifySyncTarget('file', { parentId: 'child', name: 'file.md' }).then(() => undefined, error => error as unknown);
+    await allStarted; root = 'other';
+    let done = false; void outcome.then(() => { done = true; });
+    await Promise.resolve(); expect(done).toBe(false);
+    release(); expect(await outcome).toBeInstanceOf(Error);
+  });
+
+  it('rejects an expected parent outside the root even when another parent is inside', async () => {
+    const { drive, items } = fixture();
+    items.file.parents = ['outside', 'child'];
+    await expect(drive.verifySyncTarget('file', { parentId: 'outside' })).rejects.toThrow('outside');
+  });
+
   it.each(operations)('blocks outside %s before any content/list/write request', async (_name, operation) => {
     const { drive, http } = fixture();
     await expect(operation(drive, 'outside')).rejects.toThrow('outside');

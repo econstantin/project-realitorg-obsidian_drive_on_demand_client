@@ -1,6 +1,7 @@
 import { isNetworkError } from '../util/network-error';
 import { LocalSyncError } from '../util/local-sync-error';
 import { errorText } from '../util/error-text';
+import { isCancelledError } from '../util/cancel-token';
 
 /** A successful inventory is valid only for this root and this process. Changes,
  * failures, restarts and periodic reconciliation all require a new inventory. */
@@ -8,6 +9,7 @@ export class IncrementalRootScan<T extends object> {
   private verified: T | null = null;
   private verifiedAt = 0;
   private generation = 0;
+  private sweepIssue?: Error;
   constructor(private options: {
     root: () => T | null;
     changes: () => Promise<boolean>;
@@ -16,6 +18,11 @@ export class IncrementalRootScan<T extends object> {
     now?: () => number;
     reconcileMs?: number;
   }) {}
+
+  pendingIssue(): Error | undefined { return this.sweepIssue; }
+
+  /** A successful full discovery includes the same local upload sweep. */
+  discoverySucceeded(): void { this.sweepIssue = undefined; }
 
   invalidate(): void { this.verified = null; this.generation++; }
 
@@ -36,12 +43,18 @@ export class IncrementalRootScan<T extends object> {
       await this.options.discover();
       if (!issue && this.options.root() === root) {
         this.verified = root;
+        this.discoverySucceeded();
         this.verifiedAt = this.options.now?.() ?? Date.now();
       }
     } else {
       const generation = this.generation;
       try { await this.options.sweepLocal(() => this.generation === generation && this.verified === root && this.options.root() === root); }
-      catch (error) { this.verified = null; throw error; }
+      catch (error) {
+        this.verified = null;
+        if (isCancelledError(error)) throw error;
+        this.sweepIssue = error instanceof Error ? error : new LocalSyncError(errorText(error));
+        throw this.sweepIssue;
+      }
     }
     if (issue) throw issue;
   }

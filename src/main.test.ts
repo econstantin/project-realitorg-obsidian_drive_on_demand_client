@@ -379,6 +379,88 @@ describe('sync status after a restart', () => {
     expect(band.textContent).not.toContain('Waiting for Startup sync');
   });
 
+  it('restores repair progress and diagnostics when it acquires the remote queue', async () => {
+    let releaseStartup!: () => void; let releaseMetadata!: () => void;
+    const startup = new Promise<void>(resolve => { releaseStartup = resolve; });
+    const metadata = new Promise<void>(resolve => { releaseMetadata = resolve; });
+    vi.spyOn(DriveClient.prototype, 'listChanges').mockImplementationOnce(async () => {
+      await startup; return { changes: [], newStartPageToken: 'fixture-cursor' };
+    }).mockResolvedValue({ changes: [], newStartPageToken: 'fixture-cursor' });
+    // Hold the actual repair's second metadata read; inventory and contents are
+    // outside this queue-acquisition regression and use empty provider results.
+    vi.spyOn(FolderRootSync.prototype, 'sync').mockResolvedValue(undefined);
+    vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockResolvedValue({ pulled: 0, conflicts: 0, failed: 0 });
+    vi.spyOn(DriveClient.prototype, 'fileStatus').mockImplementation(async id => {
+      if (id === 'B') await metadata;
+      return { gone: false, parents: ['fixture-root'], name: `${id}.txt` };
+    });
+    const { plugin, activity, view } = await startPlugin();
+    const seeded = Promise.all(['A', 'B'].map(id => plugin['index'].set(`${id}.txt`, {
+      driveId: id, mimeType: 'text/plain', isFolder: false, hydrated: true, pinned: false,
+    })));
+    await vi.advanceTimersByTimeAsync(0); await seeded;
+    const repair = plugin.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    const owner = activity.jobs().find(job => job.title === 'Startup sync')!;
+    const job = activity.jobs().find(job => job !== owner)!;
+    const modal = new ActivityModal({} as never, activity, vi.fn()); const content = bandElement('div');
+    Object.assign(modal, { contentEl: content }); modal['render']();
+    const band = bandElement('div'); Reflect.set(view, 'bandEl', band); view['renderBand']();
+    expect(content.querySelector('.is-secondary')?.textContent).toContain('Waiting for Startup sync');
+    expect(band.textContent).toContain('Checking Drive changes');
+    try {
+      releaseStartup(); await vi.advanceTimersByTimeAsync(0);
+      modal['update'](); view['renderBand']();
+      expect(owner.state).toBe('done'); expect(job.state).toBe('running');
+      expect(job.waitingFor).toBeUndefined();
+      const card = content.querySelector<HTMLElement>('.is-running')!;
+      expect(card.classList.contains('is-secondary')).toBe(false);
+      expect(card.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('1');
+      expect(card.textContent).toContain('1 of 2');
+      expect(card.querySelector('.dod-job-current')?.textContent).toBe('B.txt');
+      expect(card.querySelector('.dod-job-diagnostics')?.textContent).toContain('Current item: B.txt');
+      expect(band.textContent).toContain('Check known items · 1/2');
+    } finally { releaseStartup(); releaseMetadata(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    modal['update'](); view['renderBand']();
+    expect(job.state).toBe('done'); expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+  });
+
+  it('advances repair to the Drive-check step while a clean scheduled poll is pending', async () => {
+    let finishRefresh!: () => void; let finishPoll!: () => void;
+    const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+    const poll = new Promise<void>(resolve => { finishPoll = resolve; });
+    vi.spyOn(FolderRootSync.prototype, 'sync').mockResolvedValue(undefined);
+    const pages = vi.spyOn(DriveClient.prototype, 'listChanges')
+      .mockResolvedValueOnce({ changes: [], newStartPageToken: 'fixture-cursor' })
+      .mockImplementationOnce(async () => { await poll; return { changes: [], newStartPageToken: 'fixture-cursor' }; })
+      .mockResolvedValue({ changes: [], newStartPageToken: 'fixture-cursor' });
+    vi.spyOn(PullManager.prototype, 'refreshAllSynced').mockImplementationOnce(async () => {
+      await refresh; return { pulled: 0, conflicts: 0, failed: 0 };
+    });
+    const { plugin, activity, view } = await startPlugin();
+    const repair = plugin.syncNow(); await vi.advanceTimersByTimeAsync(0);
+    const job = activity.running()!;
+    expect(job.step).toBe('Download file updates');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(pages).toHaveBeenCalledTimes(2);
+    const modal = new ActivityModal({} as never, activity, vi.fn()); const content = bandElement('div');
+    Object.assign(modal, { contentEl: content }); modal['render']();
+    const band = bandElement('div'); Reflect.set(view, 'bandEl', band); view['renderBand']();
+    expect(content.querySelector('[aria-current="step"]')?.textContent).toBe('•Download file updates');
+    try {
+      finishRefresh(); await vi.advanceTimersByTimeAsync(0);
+      modal['update'](); view['renderBand']();
+      expect(job.state).toBe('running'); expect(pages).toHaveBeenCalledTimes(2);
+      expect(content.querySelector('[aria-current="step"]')?.textContent).toBe('•Check Drive changes');
+      expect(content.querySelectorAll('.is-running .dod-job-steps .is-complete')).toHaveLength(3);
+      expect(content.querySelector('.dod-job-meta')?.textContent).toContain('Waiting to check Drive folders…');
+      expect(band.textContent).toContain('Check Drive changes');
+      expect(band.textContent).not.toContain('Download file updates');
+    } finally { finishRefresh(); finishPoll(); await vi.advanceTimersByTimeAsync(0); await repair; }
+    modal['update'](); view['renderBand']();
+    expect(job.state).toBe('done'); expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+  });
+
   it('updates Settings repair when scheduled inventory starts during its content refresh', async () => {
     let finishRefresh!: () => void;
     const refreshing = new Promise<{ pulled: number; conflicts: number; failed: number }>(resolve => {

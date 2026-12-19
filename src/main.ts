@@ -710,11 +710,11 @@ export default class GoogleDriveFodPlugin extends Plugin {
         () => cancel.cancel(),
       );
       const repairSteps = [t('activity.localPreparation'), t('activity.recoveryPhase.checkMetadata'), t('activity.refreshFiles')];
-      const repairStep = (index: number, progress: { done?: number; total?: number; current?: string } = {}) => {
+      const repairStep = (index: number, progress: { done?: number; total?: number; current?: string; progressText?: string } = {}) => {
         cancel.throwIfCancelled();
-        job.step(repairSteps[index], { ...progress,
-          plan: { phase: repairSteps[index], remaining: [...repairSteps.slice(index + 1), t('activity.checkDrive')],
-            steps: [...repairSteps, t('activity.checkDrive')], current: index },
+        const steps = [...repairSteps, t('activity.checkDrive')];
+        job.step(steps[index], { ...progress,
+          plan: { phase: steps[index], remaining: steps.slice(index + 1), steps, current: index },
         });
       };
       let unsaved = 0;
@@ -773,7 +773,9 @@ export default class GoogleDriveFodPlugin extends Plugin {
           onIssue: (path, reason) => job.issue(path, reason),
         }));
         const allFailed: string[] = [];
-        job.progress(0, 0, undefined, t('activity.discoveryWaiting'));
+        // A manual scan may wait behind a clean poll without receiving progress
+        // yet. Advance the checklist now, before entering that coordinator wait.
+        repairStep(3, { progressText: t('activity.discoveryWaiting') });
         try { await resumable(() => {
           const progress = startupActivity(job, cancel, repairSteps);
           return incrementalScan.manual(cancel, progress.report, progress.discovery);

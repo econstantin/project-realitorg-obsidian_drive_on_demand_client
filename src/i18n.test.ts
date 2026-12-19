@@ -12,9 +12,9 @@ describe('setLang / getLang / t', () => {
 
   it('actually switches dictionary', () => {
     setLang('fr');
-    expect(t('panel.refreshButton')).toBe('Rafraîchir');
+    expect(t('panel.refreshButton')).toBe('Actualiser la liste Drive');
     setLang('en');
-    expect(t('panel.refreshButton')).toBe('Refresh');
+    expect(t('panel.refreshButton')).toBe('Refresh Drive list');
   });
 
   it('interpolates parameters', () => {

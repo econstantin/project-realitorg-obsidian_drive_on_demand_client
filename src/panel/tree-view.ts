@@ -88,7 +88,7 @@ export class DriveTreeView extends ItemView {
     const awaiting = src.activity.awaiting();
     let line = statusLine(snap, Date.now());
     if (this.signedOut) line = { tone: 'warn', text: t('band.signedOut') };
-    else if (running && line.tone !== 'error') {
+    else if (snap.online && running && line.tone !== 'error') {
       line = running.paused
         ? { tone: 'warn', text: t('band.paused', { title: running.title }) }
         : { tone: 'busy', text: runningJobStatusText(running) };
@@ -120,7 +120,7 @@ export class DriveTreeView extends ItemView {
       const counts = el.createDiv({ cls: 'gdrive-fod-band-counts' });
       for (const count of discoveryLines.slice(1)) counts.createDiv({ text: count });
     }
-    if (running && running.total > 0) {
+    if (snap.online && running && running.total > 0) {
       const bar = el.createDiv({ cls: 'gdrive-fod-band-bar' });
       bar.createDiv({ cls: 'gdrive-fod-band-fill' }).setCssProps({ '--dod-progress': `${Math.round((running.done / running.total) * 100)}%` });
     }

@@ -78,9 +78,9 @@ export class ActivityModal extends Modal {
     if (this.store.running()) el.createDiv({ text: t('activity.closeHint'), cls: 'dod-activity-hint' });
 
     const manual = el.createDiv({ cls: 'dod-activity-manual' });
-    manual.createDiv({ text: t('activity.manualTitle'), cls: 'dod-activity-manual-title' });
-    manual.createDiv({ text: t('activity.manualDesc'), cls: 'dod-activity-manual-desc' });
-    const btn = manual.createEl('button', { text: t('activity.checkNow') });
+    manual.createDiv({ text: t('settings.syncNowName'), cls: 'dod-activity-manual-title' });
+    manual.createDiv({ text: t('settings.syncNowDesc'), cls: 'dod-activity-manual-desc' });
+    const btn = manual.createEl('button', { text: t('settings.syncNow') });
     btn.disabled = Boolean(this.store.running());
     btn.onclick = () => this.checkNow();
   }

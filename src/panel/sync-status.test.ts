@@ -11,16 +11,24 @@ describe('statusLine', () => {
     expect(statusLine({ ...base, error: 'Drive 500', busy: true }, 0)).toMatchObject({ tone: 'error', action: 'retry' });
   });
 
-  it('does not claim the vault is up to date before the first successful scan', () => {
-    expect(statusLine(base, 0).tone).toBe('warn');
-    expect(statusLine(base, 0).text).not.toContain('Up to date');
+  it('explains when sync resumes offline', () => {
+    setLang('en');
+    expect(statusLine({ ...base, online: false }, 0)).toEqual({
+      tone: 'warn', text: 'Offline. Sync resumes when Obsidian is open and online.',
+    });
   });
 
-  it('pending, then up to date with age', () => {
+  it('reports that the first Drive check is still pending', () => {
+    setLang('en');
+    expect(statusLine(base, 0)).toEqual({ tone: 'warn', text: 'Waiting to check Drive…' });
+  });
+
+  it('shows pending work, then the age of the last Drive check', () => {
+    setLang('en');
     expect(statusLine({ ...base, pending: 3 }, 0).tone).toBe('busy');
-    const l = statusLine({ ...base, lastSyncAt: 0 }, 5 * 60_000);
-    expect(l.tone).toBe('ok');
-    expect(l.text).toContain('5');
+    expect(statusLine({ ...base, lastSyncAt: 0 }, 5 * 60_000)).toEqual({
+      tone: 'ok', text: 'Drive checked · 5 min ago',
+    });
   });
 });
 

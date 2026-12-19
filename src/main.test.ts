@@ -1,10 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import GoogleDriveFodPlugin from './main';
 import { Platform, type ViewCreator, type WorkspaceLeaf } from 'obsidian';
 import { deviceLocalAdapter } from './auth/device-storage';
 import { PushManager } from './panel/push-manager';
 import { RemoteChangeSync } from './panel/remote-change-sync';
-import { statusLine, type SyncStatusStore } from './panel/sync-status';
+import { statusLine } from './panel/sync-status';
+import type { DriveTreeView } from './panel/tree-view';
 import { NetworkError } from './util/network-error';
 import { setLang } from './i18n';
 
@@ -88,65 +89,129 @@ describe('Drive polling preferences', () => {
 });
 
 describe('sync status after a restart', () => {
-  it('shows startup work, reports a failed check, and waits for a successful Drive scan', async () => {
+  beforeEach(() => {
     vi.useFakeTimers();
     setLang('en');
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      let failStartup!: (error: Error) => void;
-      const startup = new Promise<void>((_resolve, reject) => { failStartup = reject; });
-      vi.spyOn(PushManager.prototype, 'flushPending').mockReturnValueOnce(startup);
-      const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan')
-        .mockRejectedValueOnce(new NetworkError('Load failed'))
-        .mockResolvedValue(undefined);
-      const layoutReady: Array<() => void> = [];
-      const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
-      const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
-      Object.assign(plugin, {
-        app: {
-          vault: { configDir: '.obsidian', on: vi.fn(), getFiles: () => [], getRoot: () => null },
-          workspace: {
-            onLayoutReady: (cb: () => void) => layoutReady.push(cb),
-            on: vi.fn(), iterateAllLeaves: vi.fn(), getLeavesOfType: () => [],
-          },
-          loadLocalStorage: (key: string) => key.endsWith('installation-id') ? 'a'.repeat(43) : null,
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function startPlugin(pending: string[] = []) {
+    const layoutReady: Array<() => void> = [];
+    const registerView = vi.fn<(viewType: string, createView: ViewCreator) => void>();
+    const plugin = new GoogleDriveFodPlugin({} as never, {} as never);
+    Object.assign(plugin, {
+      app: {
+        vault: { configDir: '.obsidian', on: vi.fn(), getFiles: () => [], getRoot: () => null },
+        workspace: {
+          onLayoutReady: (cb: () => void) => layoutReady.push(cb),
+          on: vi.fn(), iterateAllLeaves: vi.fn(), getLeavesOfType: () => [],
         },
-        loadData: async () => ({
-          deviceInstallationId: 'a'.repeat(43), drivePermissionModel: 'folder-sync-v1',
-          accountBinding: { accountId: 'fixture-account' },
-          workingRoot: { workingRoot: { id: 'fixture-root', name: 'Vault' } },
-          scheduler: { changesRootId: 'fixture-root', changesToken: 'fixture-cursor' },
-        }),
-        addStatusBarItem: () => ({ addClass() {}, empty() {}, removeClasses() {}, setAttr() {} }),
-        addCommand: vi.fn(), registerInterval: vi.fn(), registerView, addRibbonIcon: vi.fn(),
-        registerObsidianProtocolHandler: vi.fn(), addSettingTab: vi.fn(), placePanelOnce: vi.fn(),
-      });
-      await plugin.onload();
-      const view = registerView.mock.calls[0][1]({} as WorkspaceLeaf);
-      const { store } = Reflect.get(view, 'statusSource') as { store: SyncStatusStore };
-      const banner = () => statusLine(store.get(), Date.now());
-      layoutReady.forEach(cb => cb());
-      await vi.advanceTimersByTimeAsync(0);
-      expect(scan).not.toHaveBeenCalled();
-      expect(banner()).toEqual({ tone: 'busy', text: 'Syncing…' });
+        loadLocalStorage: (key: string) => key.endsWith('installation-id') ? 'a'.repeat(43) : null,
+      },
+      loadData: async () => ({
+        deviceInstallationId: 'a'.repeat(43), drivePermissionModel: 'folder-sync-v1',
+        accountBinding: { accountId: 'fixture-account' },
+        workingRoot: { workingRoot: { id: 'fixture-root', name: 'Vault' } },
+        scheduler: { changesRootId: 'fixture-root', changesToken: 'fixture-cursor' },
+        outbox: { pending },
+      }),
+      addStatusBarItem: () => ({ addClass() {}, empty() {}, removeClasses() {}, setAttr() {} }),
+      addCommand: vi.fn(), registerInterval: vi.fn(), registerView, addRibbonIcon: vi.fn(),
+      registerObsidianProtocolHandler: vi.fn(), addSettingTab: vi.fn(), placePanelOnce: vi.fn(),
+    });
+    await plugin.onload();
+    const view = registerView.mock.calls[0][1]({} as WorkspaceLeaf) as DriveTreeView;
+    const store = view['statusSource']!.store;
+    layoutReady.forEach(cb => cb());
+    await vi.advanceTimersByTimeAsync(0);
+    return { activity: plugin.activity, view, store, banner: () => statusLine(store.get(), Date.now()) };
+  }
 
-      failStartup(new NetworkError('Connection lost'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(scan).not.toHaveBeenCalled();
-      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+  it('shows startup work, reports failed checks once per attempt, and waits for a successful Drive check', async () => {
+    let failStartup!: (error: Error) => void;
+    const startup = new Promise<void>((_resolve, reject) => { failStartup = reject; });
+    vi.spyOn(PushManager.prototype, 'flushPending').mockReturnValueOnce(startup);
+    let finishDriveCheck!: () => void;
+    const driveCheck = new Promise<void>(resolve => { finishDriveCheck = resolve; });
+    const scan = vi.spyOn(RemoteChangeSync.prototype, 'scan')
+      .mockRejectedValueOnce(new NetworkError('Load failed'))
+      .mockReturnValue(driveCheck);
+    const { activity, banner } = await startPlugin();
+    expect(scan).not.toHaveBeenCalled();
+    expect(banner()).toEqual({ tone: 'busy', text: 'Syncing…' });
+    expect(activity.running()).toMatchObject({
+      title: 'Startup sync', progressText: 'Recovering local changes…',
+    });
 
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(scan).toHaveBeenCalledTimes(1);
-      expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+    failStartup(new NetworkError('Connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+    expect(activity.jobs()).toMatchObject([{ state: 'failed', summary: 'Connection lost' }]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(scan).not.toHaveBeenCalled();
+    expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+    expect(activity.jobs()).toHaveLength(1);
 
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(scan).toHaveBeenCalledTimes(2);
-      expect(banner()).toMatchObject({ tone: 'ok' });
-    } finally {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    }
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(activity.jobs()).toHaveLength(2);
+    expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(activity.jobs()).toHaveLength(2);
+    expect(banner()).toMatchObject({ tone: 'error', action: 'retry' });
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(scan).toHaveBeenCalledTimes(2);
+    expect(activity.running()).toMatchObject({ progressText: 'Checking Drive for changes…' });
+    finishDriveCheck();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activity.running()).toBeUndefined();
+    expect(activity.jobs()[0]).toMatchObject({ state: 'done', summary: 'Startup check complete' });
+    expect(banner()).toMatchObject({ tone: 'ok' });
+  });
+
+  it('reports changes left in the outbox after a successful startup Drive check', async () => {
+    const flush = vi.spyOn(PushManager.prototype, 'flush').mockRejectedValue(new NetworkError('Upload failed'));
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockResolvedValue(undefined);
+
+    const { activity, store } = await startPlugin(['draft.md']);
+
+    expect(flush).toHaveBeenCalledWith('draft.md');
+    expect(store.get().pending).toBe(1);
+    expect(typeof store.get().lastSyncAt).toBe('number');
+    expect(activity.jobs()[0]).toMatchObject({
+      state: 'done', summary: 'Drive check complete. Changes still queued: 1.',
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(flush).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the offline warning visible in the sidebar during an active startup check', async () => {
+    let finishDriveCheck!: () => void;
+    const driveCheck = new Promise<void>(resolve => { finishDriveCheck = resolve; });
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockReturnValue(driveCheck);
+    const { activity, view, store } = await startPlugin();
+    const band = {
+      className: '', empty: vi.fn(), setAttr: vi.fn(), createSpan: vi.fn(),
+      createDiv: () => ({ createEl: () => ({ createSpan: vi.fn() }) }),
+    };
+    Reflect.set(view, 'bandEl', band);
+    store.update({ online: false, pending: 2 });
+    view['renderBand']();
+
+    expect(band.className).toContain('is-warn');
+    expect(band.createSpan).toHaveBeenCalledWith({
+      cls: 'gdrive-fod-band-text', text: 'Offline: 2 change(s) waiting to be sent.',
+    });
+    expect(activity.running()).toMatchObject({ progressText: 'Checking Drive for changes…' });
+    finishDriveCheck();
+    await vi.advanceTimersByTimeAsync(0);
   });
 });

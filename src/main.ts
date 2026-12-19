@@ -382,21 +382,41 @@ export default class GoogleDriveFodPlugin extends Plugin {
       discover: (reason, cancel, options) => rootSync.sync(cancel, reason, options),
       sweepLocal: valid => rootSync.sweepLocal(valid),
     });
+    let startupJob: JobHandle | undefined;
+    const startStartupJob = () => {
+      if (startupJob || statusStore.get().lastSyncAt !== undefined || incrementalScan.isBackingOff()) return;
+      startupJob = this.activity.start(t('activity.jobStartup'));
+      startupJob.progress(0, 0, undefined, t('activity.startupLocal'));
+      statusStore.update({ checkingDrive: true });
+    };
     const scheduler = new SyncScheduler({
       pull, push, flushDeletes: async () => { await create.flushRenames(); await deleteRelay.flush(); },
       getOpenPaths,
       isSynced: (p) => syncState.isSynced(p),
       isOnline: () => online && !changingRoot && workingRoot.isCustom(),
       intervalMs: 5000,
-      fullScan: () => incrementalScan.scan(),
+      fullScan: () => {
+        // Backoff may have ended while the scheduler was handling local work.
+        startStartupJob();
+        startupJob?.progress(0, 0, undefined, t('activity.startupDrive'));
+        return incrementalScan.scan();
+      },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,
       onError: (e) => console.error('[gdrive-fod] sync tick', e),
-      onTickStart: () => {
-        if (statusStore.get().lastSyncAt === undefined) statusStore.update({ checkingDrive: true });
+      onTickStart: willCheckDrive => {
+        if (willCheckDrive) startStartupJob();
       },
       onTick: (err, driveChecked) => {
         const issue = incrementalScan.pendingIssue();
         const pending = pendingCount();
+        if (startupJob) {
+          const failure = err ?? issue ?? remoteSync.pendingIssue();
+          if (failure === undefined) {
+            startupJob.finish(pending > 0 ? t('activity.startupPending', { count: pending }) : t('activity.startupDone'));
+          } else if (isCancelledError(failure)) startupJob.cancelled();
+          else startupJob.fail(errorText(failure));
+          startupJob = undefined;
+        }
         if (driveChecked && err === undefined && issue === undefined) {
           statusStore.update({ checkingDrive: false, lastSyncAt: Date.now(), error: remoteSync.pendingIssue(), authNeeded: false, pending });
         } else {

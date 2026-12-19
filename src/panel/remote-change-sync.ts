@@ -121,7 +121,8 @@ export interface RemoteChangeSyncOptions {
   pull: RemotePull;
   /** Drive id of the working root ("root" or the id of a working folder). */
   rootId: () => string;
-  adapter: PersistAdapter; // persists the changes page token
+  adapter: PersistAdapter; // persists the changes cursor and inventory checkpoint
+  now?: () => number;
   onRename?: (oldPath: string, newPath: string) => void;
   /** Relevant Drive changes, including content-only edits, invalidate the
    *  panel's persistent tree cache. */
@@ -150,6 +151,7 @@ export interface RemoteChangeSyncOptions {
 export class RemoteChangeSync {
   private token: string | null = null;
   private tokenRoot?: string;
+  private inventoryVerifiedAt?: number;
   private operations: Promise<void> = Promise.resolve();
   private rootMappingId?: { root: string; id: string };
   private pendingChanges = new Map<string, string>();
@@ -182,6 +184,9 @@ export class RemoteChangeSync {
     const d = await this.opts.adapter.load();
     this.token = typeof d.changesToken === 'string' ? d.changesToken : null;
     this.tokenRoot = typeof d.changesRootId === 'string' ? d.changesRootId : undefined;
+    const verifiedAt = d.inventoryVerifiedAt;
+    this.inventoryVerifiedAt = typeof verifiedAt === 'number' && Number.isFinite(verifiedAt) && verifiedAt >= 0
+      ? verifiedAt : undefined;
     this.pendingRoot = typeof d.pendingChangesRootId === 'string' ? d.pendingChangesRootId : this.tokenRoot;
     this.pendingChanges.clear();
     if (Array.isArray(d.pendingChanges)) {
@@ -194,14 +199,30 @@ export class RemoteChangeSync {
     this.durablePending = JSON.stringify([...this.pendingChanges]);
   }
 
-  private async saveToken(token: string, root: string, assertCurrent: () => void): Promise<void> {
+  verifiedInventoryAt(): number | undefined {
+    return this.token && this.tokenRoot === this.opts.rootId() ? this.inventoryVerifiedAt : undefined;
+  }
+
+  /** Called after draining sync and before clearing the old folder's local index. */
+  async invalidateInventory(): Promise<void> {
+    if (this.inventoryVerifiedAt === undefined) return;
+    const data = { ...await this.opts.adapter.load() };
+    delete data.inventoryVerifiedAt;
+    await this.opts.adapter.save(data);
+    this.inventoryVerifiedAt = undefined;
+  }
+
+  private async saveToken(token: string, root: string, assertCurrent: () => void, verifiedAt: number | undefined): Promise<void> {
     const data = await this.opts.adapter.load();
     assertCurrent();
-    // Keep the cursor and any deferred work explicitly bound to the same root.
+    // Bind the verification timestamp and deferred work to the same root as the cursor.
     const pendingChanges = [...this.pendingChanges].map(([fileId, reason]) => ({ fileId, reason }));
-    await this.opts.adapter.save({ ...data, changesToken: token, changesRootId: root, pendingChanges, pendingChangesRootId: root });
+    await this.opts.adapter.save({
+      ...data, changesToken: token, changesRootId: root, inventoryVerifiedAt: verifiedAt, pendingChanges, pendingChangesRootId: root,
+    });
     this.token = token;
     this.tokenRoot = root;
+    this.inventoryVerifiedAt = verifiedAt;
     this.pendingRoot = root;
     this.durablePending = JSON.stringify([...this.pendingChanges]);
   }
@@ -395,7 +416,7 @@ export class RemoteChangeSync {
       reconcileProjections: ids => this.reconcileProjections(ids, mapping, assertCurrent),
     });
     this.opts.onRemoteChanges?.();
-    await this.saveToken(reference, root, assertCurrent);
+    await this.saveToken(reference, root, assertCurrent, undefined);
 
     // Re-read from before reconciliation. A file created after its directory
     // was listed must still be discovered, including after a crash here.
@@ -441,14 +462,20 @@ export class RemoteChangeSync {
     });
     if (plan.full && alreadyInventoried) throw new LocalSyncError('Drive changed during reconciliation; verification is pending');
     const reconcileProjections = (ids: readonly string[]) => this.reconcileProjections(ids, mapping, assertCurrent);
-    if (plan.full || context.inventoryDue) {
+    const needsInventory = plan.full || context.inventoryDue;
+    if (needsInventory) {
       const beforeInventory = new Set(this.byId().keys());
       await context.discover(undefined, false, { reconcileProjections, verifyInventory: listed =>
         this.verifyTrackedInventory(beforeInventory, listed, mapping, assertCurrent) });
     } else if (targets.length > 0) await context.discover(targets, false, { reconcileProjections });
 
-    if (feed.next !== this.token || this.tokenRoot !== root) await this.saveToken(feed.next, root, assertCurrent);
-    if (plan.structural || plan.full || context.inventoryDue) this.opts.onRemoteChanges?.();
+    // Deferred items are persisted with the cursor and retried independently.
+    const verifiedInventory = needsInventory || alreadyInventoried;
+    if (verifiedInventory || feed.next !== this.token || this.tokenRoot !== root) {
+      const verifiedAt = verifiedInventory ? (this.opts.now?.() ?? Date.now()) : this.verifiedInventoryAt();
+      await this.saveToken(feed.next, root, assertCurrent, verifiedAt);
+    }
+    if (plan.structural || needsInventory) this.opts.onRemoteChanges?.();
     const issue = this.pendingIssue();
     if (issue) throw new LocalSyncError(issue);
   }

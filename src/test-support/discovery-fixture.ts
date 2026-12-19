@@ -109,7 +109,7 @@ export async function discoveryFixture(items: DriveMeta[]) {
       onProgress: update => { progress.push(update); job.progress(update.filesProcessed, 0, update.current, `${update.foldersListed}/${update.foldersFound} folders`); },
       onFinish: error => { if (error) job.fail(errorText(error)); else job.finish('Done'); },
     });
-    const remote = new RemoteChangeSync({ drive, index, state, rootId: () => root.id, adapter: checkpoints.cursor,
+    const remote = new RemoteChangeSync({ drive, index, state, rootId: () => root.id, adapter: checkpoints.cursor, now: () => now,
       vault: { ...vault, trashEmptyFolderToVault: async (path, assertSafe) => {
         if (!vault.isEmptyFolder(path)) return false;
         assertSafe(); folders.delete(path); return true;
@@ -119,8 +119,10 @@ export async function discoveryFixture(items: DriveMeta[]) {
         for (const path of [...folders]) if (under(path, prefix)) folders.delete(path);
       } }, pull });
     await remote.load();
-    const scanner = new IncrementalRootScan({ root: () => root, changes: context => remote.scan(context),
-      discover: (reason, token, options) => sync.sync(token, reason, options), sweepLocal: valid => sync.sweepLocal(valid), now: () => now });
+    const scanner = new IncrementalRootScan({
+      root: () => root, verifiedAt: remote.verifiedInventoryAt(), changes: context => remote.scan(context),
+      discover: (reason, token, options) => sync.sync(token, reason, options), sweepLocal: valid => sync.sweepLocal(valid), now: () => now,
+    });
     return { sync, remote, scanner, progress, activity, state, index, engine };
   };
   return { ...await restart(), restart, files, folders, requests, metas, reasons, deleted, checkpoints, incomplete, pendingLocal,

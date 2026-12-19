@@ -19,16 +19,21 @@ The vault's configuration and plugin credentials remain excluded from normal syn
    300 seconds without reloading. **Sync now** runs a full check, including remote
    discovery and local files whose creation events were missed.
 
-The plugin checks the Changes API on ordinary polls and when Obsidian returns
-to the foreground. An unchanged poll, a tracked content edit, an upload echo,
-or a change verified outside the working folder does not trigger a full scan.
+The plugin resumes the saved Changes cursor on startup, on ordinary polls, and
+when Obsidian returns to the foreground. Startup also retries pending local work
+and checks for edits missed while the app was closing. An unchanged poll, a
+tracked content edit, an upload echo, or a change verified outside the working
+folder does not trigger a full scan.
 New notes and structural changes are checked in the affected folders. A folder
 moved into the working folder is checked recursively so its existing files can
 be found even when Drive reports only the folder move.
 
-Full recursive discovery runs at startup, when the working folder changes, on
-**Sync now**, and on the first check at least one hour after a completed inventory.
-A rejected Changes cursor or unresolved inventory ambiguity can also require a
+Full recursive discovery runs on the first sync for a working folder, when the
+working folder changes, on **Sync now**, and on the first check at least one hour
+after the last completed inventory. That timestamp is saved with the cursor, so
+restarting within the hour can use the change feed without walking the folder tree.
+Upgrades from versions that did not save the timestamp run one full inventory to
+establish it. A rejected Changes cursor or unresolved inventory ambiguity can also require a
 full scan. Cursor recovery captures a fresh Drive reference before inventory,
 saves it after validation, and replays the intervening changes before sweeping
 local-only files. HTTP, authentication, and connection failures stay visible and

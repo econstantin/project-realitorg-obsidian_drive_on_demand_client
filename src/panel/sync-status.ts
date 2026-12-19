@@ -46,7 +46,7 @@ export interface StatusLine {
 
 /** Keep live discovery counts on separate lines in the narrow mobile panel. */
 export function runningJobStatusText(job: Pick<Job, 'title' | 'done' | 'total' | 'progressText' | 'step'>): string {
-  if (job.total > 0) return t('band.job', { title: job.title, done: job.done, total: job.total });
+  if (job.total > 0) return t('band.job', { title: job.step ?? job.title, done: job.done, total: job.total });
   const detail = job.step ?? job.progressText;
   if (!detail) return job.title;
   return `${job.title}${detail.includes('\n') ? '\n' : ' · '}${detail}`;

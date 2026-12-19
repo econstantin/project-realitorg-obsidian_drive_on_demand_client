@@ -1,5 +1,5 @@
 import type { VaultOps } from '../mirror/tree-mirror';
-import type { DriveClient } from '../drive/drive-client';
+import type { DriveClient, ReportDriveRead } from '../drive/drive-client';
 import type { MirrorIndex } from '../mirror/mirror-index';
 import type { SelectiveSyncState } from './selective-sync-state';
 import { hashContent } from '../util/content-hash';
@@ -35,11 +35,12 @@ export class PullManager {
     return (this.opts.now ?? (() => defaultConflictLabel()))();
   }
 
-  refreshFile(path: string): Promise<RefreshResult> {
-    return this.opts.locks ? this.opts.locks.run(path, () => this.refreshNow(path)) : this.refreshNow(path);
+  refreshFile(path: string, report?: ReportDriveRead): Promise<RefreshResult> {
+    const refresh = () => this.refreshNow(path, report);
+    return this.opts.locks ? this.opts.locks.run(path, refresh) : refresh();
   }
 
-  private async refreshNow(path: string): Promise<RefreshResult> {
+  private async refreshNow(path: string, report?: ReportDriveRead): Promise<RefreshResult> {
     const entry = this.opts.index.get(path);
     if (!entry || !this.opts.state.isSynced(path)) return 'not-synced';
     const driveId = entry.driveId;
@@ -47,7 +48,8 @@ export class PullManager {
       && entry.driveId === driveId && this.opts.state.isSynced(path);
     if (isGoogleNative(entry.mimeType)) return 'up-to-date'; // static link, nothing to re-download/compare
     if (this.opts.hasLocalPending?.(path)) return 'deferred';
-    const remote = await this.opts.drive.getRevision(driveId);
+    const drive = report ? this.opts.drive.withRequestProgress(report) : this.opts.drive;
+    const remote = await drive.getRevision(driveId);
     if (!isCurrent()) return 'not-synced';
     if (!remote.headRevisionId || remote.headRevisionId === entry.headRevisionId) return 'up-to-date';
 
@@ -62,7 +64,7 @@ export class PullManager {
           return 'up-to-date';
         }
         // Download first: the user may edit while the network request is pending.
-        const buffer = await this.opts.drive.readBinary(driveId);
+        const buffer = await drive.readBinary(driveId);
         if (!isCurrent()) return 'not-synced';
         const local = await this.opts.vault.readBinary(path);
         if (!isCurrent()) return 'not-synced';
@@ -90,7 +92,7 @@ export class PullManager {
         await this.opts.vault.writeBinary(cp, buffer);
         this.opts.onConflict?.(path, cp);
         if (!isCurrent()) return 'not-synced';
-        const up = await this.opts.drive.updateBinary(driveId, local, entry.mimeType);
+        const up = await drive.updateBinary(driveId, local, entry.mimeType);
         if (!isCurrent()) return 'not-synced';
         if (up.headRevisionId) await this.opts.index.setRevision(path, up.headRevisionId);
         if (!isCurrent()) return 'not-synced';
@@ -98,7 +100,7 @@ export class PullManager {
         return 'conflict';
       }
 
-      const rc = await this.opts.drive.readText(driveId);
+      const rc = await drive.readText(driveId);
       // Compare against the latest local content, not a snapshot from before the download.
       if (!isCurrent()) return 'not-synced';
       const local = await this.opts.vault.readText(path);
@@ -131,7 +133,7 @@ export class PullManager {
       await this.opts.vault.writeText(cp, rc);
       this.opts.onConflict?.(path, cp);
       if (!isCurrent()) return 'not-synced';
-      const newRev = await this.opts.drive.updateText(driveId, local);
+      const newRev = await drive.updateText(driveId, local);
       if (!isCurrent()) return 'not-synced';
       if (newRev) await this.opts.index.setRevision(path, newRev);
       if (!isCurrent()) return 'not-synced';

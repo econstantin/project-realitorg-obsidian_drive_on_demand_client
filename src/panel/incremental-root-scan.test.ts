@@ -49,7 +49,7 @@ describe('incremental root reconciliation', () => {
     resume();
     await Promise.all([repair, startup]);
     expect(report.mock.calls).toEqual([
-      [{ stage: 'changesPage', page: 2 }], [{ stage: 'changesPage', page: 3 }], [{ stage: 'localSweep' }],
+      [{ stage: 'changesPage', page: 2 }], [{ stage: 'changesPage', page: 3 }], [{ stage: 'localSweep', done: 0 }],
     ]);
     await f.scan.scan();
     expect(report).toHaveBeenCalledTimes(3);

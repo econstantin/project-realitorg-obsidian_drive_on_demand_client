@@ -94,7 +94,7 @@ export class FolderRootSync {
   }
 
   /** Sweep missed local creates only after a successful, current remote inventory. */
-  sweepLocal(valid: () => boolean = () => true): Promise<void> {
+  sweepLocal(valid: () => boolean = () => true, onItem: (path: string) => void = () => {}): Promise<void> {
     const root = this.options.root();
     if (!root) return Promise.resolve();
     const run = this.queue.then(async () => {
@@ -105,7 +105,7 @@ export class FolderRootSync {
       }();
       const thisRoot = this.options.root;
       const failures: string[] = [];
-      await this.walkLocal('', token, () => {}, failures);
+      await this.walkLocal('', token, onItem, failures);
       if (failures.length) throw new LocalSyncError(`Folder sync needs attention: ${failures.join('; ')}`);
     });
     this.queue = run.catch(() => undefined);

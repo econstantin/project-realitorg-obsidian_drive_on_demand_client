@@ -380,7 +380,7 @@ export default class GoogleDriveFodPlugin extends Plugin {
       verifiedAt: remoteSync.verifiedInventoryAt(),
       changes: context => remoteSync.scan(context),
       discover: (reason, cancel, options) => rootSync.sync(cancel, reason, options),
-      sweepLocal: valid => rootSync.sweepLocal(valid),
+      sweepLocal: (valid, onItem) => rootSync.sweepLocal(valid, onItem),
     });
     let startupJob: JobHandle | undefined;
     const startStartupJob = () => {
@@ -400,8 +400,33 @@ export default class GoogleDriveFodPlugin extends Plugin {
         const job = startupJob;
         if (!job) return incrementalScan.scan();
         job.step(t('activity.startupDrive'));
-        return incrementalScan.scan(({ stage, ...params }) => {
-          job.step(t(`activity.driveCheck.${stage}`, params));
+        let recovery: string | undefined;
+        let lastStage: string | undefined;
+        let lastItem: string | undefined;
+        return incrementalScan.scan(progress => {
+          if (progress.stage === 'request') {
+            job.request(progress.request);
+            return;
+          }
+          const item = 'current' in progress ? progress.current : undefined;
+          if (progress.stage !== lastStage || item !== lastItem) job.request();
+          lastStage = progress.stage;
+          lastItem = item;
+          if (progress.stage === 'newCursor') recovery = t(`activity.cursorRecovery.${progress.reason}`);
+          if (progress.stage === 'localSweep') {
+            job.step(progress.current || progress.done > 0 ? t('activity.localFilesChecked', { count: progress.done })
+              : t('activity.driveCheck.localSweep'), { current: progress.current, context: recovery });
+          } else if ('done' in progress) {
+            job.step(t(`activity.driveCheck.${progress.stage}`), {
+              ...progress, context: recovery,
+              details: 'available' in progress ? t('activity.metadataResults', {
+                available: progress.available, unavailable: progress.unavailable, deferred: progress.deferred,
+              }) : undefined,
+            });
+          } else {
+            const { stage, ...params } = progress;
+            job.step(t(`activity.driveCheck.${stage}`, params), { context: recovery });
+          }
         });
       },
       fullScanEvery: () => this.getDrivePollingIntervalSeconds() / 5,

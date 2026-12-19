@@ -703,6 +703,15 @@
 
 .dod-job-meta > span:first-child { white-space: pre-line; }
 
+.dod-job-diagnostics {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.dod-job-diagnostics:empty { display: none; }
+
 .dod-job-current {
   flex: 1;
   min-width: 0;

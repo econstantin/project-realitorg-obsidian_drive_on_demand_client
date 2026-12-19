@@ -372,12 +372,12 @@ describe('RemoteChangeSync', () => {
     const rcs = new RemoteChangeSync({ drive, index, state, vault, pull, rootId: () => 'root', adapter: a });
     await rcs.load();
     const discover = vi.fn(async () => {
-      expect(drive.listChanges.mock.calls).toEqual([['START']]);
+      expect(drive.listChanges.mock.calls.map(([token]) => token)).toEqual(['START']);
       expect(raw.changesToken).toBeUndefined();
     });
     await runScan(rcs, discover);
     expect(discover).toHaveBeenCalledTimes(1);
-    expect(drive.listChanges.mock.calls).toEqual([['START'], ['START']]);
+    expect(drive.listChanges.mock.calls.map(([token]) => token)).toEqual(['START', 'START']);
     expect(raw.changesToken).toBe('NEXT');
   });
 

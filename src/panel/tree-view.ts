@@ -77,6 +77,18 @@ export class DriveTreeView extends ItemView {
   }
 
   private bandEl?: HTMLElement;
+  private bandParts?: {
+    root: HTMLElement;
+    icon: HTMLElement;
+    text: HTMLElement;
+    actions: HTMLElement;
+    counts: HTMLElement;
+    bar: HTMLElement;
+    fill: HTMLElement;
+    actionsKey?: string;
+    countsText?: string;
+    iconName?: string;
+  };
 
   /** Status banner at the top of the panel: on mobile, the only place to see the synchronization. */
   private renderBand(): void {
@@ -97,32 +109,58 @@ export class DriveTreeView extends ItemView {
     }
     const discoveryLines = running && line.tone === 'busy' && running.total === 0 && running.progressText?.includes('\n')
       ? line.text.split('\n') : undefined;
-    el.empty();
-    el.className = `gdrive-fod-band is-${line.tone} is-clickable${discoveryLines ? ' is-discovery' : ''}`;
-    el.onclick = () => src.openActivity();
-    el.setAttr('aria-label', t('band.openActivity'));
-    const icon = el.createSpan({ cls: 'gdrive-fod-band-icon' });
-    setIcon(icon, line.tone === 'ok' ? 'check-circle-2' : line.tone === 'busy' ? 'refresh-cw' : line.tone === 'warn' ? (this.signedOut ? 'user-x' : running?.paused ? 'pause-circle' : awaiting && !running ? 'inbox' : 'cloud-off') : 'alert-triangle');
-    el.createSpan({ cls: 'gdrive-fod-band-text', text: discoveryLines?.[0] ?? line.text });
-    const actions = el.createDiv({ cls: 'gdrive-fod-band-actions' });
-    const chip = (label: string, cls: string, onClick: () => void, iconName?: string) => {
-      const b = actions.createEl('button', { cls: `gdrive-fod-chip ${cls}` });
-      if (iconName) setIcon(b.createSpan(), iconName);
-      b.createSpan({ text: label });
-      b.onclick = (e) => { e.stopPropagation(); onClick(); };
-    };
-    if (line.action === 'reconnect') chip(t('band.reconnectButton'), 'mod-cta', () => src.reconnect());
-    if (this.signedOut) chip(t('band.connect'), 'mod-cta', () => src.reconnect(), 'log-in');
-    if (line.action === 'retry') chip(t('band.retry'), '', () => src.retry());
-    if (snap.conflicts > 0) chip(t('band.conflicts', { count: snap.conflicts }), 'is-warning', () => src.openConflicts(), 'git-merge');
-    chip(t('band.activity'), 'is-quiet', () => src.openActivity(), 'activity');
-    if (discoveryLines) {
+    let parts = this.bandParts;
+    if (parts?.root !== el) {
+      el.empty();
+      const icon = el.createSpan({ cls: 'gdrive-fod-band-icon' });
+      const text = el.createSpan({ cls: 'gdrive-fod-band-text' });
+      const actions = el.createDiv({ cls: 'gdrive-fod-band-actions' });
       const counts = el.createDiv({ cls: 'gdrive-fod-band-counts' });
-      for (const count of discoveryLines.slice(1)) counts.createDiv({ text: count });
-    }
-    if (snap.online && running && running.total > 0) {
       const bar = el.createDiv({ cls: 'gdrive-fod-band-bar' });
-      bar.createDiv({ cls: 'gdrive-fod-band-fill' }).setCssProps({ '--dod-progress': `${Math.round((running.done / running.total) * 100)}%` });
+      const fill = bar.createDiv({ cls: 'gdrive-fod-band-fill' });
+      parts = this.bandParts = { root: el, icon, text, actions, counts, bar, fill };
+      el.onclick = () => src.openActivity();
+    }
+    el.className = `gdrive-fod-band is-${line.tone} is-clickable${discoveryLines ? ' is-discovery' : ''}`;
+    el.setAttr('aria-label', t('band.openActivity'));
+    const iconName = line.tone === 'ok' ? 'check-circle-2' : line.tone === 'busy' ? 'refresh-cw' : line.tone === 'warn' ? (this.signedOut ? 'user-x' : running?.paused ? 'pause-circle' : awaiting && !running ? 'inbox' : 'cloud-off') : 'alert-triangle';
+    if (iconName !== parts.iconName) {
+      setIcon(parts.icon, iconName);
+      parts.iconName = iconName;
+    }
+    parts.text.setText(discoveryLines?.[0] ?? line.text);
+
+    // Progress can update on every item. Keep the existing buttons and their focus
+    // until an action or its label actually changes.
+    const actions = parts.actions;
+    const buttons: Array<{ label: string; cls: string; action: () => void; icon?: string }> = [];
+    if (line.action === 'reconnect') buttons.push({ label: t('band.reconnectButton'), cls: 'mod-cta', action: () => src.reconnect() });
+    if (this.signedOut) buttons.push({ label: t('band.connect'), cls: 'mod-cta', action: () => src.reconnect(), icon: 'log-in' });
+    if (line.action === 'retry') buttons.push({ label: t('band.retry'), cls: '', action: () => src.retry() });
+    if (snap.conflicts > 0) buttons.push({ label: t('band.conflicts', { count: snap.conflicts }), cls: 'is-warning', action: () => src.openConflicts(), icon: 'git-merge' });
+    buttons.push({ label: t('band.activity'), cls: 'is-quiet', action: () => src.openActivity(), icon: 'activity' });
+    const actionsKey = JSON.stringify([line.action, this.signedOut, buttons.map(button => button.label)]);
+    if (parts.actionsKey !== actionsKey) {
+      parts.actionsKey = actionsKey;
+      actions.empty();
+      for (const { label, cls, action, icon } of buttons) {
+        const button = actions.createEl('button', { cls: `gdrive-fod-chip ${cls}` });
+        if (icon) setIcon(button.createSpan(), icon);
+        button.createSpan({ text: label });
+        button.onclick = (event) => { event.stopPropagation(); action(); };
+      }
+    }
+
+    parts.counts.hidden = !discoveryLines;
+    const countsText = discoveryLines?.slice(1).join('\n');
+    if (parts.countsText !== countsText) {
+      parts.countsText = countsText;
+      parts.counts.empty();
+      for (const count of discoveryLines?.slice(1) ?? []) parts.counts.createDiv({ text: count });
+    }
+    parts.bar.hidden = !snap.online || !running || running.total === 0;
+    if (running && !parts.bar.hidden) {
+      parts.fill.setCssProps({ '--dod-progress': `${Math.round((running.done / running.total) * 100)}%` });
     }
   }
 

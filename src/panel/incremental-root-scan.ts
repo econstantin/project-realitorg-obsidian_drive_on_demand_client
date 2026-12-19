@@ -10,7 +10,9 @@ const MAX_RETRY_MS = 300_000;
 
 export type DiscoveryReason = 'startup' | 'rootChanged' | 'driveChanged' | 'scheduled' | 'recovery' | 'retry' | 'manual';
 
-type ScanProgress = RemoteScanProgress | { stage: 'inventory' | 'localSweep' };
+type ScanProgress = RemoteScanProgress
+  | { stage: 'inventory' }
+  | { stage: 'localSweep'; done: number; current?: string };
 type ReportProgress = (progress: ScanProgress) => void;
 
 interface ScanRun<T> {
@@ -36,7 +38,7 @@ export class IncrementalRootScan<T extends object> {
     root: () => T | null;
     changes: (context: RemoteScanContext) => Promise<void>;
     discover: (reason: DiscoveryReason, token: CancelToken, options: DiscoveryOptions) => Promise<void>;
-    sweepLocal: (valid: () => boolean) => Promise<void>;
+    sweepLocal: (valid: () => boolean, onItem?: (path: string) => void) => Promise<void>;
     /** Last completed inventory for the initial root, restored with its cursor. */
     verifiedAt?: number;
     now?: () => number;
@@ -131,8 +133,17 @@ export class IncrementalRootScan<T extends object> {
         },
       });
       if (!valid()) throw new CancelledError();
-      onProgress({ stage: 'localSweep' });
-      await this.options.sweepLocal(valid);
+      onProgress({ stage: 'localSweep', done: 0 });
+      let examined = 0;
+      let nextUpdate = 0;
+      await this.options.sweepLocal(valid, current => {
+        const done = examined++;
+        const time = performance.now();
+        if (time < nextUpdate) return;
+        nextUpdate = time + 250;
+        onProgress({ stage: 'localSweep', done, current });
+      });
+      if (examined) onProgress({ stage: 'localSweep', done: examined });
       this.failure = undefined;
     } catch (error) {
       if (!valid()) throw new CancelledError();

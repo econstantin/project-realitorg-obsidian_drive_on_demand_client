@@ -212,7 +212,7 @@ describe('sync status after a restart', () => {
     const sweepLocal = vi.spyOn(FolderRootSync.prototype, 'sweepLocal').mockReturnValueOnce(sweep);
     const { activity } = await startPlugin();
 
-    expect(listChanges.mock.calls).toEqual([['fixture-cursor'], ['fixture-next-page']]);
+    expect(listChanges.mock.calls.map(([token]) => token)).toEqual(['fixture-cursor', 'fixture-next-page']);
     expect(sweepLocal).not.toHaveBeenCalled();
     expect(activity.running()?.step).toBe('Reading Drive change feed · page 2');
 
@@ -224,6 +224,65 @@ describe('sync status after a restart', () => {
     finishSweep();
     await vi.advanceTimersByTimeAsync(0);
     expect(activity.running()).toBeUndefined();
+  });
+
+  function bandElement<K extends keyof HTMLElementTagNameMap>(tag: K, options?: { cls?: string; text?: string }): HTMLElementTagNameMap[K] {
+    const el = document.createElement(tag);
+    el.className = options?.cls ?? '';
+    el.textContent = options?.text ?? '';
+    const create = <T extends keyof HTMLElementTagNameMap>(type: T, childOptions?: { cls?: string; text?: string }) =>
+      el.appendChild(bandElement(type, childOptions));
+    return Object.assign(el, {
+      empty: () => el.replaceChildren(),
+      setAttr: (name: string, value: string) => el.setAttribute(name, value),
+      setText: (value: string) => { el.textContent = value; },
+      createEl: create,
+      createDiv: (childOptions?: { cls?: string; text?: string }) => create('div', childOptions),
+      createSpan: (childOptions?: { cls?: string; text?: string }) => create('span', childOptions),
+      setCssProps: (props: Record<string, string>) => {
+        for (const [name, value] of Object.entries(props)) el.style.setProperty(name, value);
+      },
+    });
+  }
+
+  it('updates the sidebar counter and bar without replacing the focused Activity button', async () => {
+    let finishCheck!: () => void;
+    const waiting = new Promise<void>(resolve => { finishCheck = resolve; });
+    let nextItem = () => {};
+    vi.spyOn(RemoteChangeSync.prototype, 'scan').mockImplementationOnce(async ({ onProgress }) => {
+      nextItem = () => onProgress?.({ stage: 'applyChanges', done: 340, total: 428, current: 'notes/next.md' });
+      onProgress?.({ stage: 'newCursor', reason: 'rejected' });
+      onProgress?.({
+        stage: 'reconcileTracked', done: 147, total: 428, current: 'notes/current.md',
+        available: 140, unavailable: 7, deferred: 0,
+      });
+      onProgress?.({
+        stage: 'request',
+        request: { phase: 'waiting', endpoint: 'GET /drive/v3/files/{fileId}', startedAt: performance.now() },
+      });
+      await waiting;
+    });
+    const { activity, view } = await startPlugin();
+    const band = document.body.appendChild(bandElement('div'));
+    Reflect.set(view, 'bandEl', band);
+    view['renderBand']();
+
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Checking Drive metadata · 147/428');
+    expect(band.querySelector<HTMLElement>('.gdrive-fod-band-fill')?.style.getPropertyValue('--dod-progress')).toBe('34%');
+    const button = band.querySelector('button')!;
+    button.focus();
+    nextItem();
+    view['renderBand']();
+    expect(document.activeElement).toBe(button);
+    expect(band.querySelector('button')).toBe(button);
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Applying Drive changes · 340/428');
+    expect(activity.running()).toMatchObject({
+      current: 'notes/next.md', context: 'Drive rejected the saved change cursor.',
+      details: 'Available: 140 · Trashed or unavailable: 7 · Deferred: 0',
+    });
+    band.remove();
+    finishCheck();
+    await vi.advanceTimersByTimeAsync(0);
   });
 
   it('reports changes left in the outbox after a successful startup Drive check', async () => {
@@ -247,18 +306,13 @@ describe('sync status after a restart', () => {
     const driveCheck = new Promise<void>(resolve => { finishDriveCheck = resolve; });
     vi.spyOn(RemoteChangeSync.prototype, 'scan').mockReturnValue(driveCheck);
     const { activity, view, store } = await startPlugin();
-    const band = {
-      className: '', empty: vi.fn(), setAttr: vi.fn(), createSpan: vi.fn(),
-      createDiv: () => ({ createEl: () => ({ createSpan: vi.fn() }) }),
-    };
+    const band = bandElement('div');
     Reflect.set(view, 'bandEl', band);
     store.update({ online: false, pending: 2 });
     view['renderBand']();
 
     expect(band.className).toContain('is-warn');
-    expect(band.createSpan).toHaveBeenCalledWith({
-      cls: 'gdrive-fod-band-text', text: 'Offline: 2 change(s) waiting to be sent.',
-    });
+    expect(band.querySelector('.gdrive-fod-band-text')?.textContent).toBe('Offline: 2 change(s) waiting to be sent.');
     expect(activity.running()).toMatchObject({ step: 'Preparing Drive check…' });
     finishDriveCheck();
     await vi.advanceTimersByTimeAsync(0);

@@ -1,3 +1,5 @@
+import type { DriveReadProgress } from '../drive/drive-client';
+
 /** Long operations (drive check, folder download, freeing space…), in one place: the panel
  *  band sums up the running one, the Activity window shows them all. Closing that window
  *  never stops anything. */
@@ -27,6 +29,11 @@ export interface Job {
   progressText?: string;
   /** Named phase, independent of counts or other progress details. */
   step?: string;
+  context?: string;
+  /** Latest metadata totals, kept when the operation advances to another step. */
+  details?: string;
+  request?: DriveReadProgress;
+  lastResponse?: Extract<DriveReadProgress, { phase: 'response' }>;
   /** Waiting for the connection or the app to come back; resumes on its own. */
   paused?: boolean;
   /** Outcome in one sentence, once finished. */
@@ -38,7 +45,8 @@ export interface Job {
 }
 
 export interface JobHandle {
-  step(text: string): void;
+  step(text: string, progress?: { done?: number; total?: number; current?: string; context?: string; details?: string }): void;
+  request(request?: DriveReadProgress): void;
   progress(done: number, total: number, current?: string, progressText?: string): void;
   pause(): void;
   issue(path: string, reason: string): void;
@@ -52,7 +60,7 @@ const KEEP_FINISHED = 6;
 export class ActivityStore {
   private list: Job[] = [];
   private nextId = 1;
-  private subs = new Set<() => void>();
+  private subs = new Map<() => void, boolean>();
 
   jobs(): Job[] {
     return this.list;
@@ -67,8 +75,8 @@ export class ActivityStore {
     return this.list.find((j) => j.state !== 'running' && j.action);
   }
 
-  subscribe(cb: () => void): () => void {
-    this.subs.add(cb);
+  subscribe(cb: () => void, includeRequests = false): () => void {
+    this.subs.set(cb, includeRequests);
     return () => this.subs.delete(cb);
   }
 
@@ -77,14 +85,36 @@ export class ActivityStore {
     this.list = [job, ...this.list];
     this.emit();
     const end = (patch: Partial<Job>) => {
-      Object.assign(job, patch, { finishedAt: performance.now(), current: undefined, cancel: undefined, paused: false });
+      Object.assign(job, patch, {
+        finishedAt: performance.now(), current: patch.state === 'failed' ? job.current : undefined,
+        cancel: undefined, paused: false,
+      });
       this.pruneFinished();
       this.emit();
     };
+    const activeRequests = new Map<symbol | undefined, DriveReadProgress>();
     return {
-      step: text => {
-        job.step = text;
+      step: (text, progress) => {
+        Object.assign(job, {
+          step: text, done: progress?.done ?? 0, total: progress?.total ?? 0, current: progress?.current,
+          context: progress?.context, details: progress?.details ?? job.details,
+        });
         this.emit();
+      },
+      request: request => {
+        if (!request && !job.request) return;
+        if (!request) {
+          activeRequests.clear();
+          job.request = undefined;
+        } else if (request.phase === 'response' || request.phase === 'failed') {
+          activeRequests.delete(request.id);
+          if (request.phase === 'response') job.lastResponse = request;
+          job.request = [...activeRequests.values()].at(-1) ?? request;
+        } else {
+          activeRequests.set(request.id, request);
+          job.request = request;
+        }
+        this.emit(true);
       },
       progress: (done, total, current, progressText) => {
         Object.assign(job, { done, total, current, progressText, paused: false });
@@ -118,7 +148,9 @@ export class ActivityStore {
     this.list = this.list.filter(j => !drop.has(j));
   }
 
-  private emit(): void {
-    for (const cb of this.subs) cb();
+  private emit(requestOnly = false): void {
+    for (const [cb, includeRequests] of this.subs) {
+      if (!requestOnly || includeRequests) cb();
+    }
   }
 }

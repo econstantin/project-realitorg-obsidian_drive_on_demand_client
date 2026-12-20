@@ -105,6 +105,75 @@ describe('durable partial recovery', () => {
     expect(listed(f.requests)).toEqual(['BAD']);
   });
 
+  it.each(['transport', 'tracked error'])('retains completed tracked-file verification after a %s failure', async failure => {
+    const f = await discoveryFixture(['A', 'B', 'C'].map(id => item(id, `${id}.md`)));
+    f.replayable(); await f.scanner.scan();
+    await f.checkpoints.cursor.save({ changesToken: '0' });
+    if (failure === 'tracked error') f.metas.get('B')!.name = 'unsafe/name.md';
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (failure === 'transport' && url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum') {
+        throw new NetworkError('revision timeout');
+      }
+    });
+    const recovering = await f.restart(); await expect(recovering.scanner.scan()).rejects.toThrow();
+    expect(readRecoveryCheckpoint((await f.checkpoints.cursor.load()).recovery)?.applied).toEqual(failure === 'transport' ? ['A'] : ['A', 'C']);
+    f.before(async () => {}); const resumed = await f.restart(); f.requests.length = 0;
+    if (failure === 'transport') await resumed.scanner.scan();
+    else await expect(resumed.scanner.scan()).rejects.toThrow('Unsafe Drive name');
+    const revisions = f.requests.filter(request => new URL(request.url).searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum');
+    expect(revisions.some(request => /\/A\?|\/C\?/.test(request.url))).toBe(failure === 'transport'); // C was not reached before the timeout.
+    expect(revisions.some(request => /\/A\?/.test(request.url))).toBe(false);
+    if (failure === 'tracked error') expect(revisions).toHaveLength(0);
+  });
+
+  it('revalidates a saved folder when its device file is missing', async () => {
+    const f = await blockedInventory();
+    f.files.delete('good/note.md'); f.duplicate.name = 'other.md'; f.changes([f.duplicate]);
+    const resumed = await f.restart(); f.requests.length = 0;
+    await resumed.scanner.scan();
+    expect(f.files.get('good/note.md')).toBe('downloaded note');
+    expect(listed(f.requests).sort()).toEqual(['BAD', 'GOOD']);
+  });
+
+  it('does not bypass changed local identities with a saved receipt', async () => {
+    const f = await blockedInventory();
+    await f.index.set('good/note.md', { ...f.index.get('good/note.md')!, driveId: 'DIFFERENT' });
+    f.files.set('good/note.md', 'unrelated content');
+    f.duplicate.name = 'other.md'; f.changes([f.duplicate]);
+    const resumed = await f.restart();
+    await expect(resumed.scanner.scan()).rejects.toThrow();
+    expect(f.files.get('good/note.md')).toBe('unrelated content');
+    expect((await f.checkpoints.cursor.load()).changesToken).toBeUndefined();
+  });
+
+  it.each(['NOTE', 'GOOD'])('does not bypass a pending deletion of %s with a saved receipt', async id => {
+    const f = await blockedInventory();
+    f.pendingDeletes.add(id); f.duplicate.name = 'other.md'; f.changes([f.duplicate]);
+    const resumed = await f.restart(); f.requests.length = 0;
+    await expect(resumed.scanner.scan()).rejects.toThrow('Deletion is pending');
+    expect(f.files.get('good/note.md')).toBe('downloaded note');
+    expect((await f.checkpoints.cursor.load()).changesToken).toBeUndefined();
+    expect(f.requests.filter(request => request.url.includes('alt=media') && request.url.includes('/NOTE'))).toHaveLength(0);
+  });
+
+  it('invalidates completed tracked-file verification when the change feed reports a later edit', async () => {
+    const f = await discoveryFixture([item('A', 'A.md'), item('B', 'B.md')]);
+    f.replayable(); await f.scanner.scan(); await f.checkpoints.cursor.save({ changesToken: '0' });
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum') throw new NetworkError('revision timeout');
+    });
+    const recovering = await f.restart(); await expect(recovering.scanner.scan()).rejects.toThrow('revision timeout');
+    expect(readRecoveryCheckpoint((await f.checkpoints.cursor.load()).recovery)?.applied).toEqual(['A']);
+    const changed = f.metas.get('A')!; changed.headRevisionId = 'r2'; f.setRemoteText('A', 'new Drive content'); f.changes([changed]);
+    f.before(async () => {}); const resumed = await f.restart(); f.requests.length = 0;
+    await resumed.scanner.scan();
+    expect(f.files.get('A.md')).toBe('new Drive content');
+    expect(resumed.index.get('A.md')?.headRevisionId).toBe('r2');
+    expect(f.requests.some(request => request.url.includes('/A?fields=headRevisionId'))).toBe(true);
+  });
+
   it('replays changes made after a completed folder was reused in the resumed pass', async () => {
     const f = await blockedInventory();
     f.duplicate.name = 'other.md'; f.changes([f.duplicate]);
@@ -302,12 +371,13 @@ describe('durable partial recovery', () => {
     expect((await f.checkpoints.cursor.load()).recovery).toBeUndefined();
   });
 
-  it.each(['schema', 'root'])('refuses an incompatible saved %s without using its receipts', async corruption => {
+  it.each(['schema', 'root', 'applied IDs'])('refuses an incompatible saved %s without using its receipts', async corruption => {
     const f = await blockedInventory();
     const saved = await f.checkpoints.cursor.load();
     const recovery = readRecoveryCheckpoint(saved.recovery)!;
     if (corruption === 'schema') recovery.version = 2 as 1;
-    else recovery.root = 'ANOTHER_ROOT';
+    else if (corruption === 'root') recovery.root = 'ANOTHER_ROOT';
+    else recovery.applied = ['UNREAD_ID'];
     await f.checkpoints.cursor.save({ ...saved, recovery });
     const restarted = await f.restart(); f.requests.length = 0;
     await expect(restarted.scanner.scan()).rejects.toThrow('Ambiguous Drive path');

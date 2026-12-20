@@ -15,14 +15,18 @@ Events containing partial metadata also invalidate the parent resolved by live
 planning. Changed/moved folders invalidate their saved subtrees. Unfinished or
 failed folders are listed afresh, including all pages and existing ancestry,
 identity and name checks. Cached receipts never authorize a content transfer.
+Reuse also checks current device identities, materialization and pending deletes
+at consumption time. A mismatch requests a fresh listing and the normal guarded
+transfer path, rather than hiding a missing copy or local collision.
 Independent completed directories can be reused while a problematic directory
 remains blocked. Receipts keep only the metadata needed to rebuild the traversal
 and verify tracked items, rather than duplicated child paths or file contents.
 
 Cursor recovery saves metadata every 25 items and flushes the last batch on a
 transport failure. Cancellation can replay the current small metadata batch.
-The initial metadata reconciliation retains the existing mass-removal and dirty
-content checks. Pending feed changes use the same partial-event, orphan,
+Successful tracked-file verifications are also checkpointed in batches, with
+later change-feed events invalidating those results. Removals remain grouped for
+the existing mass-removal and dirty-content checks. Pending feed changes use the same partial-event, orphan,
 deletion and retry handling as ordinary polling. An inventory resumed after
 restart retains its original tracked-item verification set.
 
@@ -37,7 +41,9 @@ removing old mappings.
 Ownership stays with the existing serialized `RemoteChangeSync` and shared
 `IncrementalRootScan`; `FolderRootSync` owns discovery. Subscribers receive live
 progress and requests, joining callers retain their cancellation scope, and
-owner cancellation retains already-saved receipts. Regression tests simulate
+owner cancellation retains already-saved receipts. Recovery joins are admitted
+before discovery too, including when a previous
+verified baseline exists. Regression tests simulate
 provider calls and durable storage, including full-modal/sidebar late joins.
 They do not replace a live desktop/iPhone validation.
 

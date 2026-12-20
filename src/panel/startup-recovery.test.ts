@@ -63,6 +63,34 @@ describe('startup recovery UI during real scoped discovery', () => {
   beforeEach(() => { setLang('en'); });
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
+  it('joins resumed recovery before discovery even with a previously verified baseline', async () => {
+    const f = await discoveryFixture([item('GOOD', 'good', 'ROOT', true)]);
+    f.replayable(); await f.scanner.scan();
+    const bad = item('BAD', 'bad', 'ROOT', true); const duplicate = item('TWO', 'same.md', 'BAD');
+    f.add(bad); f.add(item('ONE', 'same.md', 'BAD')); f.add(duplicate); f.changes([bad]);
+    await expect(f.scanner.manual(new CancelToken())).rejects.toThrow('Ambiguous Drive path');
+    duplicate.name = 'other.md'; f.changes([duplicate]); f.time(60_000);
+    const restarted = await f.restart(); const entered = deferred(); const release = deferred();
+    f.before(async request => { if (new URL(request.url).pathname.endsWith('/changes')) { entered.resolve(); await release.promise; } });
+    const owner = restarted.activity.start('Startup sync'); const first = startupActivity(owner);
+    const scan = restarted.scanner.scan(first.report, first.discovery).then(() => owner.finish('Complete'));
+    await entered.promise;
+    const joining = restarted.activity.start('Manual check'); const second = startupActivity(joining);
+    const joined = restarted.scanner.manual(new CancelToken(), second.report, second.discovery).then(() => joining.finish('Complete'));
+    try {
+      const [late, original] = restarted.activity.jobs();
+      expect(late.plan).toEqual(original.plan);
+      expect(late.request).toEqual(original.request);
+      expect(late.request?.phase).toBe('waiting');
+      const display = ui(restarted.activity).render();
+      expect(display.activity).toContain('Continuing the saved Drive check on this device.');
+      expect(display.diagnostics).toContain('GET /drive/v3/changes');
+      expect(display.sidebar).toContain('Full Drive check 1/6 · Prepare full check');
+    } finally { release.resolve(); await Promise.all([scan, joined]); }
+    expect(f.reasons.filter(reason => reason === 'manual')).toHaveLength(1); // the original failed pass only
+    expect((await f.checkpoints.cursor.load()).recovery).toBeUndefined();
+  });
+
   it.each(['finish', 'cancel joining caller'])('shows saved recovery and late joins in the full modal and sidebar: %s', async outcome => {
     const duplicate = item('TWO', 'same.md', 'BAD');
     const f = await discoveryFixture([item('GOOD', 'good', 'ROOT', true), item('NOTE', 'note.md', 'GOOD'),

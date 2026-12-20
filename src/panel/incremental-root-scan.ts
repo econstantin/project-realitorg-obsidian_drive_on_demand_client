@@ -125,7 +125,10 @@ export class IncrementalRootScan<T extends object> {
         else run.requests.set(progress.request.id, progress);
       } else {
         run.progress = progress;
-        if (progress.stage === 'newCursor') run.recovery = progress;
+        if (progress.stage === 'newCursor') {
+          run.recovery = progress;
+          run.inventory = true; // Recovery can be joined before discovery begins.
+        }
         if (progress.stage === 'inventory') run.inventoryProgress = progress;
         // Catch-up pages/items replace the latest stage, but late subscribers
         // still need this milestone to reconstruct the current recovery phase.

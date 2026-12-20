@@ -24,6 +24,7 @@ export interface RecoveryCheckpoint {
   cursor: string;
   metadataIds: string[];
   metadata: RecoveryChange[];
+  applied: string[];
   reconciled: boolean;
   verifyInventory?: boolean;
   directories: CompletedDirectory[];
@@ -48,15 +49,17 @@ export function readRecoveryCheckpoint(value: unknown): RecoveryCheckpoint | und
   if (!record(value) || value.version !== 1 || !value.root || typeof value.root !== 'string'
     || !value.mapping || typeof value.mapping !== 'string' || !value.reference || typeof value.reference !== 'string'
     || !value.cursor || typeof value.cursor !== 'string' || !strings(value.metadataIds)
-    || !Array.isArray(value.metadata) || !value.metadata.every(change) || typeof value.reconciled !== 'boolean'
+    || !Array.isArray(value.metadata) || !value.metadata.every(change) || !strings(value.applied) || typeof value.reconciled !== 'boolean'
     || (value.verifyInventory !== undefined && typeof value.verifyInventory !== 'boolean')
     || !Array.isArray(value.queued) || !value.queued.every(change)
     || !Array.isArray(value.directories) || !value.directories.every(directory)) return;
   const metadataIds = value.metadataIds;
+  const metadataReadIds = new Set(value.metadata.map(change => change.fileId));
   if (new Set(metadataIds).size !== metadataIds.length
     || new Set(value.directories.map(d => d.id)).size !== value.directories.length
-    || new Set(value.metadata.map(c => c.fileId)).size !== value.metadata.length
-    || value.metadata.some(c => !metadataIds.includes(c.fileId))) return;
+    || metadataReadIds.size !== value.metadata.length || new Set(value.applied).size !== value.applied.length
+    || value.metadata.some(c => !metadataIds.includes(c.fileId))
+    || value.applied.some(id => !metadataReadIds.has(id))) return;
   return structuredClone(value) as unknown as RecoveryCheckpoint;
 }
 

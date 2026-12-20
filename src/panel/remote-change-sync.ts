@@ -470,7 +470,7 @@ export class RemoteChangeSync {
       if (!probe.nextPageToken && !probe.newStartPageToken) throw new LocalSyncError('Drive changes response omitted its next token');
       checkpoint = { version: 1, root, mapping, reference, cursor: reference,
         metadataIds: [...new Set([...this.byId().keys(), ...this.pendingChanges.keys()])],
-        metadata: [], reconciled: false, directories: [], queued: [] };
+        metadata: [], applied: [], reconciled: false, directories: [], queued: [] };
       await this.saveRecovery(checkpoint, assertCurrent);
     }
     context.onProgress?.({ stage: 'verifyRoot' });
@@ -491,6 +491,7 @@ export class RemoteChangeSync {
       await save({ cursor: feed.next, queued,
         directories: invalidateRecoveryDirectories(checkpoint, queued),
         metadata: checkpoint.reconciled ? checkpoint.metadata : checkpoint.metadata.filter(change => !changed.has(change.fileId)),
+        applied: checkpoint.applied.filter(id => !changed.has(id)),
       });
     }
 
@@ -518,10 +519,19 @@ export class RemoteChangeSync {
       }
       if (metadata.length) report();
       this.folders.clear();
-      await this.applyChanges(metadata, mapping, assertCurrent, true, context.onProgress);
+      const applied = new Set(checkpoint.applied);
+      try {
+        await this.applyChanges(metadata.filter(change => !applied.has(change.fileId)), mapping, assertCurrent, true, context.onProgress,
+          async id => {
+            applied.add(id);
+            if (applied.size % 25 === 0) await save({ applied: [...applied] });
+          });
+      } finally {
+        if (applied.size !== checkpoint.applied.length) await save({ applied: [...applied] });
+      }
       const issue = this.pendingIssue();
       if (issue) throw new LocalSyncError(issue);
-      await save({ reconciled: true });
+      await save({ reconciled: true, metadataIds: [], metadata: [], applied: [] });
     }
 
     // Apply changes that arrived while the app was away before reusing receipts.
@@ -631,7 +641,7 @@ export class RemoteChangeSync {
     if (needsInventory) {
       const beforeInventory = new Set(this.byId().keys());
       await this.saveRecovery({ version: 1, root, mapping, reference: feed.next, cursor: feed.next,
-        metadataIds: [...beforeInventory], metadata: [], reconciled: true, verifyInventory: true,
+        metadataIds: [...beforeInventory], metadata: [], applied: [], reconciled: true, verifyInventory: true,
         directories: [], queued: [] }, assertCurrent);
       await this.finishRecovery(context, root, mapping, assertCurrent, false, false);
       return;
@@ -679,7 +689,7 @@ export class RemoteChangeSync {
   }
 
   private async applyChanges(changes: Change[], root: string, assertCurrent: () => void, recovering = false,
-    onProgress?: ReportProgress): Promise<void> {
+    onProgress?: ReportProgress, onApplied?: (id: string) => Promise<void>): Promise<void> {
     const tracked = this.byId();
     const depth = (id: string) => (tracked.get(id)?.split('/').length ?? Infinity);
     // Move parents before their descendants, including when the pages reported
@@ -692,14 +702,20 @@ export class RemoteChangeSync {
       assertCurrent();
       const current = this.byId();
       onProgress?.({ stage: 'applyChanges', done, total: ordered.length, current: current.get(change.fileId) });
+      const removalsBefore = removed.length;
+      let applied = false;
       try {
         await this.applyChange(change, root, current, removed, assertCurrent, recovering, onRead);
+        applied = removed.length === removalsBefore;
       } catch (error) {
         if (isNetworkError(error) || isCancelledError(error)) throw error;
         failed.add(change.fileId);
         this.pendingChanges.set(change.fileId, errorText(error));
         console.error('[gdrive-fod] remote change deferred', change.fileId, error);
       }
+      // Persist successful non-removal work outside the error-isolation catch.
+      // Removals stay grouped for the existing mass-deletion safeguards.
+      if (applied) await onApplied?.(change.fileId);
     }
     assertCurrent();
     if (ordered.length) onProgress?.({ stage: 'applyChanges', done: ordered.length, total: ordered.length });

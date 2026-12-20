@@ -208,6 +208,26 @@ export class SyncEngine {
     return identities;
   }
 
+  /** Saved remote listings can skip work only while device identities and
+   * materialization still match. A mismatch requests a fresh, guarded listing. */
+  async canReuseDiscovery(id: string, path: string, children: DriveNode[]): Promise<boolean> {
+    if (this.options.isPendingDelete?.(id)) return false;
+    if (path) {
+      const entry = this.index.get(path);
+      if (!entry?.isFolder || entry.driveId !== id || !await this.vault.exists(path)) return false;
+    }
+    for (const node of children) {
+      if (this.options.isPendingDelete?.(node.id)) return false;
+      const local = isGoogleNative(node.mimeType) ? SyncEngine.googleNativeLocalPath(node.path) : node.path;
+      const entry = this.index.get(local);
+      if (entry && (entry.driveId !== node.id || entry.isFolder !== node.isFolder)) return false;
+      if (node.isFolder || (this.options.notesOnlyAutomaticDownloads && !isNote(node.path, node.mimeType))) continue;
+      if (!entry?.hydrated || this.index.pendingNativeLink(local) || !await this.vault.exists(local)) return false;
+      if (isText(entry.mimeType, local) ? !entry.syncedHash : !entry.md5Checksum) return false;
+    }
+    return true;
+  }
+
   /** Restore an ancestor temporarily demoted by a targeted check only if
    * its previous offline coverage still exists and every targeted branch is full. */
   preserveFullAncestors(targets: string[]): (token: CancelToken) => Promise<void> {

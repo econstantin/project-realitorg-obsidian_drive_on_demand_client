@@ -29,6 +29,9 @@ later change-feed events invalidating those results. Removals remain grouped for
 the existing mass-removal and dirty-content checks. Pending feed changes use the same partial-event, orphan,
 deletion and retry handling as ordinary polling. An inventory resumed after
 restart retains its original tracked-item verification set.
+An item's prior retry record is retired durably before its successful verification
+is checkpointed. If an older journal contains both, the retry record takes
+precedence, so an interrupted cleanup cannot block recovery indefinitely.
 
 After discovery, resumed recovery catches up once more before the local-file
 sweep. A normal uninterrupted scheduled/manual inventory retains its existing

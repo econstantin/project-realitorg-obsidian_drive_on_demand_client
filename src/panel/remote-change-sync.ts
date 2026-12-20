@@ -519,7 +519,10 @@ export class RemoteChangeSync {
       }
       if (metadata.length) report();
       this.folders.clear();
-      const applied = new Set(checkpoint.applied);
+      // A durable retry record takes precedence over a completion receipt,
+      // including records written by an interrupted earlier implementation.
+      const applied = new Set(checkpoint.applied.filter(id => !this.pendingChanges.has(id)));
+      if (applied.size !== checkpoint.applied.length) await save({ applied: [...applied] });
       try {
         await this.applyChanges(metadata.filter(change => !applied.has(change.fileId)), mapping, assertCurrent, true, context.onProgress,
           async id => {
@@ -715,7 +718,12 @@ export class RemoteChangeSync {
       }
       // Persist successful non-removal work outside the error-isolation catch.
       // Removals stay grouped for the existing mass-deletion safeguards.
-      if (applied) await onApplied?.(change.fileId);
+      if (applied && onApplied) {
+        // Retire a prior error durably BEFORE recording successful progress.
+        // Otherwise a later timeout can strand an applied ID's stale error.
+        if (this.pendingChanges.delete(change.fileId)) await this.savePendingChanges();
+        await onApplied(change.fileId);
+      }
     }
     assertCurrent();
     if (ordered.length) onProgress?.({ stage: 'applyChanges', done: ordered.length, total: ordered.length });

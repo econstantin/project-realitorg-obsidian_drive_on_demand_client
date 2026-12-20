@@ -174,6 +174,61 @@ describe('durable partial recovery', () => {
     expect(f.requests.some(request => request.url.includes('/A?fields=headRevisionId'))).toBe(true);
   });
 
+  it('retires a recovered item’s pending error before a later verification times out', async () => {
+    const f = await discoveryFixture([item('A', 'A.md'), item('B', 'B.md')]);
+    f.replayable(); await f.scanner.scan(); await f.checkpoints.cursor.save({ changesToken: '0' });
+    f.pendingLocal.add('A.md');
+    const first = await f.restart(); await expect(first.scanner.scan()).rejects.toThrow('local upload');
+    expect((await f.checkpoints.cursor.load()).pendingChanges).toContainEqual(expect.objectContaining({ fileId: 'A' }));
+    f.pendingLocal.clear(); f.changes([f.metas.get('B')!]);
+    f.before(async request => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/B') && url.searchParams.get('fields') === 'headRevisionId,modifiedTime,md5Checksum') throw new NetworkError('later revision timeout');
+    });
+    const second = await f.restart(); await expect(second.scanner.scan()).rejects.toThrow('later revision timeout');
+    const saved = await f.checkpoints.cursor.load();
+    expect(readRecoveryCheckpoint(saved.recovery)?.applied).toEqual(['A']);
+    expect(saved.pendingChanges).toEqual([]);
+    f.before(async () => {}); const third = await f.restart(); f.requests.length = 0;
+    await expect(third.scanner.scan()).resolves.toBeUndefined();
+    expect(third.remote.pendingIssue()).toBeUndefined();
+    expect((await f.checkpoints.cursor.load()).recovery).toBeUndefined();
+    expect(f.requests.some(request => request.url.includes('/A?fields=headRevisionId'))).toBe(false);
+  });
+
+  it('retries an applied ID if an older journal still retains its pending error', async () => {
+    const f = await discoveryFixture([item('A', 'A.md')]);
+    f.replayable(); await f.scanner.scan(); await f.checkpoints.cursor.save({ changesToken: '0' });
+    f.pendingLocal.add('A.md'); const first = await f.restart();
+    await expect(first.scanner.scan()).rejects.toThrow('local upload');
+    const saved = await f.checkpoints.cursor.load(); const recovery = readRecoveryCheckpoint(saved.recovery)!;
+    recovery.applied = ['A']; // Simulate an interrupted older success/error ordering.
+    await f.checkpoints.cursor.save({ ...saved, recovery }); f.pendingLocal.clear();
+    const restarted = await f.restart(); await expect(restarted.scanner.scan()).resolves.toBeUndefined();
+    expect(restarted.remote.pendingIssue()).toBeUndefined();
+    expect((await f.checkpoints.cursor.load()).recovery).toBeUndefined();
+  });
+
+  it('does not checkpoint a recovered success if retiring its retry record fails', async () => {
+    const f = await discoveryFixture([item('A', 'A.md')]);
+    f.replayable(); await f.scanner.scan(); await f.checkpoints.cursor.save({ changesToken: '0' });
+    f.pendingLocal.add('A.md'); const first = await f.restart();
+    await expect(first.scanner.scan()).rejects.toThrow('local upload'); f.pendingLocal.clear();
+    const save = f.checkpoints.cursor.save;
+    const write = vi.spyOn(f.checkpoints.cursor, 'save').mockImplementation(async data => {
+      const journal = readRecoveryCheckpoint(data.recovery);
+      if (journal && !journal.reconciled && Array.isArray(data.pendingChanges) && data.pendingChanges.length === 0) throw new Error('retry-store disk failure');
+      await save(data);
+    });
+    const second = await f.restart(); await expect(second.scanner.scan()).rejects.toThrow('retry-store disk failure');
+    const saved = await f.checkpoints.cursor.load();
+    expect(readRecoveryCheckpoint(saved.recovery)?.applied).not.toContain('A');
+    expect(saved.pendingChanges).toContainEqual(expect.objectContaining({ fileId: 'A' }));
+    write.mockRestore(); const third = await f.restart(); await third.scanner.scan();
+    expect(third.remote.pendingIssue()).toBeUndefined();
+    expect(f.files.get('A.md')).toBe('downloaded note');
+  });
+
   it('replays changes made after a completed folder was reused in the resumed pass', async () => {
     const f = await blockedInventory();
     f.duplicate.name = 'other.md'; f.changes([f.duplicate]);

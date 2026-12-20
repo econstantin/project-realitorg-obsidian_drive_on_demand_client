@@ -34,10 +34,13 @@ least one hour after the last completed inventory. That timestamp is saved with
 the cursor, so restarting within the hour can use the change feed without walking
 the folder tree.
 Upgrades from versions that did not save the timestamp run one full inventory to
-establish it. A rejected Changes cursor or unresolved inventory ambiguity can also require a
-full scan. Cursor recovery captures a fresh Drive reference before inventory,
-saves it after validation, and replays the intervening changes before sweeping
-local-only files. HTTP, authentication, and connection failures stay visible and
+establish it. A rejected Changes cursor can also require a full scan. Cursor
+recovery captures a fresh Drive reference before inventory and saves partial
+progress separately from the verified cursor. Completed metadata batches and
+folder listings survive restart. A failed full check retries unfinished folders;
+changes since the saved recovery position invalidate affected completed listings
+before they can be reused. Recovery replays changes again after discovery before
+sweeping local-only files. HTTP, authentication, and connection failures stay visible and
 retry with backoff. The plugin does not treat those failures as cursor resets.
 
 Initial discovery validates each folder's complete listing, then downloads eligible
@@ -48,11 +51,18 @@ separate lines.
 The current folder or file appears in Activity. The totals grow as folder listings
 arrive; these counts are not a fixed-total download percentage.
 Overlapping discovery requests share the running scan. Completed downloads and
-their sync baselines survive cancellation or restart; an unfinished scan resumes
-by discovering again without replacing those copies. Ambiguous names block the
+their sync baselines survive cancellation or restart. Full checks resume from
+saved completed folders without replacing those copies; an interrupted directory
+or metadata batch may be checked again. Ambiguous names block the
 affected listing before its files are downloaded, while independent folders can
 continue. An incomplete or ambiguous remote scan does not authorize the discovery
 pass's final local-upload sweep. Content transfers still verify current ancestry.
+
+Unresolved folders stay visible as issues and do not turn into a successful full
+check. The journal is device-local, in the existing account-bound sync state,
+and is cleared after successful recovery or working-folder cleanup. An expired
+recovery cursor or incompatible journal requires a fresh baseline; downloaded
+files and their safety checks remain intact.
 
 The entire vault maps to that working folder, so new local notes (including notes
 at the vault root) upload automatically after it is chosen. Do not use a vault

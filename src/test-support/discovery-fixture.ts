@@ -40,6 +40,7 @@ export async function discoveryFixture(items: DriveMeta[]) {
   const deleted = new Map<string, string>();
   const incomplete = new Set<string>();
   const pendingLocal = new Set<string>();
+  const pendingDeletes = new Set<string>();
   const remoteText = new Map<string, string>();
   const metas = new Map([item('ROOT', 'LifeOS', 'OUTSIDE', true), ...items].map(n => [n.id, n]));
   const http = vi.fn(async (request: HttpRequest) => {
@@ -99,7 +100,8 @@ export async function discoveryFixture(items: DriveMeta[]) {
   const restart = async () => {
     const index = new MirrorIndex(checkpoints.index); await index.load();
     const state = new SelectiveSyncState(checkpoints.state); await state.load();
-    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state, { notesOnlyAutomaticDownloads: true });
+    const engine = new SyncEngine(vault, index, new Hydrator(vault, index, drive), drive, state,
+      { notesOnlyAutomaticDownloads: true, isPendingDelete: id => pendingDeletes.has(id) });
     const pull = new PullManager({ vault, drive, index, state, hasLocalPending: path => pendingLocal.has(path) });
     const create = new CreateManager({ index, state, drive, vault, rootId: () => root.id, autoUpload: () => true });
     const activity = new ActivityStore(); let job: ReturnType<ActivityStore['start']>;
@@ -125,7 +127,7 @@ export async function discoveryFixture(items: DriveMeta[]) {
     });
     return { sync, remote, scanner, progress, activity, state, index, engine };
   };
-  return { ...await restart(), restart, files, folders, requests, metas, reasons, deleted, checkpoints, incomplete, pendingLocal,
+  return { ...await restart(), restart, files, folders, requests, metas, reasons, deleted, checkpoints, incomplete, pendingLocal, pendingDeletes,
     failChanges: (status: number) => { changesStatus = status; },
     changes: (entries: FixtureChange[]) => {
       if (replayable) history.push(structuredClone(entries));

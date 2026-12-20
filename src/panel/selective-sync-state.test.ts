@@ -144,7 +144,7 @@ describe('SelectiveSyncState', () => {
 });
 
 describe('durable unchanged selections', () => {
-  it('retries a failed save before treating a selection as already persisted', async () => {
+  it.each(['file', 'folder'])('retries a failed %s save before treating a selection as already persisted', async kind => {
     let stored: Record<string, unknown> = {};
     let fail = true;
     let saves = 0;
@@ -153,12 +153,17 @@ describe('durable unchanged selections', () => {
       save: async data => { saves++; if (fail) { fail = false; throw new Error('disk failure'); } stored = structuredClone(data); },
     });
     await state.load();
-    await expect(state.setFileSynced('note.md', true)).rejects.toThrow('disk failure');
-    await state.setFileSynced('note.md', true);
-    await state.setFileSynced('note.md', true);
+    const select = () => kind === 'file' ? state.setFileSynced('note.md', true)
+      : state.setFolderFull('folder', ['note.md'], ['folder/sub'], true);
+    await expect(select()).rejects.toThrow('disk failure');
+    await select(); await select();
     expect(saves).toBe(2);
     const restored = new SelectiveSyncState({ load: async () => stored, save: async () => {} });
     await restored.load();
     expect(restored.isSynced('note.md')).toBe(true);
+    if (kind === 'folder') {
+      expect(restored.folderState('folder')).toBe('checked');
+      expect(restored.folderState('folder/sub')).toBe('checked');
+    }
   });
 });

@@ -45,7 +45,7 @@ remain literal.
 | Download | Receive file contents from Drive on this device. Replaces pull / hydrate. |
 | Download file updates | Check and download changes to files already available on this device. Replaces refresh files. |
 | Full Drive check | Rebuild or verify the view of the working folder, then check subsequent changes. Can be required at setup, after a saved-position problem, or during a scheduled check. Replaces recovery in progress headings. |
-| Save check progress | Save the verified change-tracking position on this device. Technical details can say cursor / checkpoint. This does not mean an in-progress scan resumes at the exact same file after restart. |
+| Save check progress | Save sync progress on this device. The recovery journal saves completed folders and metadata batches separately from the verified cursor. An interrupted folder or batch can repeat after restart. Technical details can say cursor / checkpoint. |
 | Check and repair sync | The existing manual action that sends pending changes, checks names and locations, refreshes contents and checks for additions. Explain its effects alongside the button. It cannot automatically resolve conflicts or guarantee repair of every error. |
 | Sync | The overall two-way process. Name the particular check, upload or download when reporting current work. |
 

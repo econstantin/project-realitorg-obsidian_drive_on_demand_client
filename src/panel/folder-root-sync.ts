@@ -11,6 +11,7 @@ import type { SyncEngine } from './sync-engine';
 import type { CreateManager } from './create-manager';
 import type { TreeNode } from './tree-model';
 import type { DiscoveryReason } from './incremental-root-scan';
+import type { CompletedDirectory } from './recovery-checkpoint';
 
 export type RootSyncReason = DiscoveryReason | 'manual';
 
@@ -33,7 +34,8 @@ export interface DiscoveryObserver {
 export interface FolderRootSyncOptions extends DiscoveryObserver {
   root: () => WorkingRoot | null;
   drive: Pick<DriveClient, 'children' | 'verifySyncTarget'> & Partial<Pick<DriveClient, 'withRequestProgress'>>;
-  engine: Pick<SyncEngine, 'syncRootChildrenAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically' | 'discoveryIdentities' | 'preserveFullAncestors'>;
+  engine: Pick<SyncEngine, 'syncRootChildrenAutomatically' | 'syncFolderChildrenAutomatically' | 'completeFolderChildrenAutomatically' | 'discoveryIdentities' | 'preserveFullAncestors'>
+    & Partial<Pick<SyncEngine, 'canReuseDiscovery'>>;
   create: Pick<CreateManager, 'handleCreate'>;
   vault: Pick<VaultOps, 'listChildren'>;
 }
@@ -56,6 +58,8 @@ export interface DiscoveryFolder {
 }
 
 export interface DiscoveryOptions {
+  /** Reuse only finished directories; every new transfer still uses live checks. */
+  resume?: { directories: readonly CompletedDirectory[]; save: (directory: CompletedDirectory) => Promise<void> };
   targets?: readonly DiscoveryFolder[];
   verifyInventory?: (listed: ReadonlyMap<string, DriveNode>) => Promise<void>;
   reconcileProjections?: (ids: readonly string[]) => Promise<void>;
@@ -156,6 +160,18 @@ export class FolderRootSync {
     const failures: string[] = [];
     const asTreeNode = (node: DriveNode): TreeNode => ({ ...node, meta: node });
     const directories: DirectoryListing[] = targets ? [] : [{ id: root.id, path: '' }];
+    const completed = new Map(options.resume?.directories.map(directory => [directory.id, directory]));
+    const receipt = (directory: DirectoryListing) => {
+      const saved = completed.get(directory.id);
+      return saved?.path === directory.path ? saved : undefined;
+    };
+    const nodesFor = (directory: DirectoryListing, children: DriveMeta[]) => children.map(meta => {
+      // One Drive name must remain one path component, including in receipts.
+      if (!meta.name || /[/\\]/.test(meta.name) || meta.name === '.' || meta.name === '..') {
+        throw new LocalSyncError(`Unsafe Drive name: ${meta.name}`);
+      }
+      return { ...meta, path: toNfc(directory.path ? `${directory.path}/${meta.name}` : meta.name), isFolder: isFolder(meta.mimeType) };
+    });
     const unvisited = seeds?.map(target => ({
       ...target,
       node: target.path ? { id: target.id, path: target.path, name: target.path.split('/').at(-1)!,
@@ -165,7 +181,7 @@ export class FolderRootSync {
     const scheduled = new Set(directories.map(d => d.id));
     // Prefetch independent directory listings, but validate and apply them in
     // discovery order. Each children() call retains its own live scope check.
-    const listings = new Map<DirectoryListing, Promise<{ ok: true; children: DriveMeta[] } | { ok: false; error: unknown }>>();
+    const listings = new Map<DirectoryListing, Promise<{ ok: true; children: DriveMeta[]; reused: boolean } | { ok: false; error: unknown }>>();
     const running = new Set<Promise<void>>();
     let nextListing = 0;
     let consumed = 0;
@@ -175,9 +191,10 @@ export class FolderRootSync {
       while (!stopping && !token.isCancelled && current() && ![...callers].some(c => c.isCancelled)
         && running.size < listingConcurrency && nextListing < directories.length && nextListing < consumed + 4) {
         const directory = directories[nextListing++];
-        const listing = drive.children(directory.id).then(
-          children => ({ ok: true as const, children }), (error: unknown) => ({ ok: false as const, error }),
-        );
+        const cached = receipt(directory);
+        const listing = (cached ? Promise.resolve({ ok: true as const, children: cached.children, reused: true })
+          : drive.children(directory.id).then(children => ({ ok: true as const, children, reused: false })))
+          .catch((error: unknown) => ({ ok: false as const, error }));
         listings.set(directory, listing);
         const pending = listing.then(() => { running.delete(pending); if (listingConcurrency > 1) prefetch(); });
         running.add(pending);
@@ -210,25 +227,24 @@ export class FolderRootSync {
         report('listing', directory.path);
         try {
           // children() finishes ALL pages and retains its live ancestry checks.
-          const listing = await listings.get(directory)!;
+          let listing = await listings.get(directory)!;
           token.throwIfCancelled();
           if (!listing.ok) throw listing.error;
+          if (listing.reused && !await this.options.engine.canReuseDiscovery?.(directory.id, directory.path, nodesFor(directory, listing.children))) {
+            // Check local state at consumption, not during prefetch: a pending
+            // transfer or device edit can change it while another folder waits.
+            listing = { ok: true, children: await drive.children(directory.id), reused: false };
+            token.throwIfCancelled();
+          }
           // A prefetched listing does not authorize later local mutations after
           // its folder has moved or been renamed.
-          await drive.verifySyncTarget(directory.id, {
+          if (!listing.reused) await drive.verifySyncTarget(directory.id, {
             folder: true, parentId: directory.parent?.id,
             name: directory.parent ? directory.node?.name : undefined, path: directory.path,
           });
           token.throwIfCancelled();
           const children = listing.children;
-          const nodes = children.map(meta => {
-            // A Drive name is one path component. Separators could otherwise alias
-            // a file discovered later, after an early download had already begun.
-            if (!meta.name || /[/\\]/.test(meta.name) || meta.name === '.' || meta.name === '..') {
-              throw new LocalSyncError(`Unsafe Drive name: ${meta.name}`);
-            }
-            return { ...meta, path: toNfc(directory.path ? `${directory.path}/${meta.name}` : meta.name), isFolder: isFolder(meta.mimeType) };
-          });
+          const nodes = nodesFor(directory, children);
           assertUniqueDrivePaths(nodes);
           const listedIdentities = new Map<string, string>();
           const displaced: string[] = [];
@@ -264,9 +280,21 @@ export class FolderRootSync {
           const onFileDone = (path: string) => {
             progress.filesProcessed++; report('syncing', path);
           };
-          const { failed, blockedFolders } = directory.node
+          const { failed, blockedFolders } = listing.reused ? { failed: [], blockedFolders: [] } : directory.node
             ? await this.options.engine.syncFolderChildrenAutomatically(asTreeNode(directory.node), directory.children, token, onFileDone)
             : await this.options.engine.syncRootChildrenAutomatically(directory.id, directory.children, token, onFileDone);
+          if (listing.reused) {
+            progress.filesProcessed += directory.children.filter(n => !n.isFolder).length;
+            report('syncing', directory.path);
+          } else if (failed.length === 0 && blockedFolders.length === 0) {
+            // Receipts need identities/names/revisions, not duplicated absolute
+            // paths, parent arrays or transfer metadata for every child.
+            await options.resume?.save({ id: directory.id, path: directory.path, children: directory.children.map(child => ({
+              id: child.id, name: child.name, mimeType: child.mimeType,
+              modifiedTime: child.modifiedTime, headRevisionId: child.headRevisionId,
+            })) });
+            token.throwIfCancelled();
+          }
           failures.push(...failed, ...blockedFolders.map(path => `${path}: Deletion is pending`));
           if (failed.length > 0 || blockedFolders.length > 0) markFailed();
           token.throwIfCancelled();

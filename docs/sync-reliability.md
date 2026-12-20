@@ -1,5 +1,57 @@
 # Sync reliability fixes
 
+## Resumable full checks
+
+Full checks and cursor recovery save a versioned journal under the existing
+`scheduler` namespace. It records the working-root identity, captured reference,
+replay position, pending feed events, metadata progress and completed directory
+receipts. Existing account and device binding apply to this state. It is not
+vault content and must not be copied between devices.
+
+The canonical change cursor and inventory timestamp do not certify an incomplete
+baseline. Before reusing a receipt, recovery reads the journal's change feed and
+durably saves both invalidations and pending events with the next position.
+Events containing partial metadata also invalidate the parent resolved by live
+planning. Changed/moved folders invalidate their saved subtrees. Unfinished or
+failed folders are listed afresh, including all pages and existing ancestry,
+identity and name checks. Cached receipts never authorize a content transfer.
+Reuse also checks current device identities, materialization and pending deletes
+at consumption time. A mismatch requests a fresh listing and the normal guarded
+transfer path, rather than hiding a missing copy or local collision.
+Independent completed directories can be reused while a problematic directory
+remains blocked. Receipts keep only the metadata needed to rebuild the traversal
+and verify tracked items, rather than duplicated child paths or file contents.
+
+Cursor recovery saves metadata every 25 items and flushes the last batch on a
+transport failure. Cancellation can replay the current small metadata batch.
+Successful tracked-file verifications are also checkpointed in batches, with
+later change-feed events invalidating those results. Removals remain grouped for
+the existing mass-removal and dirty-content checks. Pending feed changes use the same partial-event, orphan,
+deletion and retry handling as ordinary polling. An inventory resumed after
+restart retains its original tracked-item verification set.
+An item's prior retry record is retired durably before its successful verification
+is checkpointed. If an older journal contains both, the retry record takes
+precedence, so an interrupted cleanup cannot block recovery indefinitely.
+
+After discovery, resumed recovery catches up once more before the local-file
+sweep. A normal uninterrupted scheduled/manual inventory retains its existing
+polling cadence from the captured feed position. Neither path infers deletion
+from a missing listing entry. Failed cursor writes keep the journal available;
+expired recovery positions require a fresh baseline. Working-folder cleanup
+drains admitted work, clears the journal and invalidates verification before
+removing old mappings.
+
+Ownership stays with the existing serialized `RemoteChangeSync` and shared
+`IncrementalRootScan`; `FolderRootSync` owns discovery. Subscribers receive live
+progress and requests, joining callers retain their cancellation scope, and
+owner cancellation retains already-saved receipts. Recovery joins are admitted
+before discovery too, including when a previous
+verified baseline exists. Regression tests simulate
+provider calls and durable storage, including full-modal/sidebar late joins.
+They do not replace a live desktop/iPhone validation.
+
+## Earlier reliability work
+
 Based on fork main `fd0a078`, including the merged mobile authentication work.
 This branch changes only sync reliability and its documentation/tests.
 

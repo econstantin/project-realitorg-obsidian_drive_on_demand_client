@@ -17,16 +17,11 @@ import { isText } from '../mirror/hydrator';
 import { isConflictCopy } from './conflicts';
 import type { PathLocks } from '../util/path-locks';
 import { LocalSyncError } from '../util/local-sync-error';
+import { invalidateRecoveryDirectories, readRecoveryCheckpoint, type RecoveryCheckpoint, type RecoveryChange } from './recovery-checkpoint';
 
-interface Change {
-  fileId: string;
-  removed: boolean;
-  name?: string;
-  parents?: string[];
-  mimeType?: string;
-}
+type Change = RecoveryChange;
 
-type RecoveryReason = 'rejected' | 'missing' | 'rootChanged' | 'unbound';
+type RecoveryReason = 'rejected' | 'missing' | 'rootChanged' | 'unbound' | 'resumed';
 type MetadataStage = 'retryChanges' | 'reconcileTracked' | 'verifyTracked';
 type MetadataCounts = { available: number; unavailable: number; deferred: number };
 type ItemProgress = { done: number; total: number; current?: string };
@@ -52,7 +47,7 @@ export interface RemoteScanContext {
   /** A startup, root transition, or scheduled inventory is already due. */
   inventoryDue?: boolean;
   discover: (targets: readonly DiscoveryFolder[] | undefined, recovery: boolean,
-    hooks?: Pick<DiscoveryOptions, 'reconcileProjections' | 'verifyInventory'>) => Promise<void>;
+    hooks?: Pick<DiscoveryOptions, 'reconcileProjections' | 'verifyInventory' | 'resume'>) => Promise<void>;
 }
 
 interface RemoteDrive {
@@ -174,6 +169,7 @@ export class RemoteChangeSync {
   private token: string | null = null;
   private tokenRoot?: string;
   private inventoryVerifiedAt?: number;
+  private recovery?: RecoveryCheckpoint;
   private operations: Promise<void> = Promise.resolve();
   private rootMappingId?: { root: string; id: string };
   private pendingChanges = new Map<string, string>();
@@ -204,6 +200,7 @@ export class RemoteChangeSync {
 
   async load(): Promise<void> {
     const d = await this.opts.adapter.load();
+    this.recovery = readRecoveryCheckpoint(d.recovery);
     this.token = typeof d.changesToken === 'string' ? d.changesToken : null;
     this.tokenRoot = typeof d.changesRootId === 'string' ? d.changesRootId : undefined;
     const verifiedAt = d.inventoryVerifiedAt;
@@ -227,11 +224,12 @@ export class RemoteChangeSync {
 
   /** Called after draining sync and before clearing the old folder's local index. */
   async invalidateInventory(): Promise<void> {
-    if (this.inventoryVerifiedAt === undefined) return;
     const data = { ...await this.opts.adapter.load() };
     delete data.inventoryVerifiedAt;
+    delete data.recovery;
     await this.opts.adapter.save(data);
     this.inventoryVerifiedAt = undefined;
+    this.recovery = undefined;
   }
 
   private async saveToken(token: string, root: string, assertCurrent: () => void, verifiedAt: number | undefined): Promise<void> {
@@ -393,6 +391,15 @@ export class RemoteChangeSync {
     assertCurrent();
     const mapping = await this.rootMapping(reportRead(context.onProgress));
     assertCurrent();
+    if (this.recovery?.root === root && this.recovery.mapping === mapping) {
+      try { await this.recoverCursor(context, root, mapping, assertCurrent, 'resumed'); return; }
+      catch (error) {
+        if (!(error instanceof DriveChangesError) || !error.invalidCursor) throw error;
+        await this.saveRecovery(undefined, assertCurrent);
+        await this.recoverCursor(context, root, mapping, assertCurrent, 'rejected');
+        return;
+      }
+    }
     if (this.pendingRoot !== undefined && this.pendingRoot !== root) {
       this.pendingChanges.clear();
       this.durablePending = '[]';
@@ -439,52 +446,160 @@ export class RemoteChangeSync {
     return { changes: [...latest.values()], next };
   }
 
+  private async saveRecovery(checkpoint: RecoveryCheckpoint | undefined, assertCurrent: () => void): Promise<void> {
+    const data = { ...await this.opts.adapter.load() };
+    assertCurrent();
+    if (checkpoint) data.recovery = structuredClone(checkpoint);
+    else delete data.recovery;
+    await this.opts.adapter.save(data);
+    assertCurrent();
+    this.recovery = checkpoint;
+  }
+
   private async recoverCursor(context: RemoteScanContext, root: string, mapping: string, assertCurrent: () => void, reason: RecoveryReason): Promise<void> {
     const onRead = reportRead(context.onProgress);
     context.onProgress?.({ stage: 'newCursor', reason });
-    const reference = await this.opts.drive.getStartPageToken(onRead);
-    assertCurrent();
-    // Verify the new reference is accepted before spending time on an inventory.
-    // Keep the reference itself so nothing read during the probe is skipped.
-    context.onProgress?.({ stage: 'probeCursor' });
-    const probe = await this.opts.drive.listChanges(reference, onRead);
-    assertCurrent();
-    if (!probe.nextPageToken && !probe.newStartPageToken) throw new LocalSyncError('Drive changes response omitted its next token');
+    let checkpoint = this.recovery?.root === root && this.recovery.mapping === mapping ? this.recovery : undefined;
+    const resuming = Boolean(checkpoint);
+    if (!checkpoint) {
+      const reference = await this.opts.drive.getStartPageToken(onRead);
+      assertCurrent();
+      context.onProgress?.({ stage: 'probeCursor' });
+      const probe = await this.opts.drive.listChanges(reference, onRead);
+      assertCurrent();
+      if (!probe.nextPageToken && !probe.newStartPageToken) throw new LocalSyncError('Drive changes response omitted its next token');
+      checkpoint = { version: 1, root, mapping, reference, cursor: reference,
+        metadataIds: [...new Set([...this.byId().keys(), ...this.pendingChanges.keys()])],
+        metadata: [], applied: [], reconciled: false, directories: [], queued: [] };
+      await this.saveRecovery(checkpoint, assertCurrent);
+    }
     context.onProgress?.({ stage: 'verifyRoot' });
     await this.requestDrive(onRead).verifySyncTarget?.(mapping, { folder: true, path: '' });
     assertCurrent();
-    this.folders.clear();
-    const tracked = this.byId();
-    if (tracked.size || this.pendingChanges.size) {
-      const ids = [...new Set([...tracked.keys(), ...this.pendingChanges.keys()])];
-      const current = await this.readTrackedMetadata(ids, assertCurrent, context.onProgress, 'reconcileTracked');
-      await this.applyChanges(current, mapping, assertCurrent, true, context.onProgress);
+    const save = async (patch: Partial<RecoveryCheckpoint>) => {
+      const next = { ...checkpoint!, ...patch };
+      await this.saveRecovery(next, assertCurrent);
+      checkpoint = next;
+    };
+
+    // Acknowledge feed pages only together with their invalidations and queued
+    // events. A crash cannot skip a new file, even in an already-finished folder.
+    if (resuming) {
+      const feed = await this.readFeed(checkpoint.cursor, assertCurrent, context.onProgress);
+      const queued = [...new Map([...checkpoint.queued, ...feed.changes].map(change => [change.fileId, change])).values()];
+      const changed = new Set(queued.map(change => change.fileId));
+      await save({ cursor: feed.next, queued,
+        directories: invalidateRecoveryDirectories(checkpoint, queued),
+        metadata: checkpoint.reconciled ? checkpoint.metadata : checkpoint.metadata.filter(change => !changed.has(change.fileId)),
+        applied: checkpoint.applied.filter(id => !changed.has(id)),
+      });
+    }
+
+    if (!checkpoint.reconciled) {
+      const metadata = [...checkpoint.metadata];
+      const known = new Set(metadata.map(change => change.fileId));
+      const paths = this.byId();
+      let available = metadata.filter(change => !change.removed).length;
+      let unavailable = metadata.length - available;
+      const report = (id?: string) => context.onProgress?.({ stage: 'reconcileTracked', done: metadata.length,
+        total: checkpoint!.metadataIds.length, current: id ? paths.get(id) : undefined, available, unavailable, deferred: 0 });
+      try {
+        for (const id of checkpoint.metadataIds) {
+          if (known.has(id)) continue;
+          report(id);
+          const [change] = await this.liveChanges([id], assertCurrent, false, undefined, onRead);
+          metadata.push(change);
+          if (change.removed) unavailable++; else available++;
+          if (metadata.length % 25 === 0) await save({ metadata: [...metadata] });
+        }
+      } finally {
+        // Keep the last small batch on timeout too. Cancellation/root changes
+        // fail assertCurrent and may replay that batch, never trust stale state.
+        if (metadata.length !== checkpoint.metadata.length) await save({ metadata: [...metadata] });
+      }
+      if (metadata.length) report();
+      this.folders.clear();
+      // A durable retry record takes precedence over a completion receipt,
+      // including records written by an interrupted earlier implementation.
+      const applied = new Set(checkpoint.applied.filter(id => !this.pendingChanges.has(id)));
+      if (applied.size !== checkpoint.applied.length) await save({ applied: [...applied] });
+      try {
+        await this.applyChanges(metadata.filter(change => !applied.has(change.fileId)), mapping, assertCurrent, true, context.onProgress,
+          async id => {
+            applied.add(id);
+            if (applied.size % 25 === 0) await save({ applied: [...applied] });
+          });
+      } finally {
+        if (applied.size !== checkpoint.applied.length) await save({ applied: [...applied] });
+      }
       const issue = this.pendingIssue();
       if (issue) throw new LocalSyncError(issue);
+      await save({ reconciled: true, metadataIds: [], metadata: [], applied: [] });
     }
-    await context.discover(undefined, reason === 'rejected' || !context.inventoryDue, {
+
+    // Apply changes that arrived while the app was away before reusing receipts.
+    // Failures on tracked items keep their existing durable retry records.
+    this.folders.clear();
+    const changes = await this.prepareFeedChanges(checkpoint.queued, mapping, assertCurrent, context.onProgress);
+    const tracked = this.byId();
+    this.folders.clear();
+    const plan = await this.discoveryPlan(changes, mapping, tracked, onRead);
+    const targets = new Set(plan.targets.filter(target => {
+      const saved = checkpoint!.directories.find(directory => directory.id === target.id);
+      // A known child folder is already in the saved traversal, including an
+      // unfinished child. Only newly discovered branches need its parent relisted.
+      return !saved || [...target.descend].some(id => !saved.children.some(child => child.id === id));
+    }).map(target => target.id));
+    // Partial events can acquire their parent only during live planning. Persist
+    // those invalidations too, before acknowledging the queued events.
+    const directories = plan.full ? [] : invalidateRecoveryDirectories(checkpoint, changes).filter(directory => !targets.has(directory.id));
+    if (directories.length !== checkpoint.directories.length) await save({ directories });
+    if (changes.length) await this.applyChanges(changes, mapping, assertCurrent, true, context.onProgress);
+    await save({ queued: [] });
+
+    await this.finishRecovery(context, root, mapping, assertCurrent, reason === 'rejected' || !context.inventoryDue);
+  }
+
+  private async finishRecovery(context: RemoteScanContext, root: string, mapping: string, assertCurrent: () => void, recovering: boolean, catchUp = true): Promise<void> {
+    let checkpoint = this.recovery!;
+    await context.discover(undefined, recovering, {
       reconcileProjections: ids => this.reconcileProjections(ids, mapping, assertCurrent, context.onProgress),
+      verifyInventory: checkpoint.verifyInventory ? listed =>
+        this.verifyTrackedInventory(new Set(checkpoint.metadataIds), listed, mapping, assertCurrent, context.onProgress) : undefined,
+      resume: {
+        directories: checkpoint.directories,
+        save: async directory => {
+          const next = { ...checkpoint, directories: [...checkpoint.directories.filter(saved => saved.id !== directory.id), directory] };
+          await this.saveRecovery(next, assertCurrent);
+          checkpoint = next;
+        },
+      },
     });
     this.opts.onRemoteChanges?.();
     context.onProgress?.({ stage: 'saveCursor' });
-    await this.saveToken(reference, root, assertCurrent, undefined);
-
-    // Re-read from before reconciliation. A file created after its directory
-    // was listed must still be discovered, including after a crash here.
-    const feed = await this.readFeed(reference, assertCurrent, context.onProgress);
-    await this.applyFeed({ ...context, inventoryDue: false }, feed, root, mapping, assertCurrent, true);
+    if (catchUp) {
+      // Recovery catches up before admitting the local sweep. A normal full
+      // check retains its existing polling cadence from the captured position.
+      await this.saveToken(checkpoint.cursor, root, assertCurrent, undefined);
+      const feed = await this.readFeed(checkpoint.cursor, assertCurrent, context.onProgress);
+      await this.applyFeed({ ...context, inventoryDue: false }, feed, root, mapping, assertCurrent, true);
+    } else {
+      await this.saveToken(checkpoint.cursor, root, assertCurrent, this.opts.now?.() ?? Date.now());
+      const issue = this.pendingIssue();
+      if (issue) throw new LocalSyncError(issue);
+    }
+    await this.saveRecovery(undefined, assertCurrent);
   }
 
-  private async applyFeed(context: RemoteScanContext, feed: { changes: Change[]; next: string }, root: string,
-    mapping: string, assertCurrent: () => void, alreadyInventoried = false): Promise<void> {
-    this.folders.clear();
-    const fromFeed = new Set(feed.changes.map(change => change.fileId));
+  private async prepareFeedChanges(incoming: readonly Change[], mapping: string, assertCurrent: () => void,
+    onProgress?: ReportProgress): Promise<Change[]> {
+    const fromFeed = new Set(incoming.map(change => change.fileId));
     const retryIds = [...this.pendingChanges.keys()].filter(id => !fromFeed.has(id));
-    const retry = await this.readTrackedMetadata(retryIds, assertCurrent, context.onProgress, 'retryChanges', true);
-    const changes = [...feed.changes, ...retry];
-    if (changes.length) context.onProgress?.({ stage: 'planChanges', count: changes.length });
+    const retry = await this.readTrackedMetadata(retryIds, assertCurrent, onProgress, 'retryChanges', true);
+    const changes = [...incoming, ...retry];
+    if (changes.length) onProgress?.({ stage: 'planChanges', count: changes.length });
     const tracked = changes.length ? this.byId() : new Map<string, string>();
-    const onRead = reportRead(context.onProgress);
+    const onRead = reportRead(onProgress);
     for (const [i, change] of changes.entries()) {
       if (change.removed || !tracked.has(change.fileId) || change.name && change.parents?.length) continue;
       // Partial event metadata describes neither a safe move nor a deletion.
@@ -497,11 +612,20 @@ export class RemoteChangeSync {
       const handled = new Set(changes.map(change => change.fileId));
       const ids = [...tracked].filter(([id, path]) => !handled.has(id) && this.hasUnindexedParent(path)).map(([id]) => id);
       if (ids.length > 0) {
-        const orphans = await this.readTrackedMetadata(ids, assertCurrent, context.onProgress, 'verifyTracked');
-        await this.applyChanges(orphans, mapping, assertCurrent, true, context.onProgress);
+        const orphans = await this.readTrackedMetadata(ids, assertCurrent, onProgress, 'verifyTracked');
+        await this.applyChanges(orphans, mapping, assertCurrent, true, onProgress);
         this.opts.onRemoteChanges?.();
       }
     }
+    return changes;
+  }
+
+  private async applyFeed(context: RemoteScanContext, feed: { changes: Change[]; next: string }, root: string,
+    mapping: string, assertCurrent: () => void, alreadyInventoried = false): Promise<void> {
+    this.folders.clear();
+    const changes = await this.prepareFeedChanges(feed.changes, mapping, assertCurrent, context.onProgress);
+    const tracked = changes.length ? this.byId() : new Map<string, string>();
+    const onRead = reportRead(context.onProgress);
     const plan = await this.discoveryPlan(changes, mapping, tracked, onRead);
     assertCurrent();
     if (changes.length > 0) await this.applyChanges(changes, mapping, assertCurrent, false, context.onProgress);
@@ -519,8 +643,11 @@ export class RemoteChangeSync {
     const needsInventory = plan.full || context.inventoryDue;
     if (needsInventory) {
       const beforeInventory = new Set(this.byId().keys());
-      await context.discover(undefined, false, { reconcileProjections, verifyInventory: listed =>
-        this.verifyTrackedInventory(beforeInventory, listed, mapping, assertCurrent, context.onProgress) });
+      await this.saveRecovery({ version: 1, root, mapping, reference: feed.next, cursor: feed.next,
+        metadataIds: [...beforeInventory], metadata: [], applied: [], reconciled: true, verifyInventory: true,
+        directories: [], queued: [] }, assertCurrent);
+      await this.finishRecovery(context, root, mapping, assertCurrent, false, false);
+      return;
     } else if (targets.length > 0) await context.discover(targets, false, { reconcileProjections });
 
     // Deferred items are persisted with the cursor and retried independently.
@@ -565,7 +692,7 @@ export class RemoteChangeSync {
   }
 
   private async applyChanges(changes: Change[], root: string, assertCurrent: () => void, recovering = false,
-    onProgress?: ReportProgress): Promise<void> {
+    onProgress?: ReportProgress, onApplied?: (id: string) => Promise<void>): Promise<void> {
     const tracked = this.byId();
     const depth = (id: string) => (tracked.get(id)?.split('/').length ?? Infinity);
     // Move parents before their descendants, including when the pages reported
@@ -578,13 +705,24 @@ export class RemoteChangeSync {
       assertCurrent();
       const current = this.byId();
       onProgress?.({ stage: 'applyChanges', done, total: ordered.length, current: current.get(change.fileId) });
+      const removalsBefore = removed.length;
+      let applied = false;
       try {
         await this.applyChange(change, root, current, removed, assertCurrent, recovering, onRead);
+        applied = removed.length === removalsBefore;
       } catch (error) {
         if (isNetworkError(error) || isCancelledError(error)) throw error;
         failed.add(change.fileId);
         this.pendingChanges.set(change.fileId, errorText(error));
         console.error('[gdrive-fod] remote change deferred', change.fileId, error);
+      }
+      // Persist successful non-removal work outside the error-isolation catch.
+      // Removals stay grouped for the existing mass-deletion safeguards.
+      if (applied && onApplied) {
+        // Retire a prior error durably BEFORE recording successful progress.
+        // Otherwise a later timeout can strand an applied ID's stale error.
+        if (this.pendingChanges.delete(change.fileId)) await this.savePendingChanges();
+        await onApplied(change.fileId);
       }
     }
     assertCurrent();

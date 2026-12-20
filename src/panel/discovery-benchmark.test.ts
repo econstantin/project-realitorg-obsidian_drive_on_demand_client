@@ -17,6 +17,22 @@ function requestCounts(requests: HttpRequest[]) {
 
 // Opt in explicitly: this runs a large synthetic provider simulation, not a device benchmark.
 describe.skipIf(!process.env.SYNC_BENCHMARK)('representative sync benchmark', () => {
+  it('retries one blocked directory without rereading the completed tree', async () => {
+    const dirs = Array.from({ length: 100 }, (_, i) => item(`D${i}`, `folder-${i}`, 'ROOT', true));
+    const files = Array.from({ length: 1000 }, (_, i) => item(`N${i}`, `file-${i}.md`, `D${i % dirs.length}`));
+    const f = await fixture([...dirs, ...files, item('DUPLICATE', 'file-99.md', 'D99')]);
+    f.replayable(); await expect(f.scanner.scan()).rejects.toThrow('Ambiguous Drive path');
+    const restarted = await f.restart(); f.requests.length = 0;
+    const start = performance.now(), saves = metrics.saves, bytes = metrics.bytes;
+    await expect(restarted.scanner.scan()).rejects.toThrow('Ambiguous Drive path');
+    const counts = requestCounts(f.requests);
+    console.log(JSON.stringify({ resumedBlockedFolder: { ms: Math.round(performance.now() - start), ...counts,
+      saves: metrics.saves - saves, bytes: metrics.bytes - bytes } }));
+    expect(counts.listings).toBe(1); expect(counts.media).toBe(0); expect(counts.requests).toBeLessThan(25);
+    expect(f.files.size).toBe(990);
+    expect((await f.checkpoints.cursor.load()).changesToken).toBeUndefined();
+  }, 120000);
+
   it('reports onboarding and repeat discovery costs', async () => {
     const dirs = Array.from({ length: 537 }, (_, i) => item(`D${i}`, `folder-${i}`, 'ROOT', true));
     const files = Array.from({ length: 4848 }, (_, i) => item(`N${i}`, `file-${i}.${i < 1235 ? 'md' : 'pdf'}`, `D${i % dirs.length}`));

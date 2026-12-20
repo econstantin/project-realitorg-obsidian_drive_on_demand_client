@@ -11,6 +11,7 @@ import type { SyncEngine } from './sync-engine';
 import type { CreateManager } from './create-manager';
 import type { TreeNode } from './tree-model';
 import type { DiscoveryReason } from './incremental-root-scan';
+import type { CompletedDirectory } from './recovery-checkpoint';
 
 export type RootSyncReason = DiscoveryReason | 'manual';
 
@@ -56,6 +57,8 @@ export interface DiscoveryFolder {
 }
 
 export interface DiscoveryOptions {
+  /** Reuse only finished directories; every new transfer still uses live checks. */
+  resume?: { directories: readonly CompletedDirectory[]; save: (directory: CompletedDirectory) => Promise<void> };
   targets?: readonly DiscoveryFolder[];
   verifyInventory?: (listed: ReadonlyMap<string, DriveNode>) => Promise<void>;
   reconcileProjections?: (ids: readonly string[]) => Promise<void>;
@@ -156,6 +159,11 @@ export class FolderRootSync {
     const failures: string[] = [];
     const asTreeNode = (node: DriveNode): TreeNode => ({ ...node, meta: node });
     const directories: DirectoryListing[] = targets ? [] : [{ id: root.id, path: '' }];
+    const completed = new Map(options.resume?.directories.map(directory => [directory.id, directory]));
+    const receipt = (directory: DirectoryListing) => {
+      const saved = completed.get(directory.id);
+      return saved?.path === directory.path ? saved : undefined;
+    };
     const unvisited = seeds?.map(target => ({
       ...target,
       node: target.path ? { id: target.id, path: target.path, name: target.path.split('/').at(-1)!,
@@ -175,7 +183,8 @@ export class FolderRootSync {
       while (!stopping && !token.isCancelled && current() && ![...callers].some(c => c.isCancelled)
         && running.size < listingConcurrency && nextListing < directories.length && nextListing < consumed + 4) {
         const directory = directories[nextListing++];
-        const listing = drive.children(directory.id).then(
+        const cached = receipt(directory);
+        const listing = (cached ? Promise.resolve(cached.children) : drive.children(directory.id)).then(
           children => ({ ok: true as const, children }), (error: unknown) => ({ ok: false as const, error }),
         );
         listings.set(directory, listing);
@@ -215,7 +224,7 @@ export class FolderRootSync {
           if (!listing.ok) throw listing.error;
           // A prefetched listing does not authorize later local mutations after
           // its folder has moved or been renamed.
-          await drive.verifySyncTarget(directory.id, {
+          if (!receipt(directory)) await drive.verifySyncTarget(directory.id, {
             folder: true, parentId: directory.parent?.id,
             name: directory.parent ? directory.node?.name : undefined, path: directory.path,
           });
@@ -264,9 +273,21 @@ export class FolderRootSync {
           const onFileDone = (path: string) => {
             progress.filesProcessed++; report('syncing', path);
           };
-          const { failed, blockedFolders } = directory.node
+          const { failed, blockedFolders } = receipt(directory) ? { failed: [], blockedFolders: [] } : directory.node
             ? await this.options.engine.syncFolderChildrenAutomatically(asTreeNode(directory.node), directory.children, token, onFileDone)
             : await this.options.engine.syncRootChildrenAutomatically(directory.id, directory.children, token, onFileDone);
+          if (receipt(directory)) {
+            progress.filesProcessed += directory.children.filter(n => !n.isFolder).length;
+            report('syncing', directory.path);
+          } else if (failed.length === 0 && blockedFolders.length === 0) {
+            // Receipts need identities/names/revisions, not duplicated absolute
+            // paths, parent arrays or transfer metadata for every child.
+            await options.resume?.save({ id: directory.id, path: directory.path, children: directory.children.map(child => ({
+              id: child.id, name: child.name, mimeType: child.mimeType,
+              modifiedTime: child.modifiedTime, headRevisionId: child.headRevisionId,
+            })) });
+            token.throwIfCancelled();
+          }
           failures.push(...failed, ...blockedFolders.map(path => `${path}: Deletion is pending`));
           if (failed.length > 0 || blockedFolders.length > 0) markFailed();
           token.throwIfCancelled();

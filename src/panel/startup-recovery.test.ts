@@ -8,6 +8,7 @@ import { startupActivity } from './startup-activity';
 import { CancelToken, CancelledError } from '../util/cancel-token';
 import { NetworkError } from '../util/network-error';
 import { setLang } from '../i18n';
+import { activityElement } from '../test-support/activity-dom';
 
 function deferred() {
   let resolve!: () => void;
@@ -61,6 +62,63 @@ function ui(activity: ActivityStore) {
 describe('startup recovery UI during real scoped discovery', () => {
   beforeEach(() => { setLang('en'); });
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it.each(['finish', 'cancel joining caller'])('shows saved recovery and late joins in the full modal and sidebar: %s', async outcome => {
+    const duplicate = item('TWO', 'same.md', 'BAD');
+    const f = await discoveryFixture([item('GOOD', 'good', 'ROOT', true), item('NOTE', 'note.md', 'GOOD'),
+      item('BAD', 'bad', 'ROOT', true), item('ONE', 'same.md', 'BAD'), duplicate]);
+    f.replayable(); await expect(f.scanner.scan()).rejects.toThrow('Ambiguous Drive path');
+    duplicate.name = 'other.md'; f.changes([duplicate]);
+    const restarted = await f.restart();
+    const entered = deferred(); const release = deferred();
+    f.before(async request => {
+      if (new URL(request.url).searchParams.get('q')?.includes("'BAD'")) { entered.resolve(); await release.promise; }
+    });
+    const ownerHandle = restarted.activity.start('Startup sync');
+    const owner = restarted.activity.jobs()[0];
+    const progress = startupActivity(ownerHandle);
+    const modal = new ActivityModal({} as never, restarted.activity, vi.fn());
+    const content = activityElement('div');
+    Object.assign(modal, { contentEl: content, modalEl: activityElement('div'), titleEl: activityElement('div') });
+    modal.onOpen();
+    const sidebar = ui(restarted.activity);
+    const original = restarted.scanner.scan(progress.report, progress.discovery).then(() => ownerHandle.finish('Complete'));
+    await entered.promise;
+    const cancel = new CancelToken();
+    const joiningHandle = restarted.activity.start('Manual check', () => cancel.cancel());
+    const joining = restarted.activity.jobs()[0];
+    const observer = startupActivity(joiningHandle, cancel);
+    const joined = restarted.scanner.manual(cancel, observer.report, observer.discovery).then(
+      () => joiningHandle.finish('Complete'), error => { if (error instanceof CancelledError) joiningHandle.cancelled(); else joiningHandle.fail(String(error)); });
+    try {
+      await vi.waitFor(() => expect(content.querySelectorAll('.is-running .dod-job-diagnostics')).toHaveLength(2));
+      expect(content.textContent).toContain('Continuing the saved Drive check on this device.');
+      expect(content.textContent).toContain('Folders scanned: 2/3 found so far');
+      expect(content.textContent).toContain('GET /drive/v3/files');
+      for (const job of [owner, joining]) {
+        expect(job.plan?.current).toBe(3);
+        expect(job.request?.phase).toBe('waiting');
+        expect(job.progressText).toContain('Files checked: 1/1 found so far');
+      }
+      expect(joining.plan).toEqual(owner.plan);
+      expect(joining.request).toEqual(owner.request);
+      expect(joining.progressText).toEqual(owner.progressText);
+      expect(sidebar.render().sidebar).toContain('Scan Drive folders');
+      expect(sidebar.render().sidebar).toContain('2/3 found so far');
+      if (outcome === 'cancel joining caller') {
+        const card = Array.from(content.querySelectorAll<HTMLElement>('.dod-job')).find(el => el.querySelector('.dod-job-title')?.textContent === 'Manual check')!;
+        (card.querySelector('button') as HTMLButtonElement).click();
+        expect(cancel.isCancelled).toBe(true);
+        expect(owner.state).toBe('running');
+      }
+    } finally { release.resolve(); await Promise.all([original, joined]); }
+    await vi.waitFor(() => expect(content.querySelectorAll('[role="progressbar"]')).toHaveLength(0));
+    expect(owner.state).toBe('done');
+    expect(joining.state).toBe(outcome === 'finish' ? 'done' : 'cancelled');
+    expect(sidebar.render().sidebar).not.toContain('Scanning Drive folders');
+    expect((await f.checkpoints.cursor.load()).recovery).toBeUndefined();
+    modal.onClose();
+  });
 
   it.each(['startup first', 'repair first'])('shares live discovery with joining jobs, %s', async order => {
     const f = await discoveryFixture([item('NOTE', 'note.md')]);

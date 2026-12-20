@@ -127,6 +127,10 @@ export class SelectiveSyncState {
   ): Promise<void> {
     const np = toNfc(folderPath);
     if (on) {
+      // Resumed discovery revisits completion bookkeeping for saved folders.
+      // Avoid rewriting unchanged state, but retry any selection not yet durable.
+      if ([np, ...subFolders].every(folder => this.full.has(folder) && this.persistedFull.has(folder))
+        && filesUnder.every(file => this.synced.has(file) && this.persistedSynced.has(file))) return;
       this.full.add(np);
       for (const f of subFolders) this.full.add(toNfc(f));
       for (const file of filesUnder) this.synced.add(toNfc(file));

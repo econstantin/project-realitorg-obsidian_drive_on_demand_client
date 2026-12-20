@@ -1,0 +1,15 @@
+import { build } from 'esbuild';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+if (process.platform !== 'darwin') throw new Error('V2 native lab builds require macOS; other hosts remain unqualified');
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const output = await mkdtemp(join(tmpdir(), 'v2-contract-runner-'));
+const helper = join(output, 'vault-helper'); const bundle = join(output, 'contracts.cjs');
+execFileSync('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', join(root, 'native/v2-vault-helper.c'), '-lsqlite3', '-o', helper]);
+await build({ entryPoints: [join(root, 'src/sync-v2/desktop/qualification.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', external: ['node:*'] });
+const cli = '/Applications/Obsidian.app/Contents/MacOS/obsidian-cli';
+const code = `if(app.vault.getName()!=='.test-vault-mock')throw new Error('Disposable mock vault required'); return JSON.stringify(await require(${JSON.stringify(bundle)}).runDesktopContracts(${JSON.stringify(helper)}))`;
+process.stdout.write(execFileSync(cli, ['vault=.test-vault-mock', 'eval', `code=${code}`], { encoding: 'utf8' }));

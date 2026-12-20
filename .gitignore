@@ -3,3 +3,12 @@ main.js
 main.js.map
 .version
 .DS_Store
+
+# Disposable vault contents/runtime stay local; only reproducible config is tracked.
+/.test-vault/
+/.test-vault-*/**
+!/.test-vault-*/.obsidian/
+!/.test-vault-*/.obsidian/app.json
+!/.test-vault-*/.obsidian/community-plugins.json
+!/.test-vault-*/.obsidian/v2-test.json
+/dist-v2/

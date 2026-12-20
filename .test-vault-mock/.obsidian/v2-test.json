@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "backend": "mock",
+  "autoSync": true,
+  "pollSeconds": 15
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "backend": "google",
+  "autoSync": false,
+  "pollSeconds": 15
+}

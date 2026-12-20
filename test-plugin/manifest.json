@@ -1,0 +1,9 @@
+{
+  "id": "drive-on-demand-v2-lab",
+  "name": "Drive on Demand V2 Lab",
+  "version": "2.0.0-dev",
+  "minAppVersion": "1.9.0",
+  "description": "Independent desktop V2 sync test build for disposable mock and real Drive vaults.",
+  "author": "Drive on Demand contributors",
+  "isDesktopOnly": true
+}

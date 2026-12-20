@@ -166,7 +166,9 @@ At startup, enumerate included local files and compare inexpensive metadata with
 saved observations. Hash changed candidates and files whose state is uncertain.
 Size and modification time are hints, not proof of unchanged bytes; an explicit
 integrity check may reread all content. Reconcile event generations so a scan
-result cannot overwrite a newer observation.
+result cannot overwrite a newer observation. An unchanged metadata observation does
+not authorize replacing an existing device copy; the download protocol requires a
+fresh comparison of its actual bytes against the accepted local baseline.
 
 Identify executor-originated writes by expected operation and content generation.
 Do not suppress all events at a path for a time window, which could hide user edits.
@@ -305,9 +307,24 @@ IDs at the same path. Detect that collision and preserve both.
 ### Download and local replacement
 
 Download to a device-local temporary artifact and verify the expected content
-identity/checksum where supported. Recheck binding, current local generation and
-pending intent immediately before replacement. A local edit during download blocks
-replacement and preserves both versions.
+identity/checksum where supported. Before replacing an existing device copy, read
+its actual bytes through the vault adapter and compute a fresh content fingerprint.
+Require a match with the accepted local baseline, even when size, modification time
+and recorded generation are unchanged. Recheck binding, target identity, current
+local generation and pending intent after asynchronous reads and immediately before
+replacement. Missing baseline evidence or a failed read blocks replacement.
+
+A fingerprint mismatch records the newly discovered local edit and blocks
+replacement. Preserve recoverable local bytes and the downloaded version, then
+reconcile them; divergent edits become a visible conflict without advancing the
+baseline. An edit made while the plugin was stopped must receive the same protection
+as an observed edit during download.
+
+Keep the fingerprint comparison and replacement within the adapter's guarded write
+protocol. Verify protection against writes between those steps on each supported
+host, including external writers; plugin locks and atomic rename alone do not prove
+that protection. If safe replacement cannot be established, preserve both versions
+and leave the operation blocked.
 
 Use the safest replacement mechanism supported by the host adapter; verify atomic
 rename/replace semantics on each platform rather than assuming them. Journal enough
@@ -415,8 +432,9 @@ on:
    recovery and mobile persistence before selecting the backend.
 2. Read-only inventory, local observation, feed replay and resumable discovery.
    Demonstrate that unchanged restart avoids recursive Drive enumeration.
-3. Durable creates/uploads/downloads with baseline and generation guards. Verify
-   restart and ambiguous responses before enabling automatic writes.
+3. Durable creates/uploads/downloads with baseline, fresh local fingerprint and
+   generation guards. Verify restart and ambiguous responses before enabling
+   automatic writes.
 4. Moves, collisions, conflicts and guarded deletions with recovery history.
 5. On-demand policy, pinning, safe eviction, lifecycle UI and mobile validation.
 6. Explicit migration/import tooling and release qualification on disposable vaults.
@@ -427,6 +445,8 @@ real coordinator, queue and adapters, not only direct state mutations:
 | Scenario | Required result |
 | --- | --- |
 | Edit during scan/upload/download | Newer local generation remains pending or blocks replacement |
+| External edit while stopped preserves size and modification time; Drive also changes to different bytes | On restart, fresh fingerprint blocks replacement despite unchanged recorded generation; local bytes and downloaded version survive, conflict stays visible and baseline stays unchanged through another restart |
+| Edit between local fingerprint comparison and replacement | Guarded replacement prevents overwrite; changed device bytes and downloaded version remain recoverable |
 | Two devices edit/create the same path | Recoverable versions or visible collision, no silent identity selection |
 | Delete versus edit; folder delete versus new child | Edited/new content preserved |
 | Feed page saved, crash before/after cursor commit | Replay is safe; no skipped durable work |
